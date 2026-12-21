@@ -1,0 +1,26 @@
+#!/bin/bash
+set -euo pipefail
+export COPILOT_AUTO_UPDATE=false
+for script in /usr/lib/agentos/{oobe,edge,start.sh} /usr/local/bin/agentos /etc/skel/.bashrc; do
+    bash -n "$script"
+done
+test ! -s /etc/machine-id
+test ! -e /home/agent
+test ! -e /root/.copilot
+copilot --version
+gh --version
+agent-browser --version
+node --version
+python3 -m venv /tmp/agentos-check
+/usr/lib/agentos/oobe
+/usr/lib/agentos/oobe
+test "$(id -u agent)" = 1000
+runuser -u agent -- bash -ec '
+    cd ~/workspace
+    test -w .
+    test -w ~/.config
+    test ! -e ~/.config/agentos/onboarded
+    jq -e ".defaultPermissionMode == \"manual\"" ~/.copilot/settings.json
+    copilot skill list | grep agentos-workspace
+    agent-browser skills get core > /dev/null
+'

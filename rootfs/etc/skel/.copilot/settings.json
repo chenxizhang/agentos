@@ -1,0 +1,16 @@
+{
+  "autoUpdate": false,
+  "defaultPermissionMode": "manual",
+  "skillDirectories": ["/usr/share/agentos/skills"],
+  "sandbox": {
+    "userPolicy": {
+      "filesystem": {
+        "platforms": {
+          "linux": {
+            "deniedPaths": ["/mnt/c", "/mnt/d", "/mnt/e"]
+          }
+        }
+      }
+    }
+  }
+}

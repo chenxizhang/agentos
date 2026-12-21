@@ -1,0 +1,14 @@
+#!/bin/bash
+set -eu
+case ${1:-} in
+    https://github.com/*|https://*.ghe.com/*) ;;
+    *) echo "Expected a GitHub HTTPS sign-in URL." >&2; exit 1 ;;
+esac
+for base in '/mnt/c/Program Files (x86)' '/mnt/c/Program Files'; do
+    edge="$base/Microsoft/Edge/Application/msedge.exe"
+    if [[ -x $edge ]]; then
+        exec "$edge" "$1"
+    fi
+done
+echo "Edge not found. Open the sign-in link manually in Windows." >&2
+exit 1

@@ -1,0 +1,10 @@
+{
+  "profiles": [
+    {
+      "colorScheme": "Campbell",
+      "tabTitle": "AgentOS",
+      "cursorShape": "bar",
+      "suppressApplicationTitle": true
+    }
+  ]
+}

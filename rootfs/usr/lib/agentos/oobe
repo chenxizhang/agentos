@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+if ! id agent >/dev/null 2>&1; then
+    useradd -m -u 1000 -s /bin/bash agent
+fi
+[[ $(id -u agent) == 1000 ]] || { echo "Unexpected AgentOS account ID." >&2; exit 1; }
+runuser -u agent -- mkdir -pm 700 /home/agent/workspace /home/agent/.config/agentos
+runuser -u agent -- touch /home/agent/.hushlogin

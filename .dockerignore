@@ -1,0 +1,15 @@
+**
+!rootfs/
+!rootfs/**
+!build/
+!build/**
+!.cache/
+.cache/**
+!.cache/ubuntu.wsl
+!.cache/copilot-linux-x64.tar.gz
+!.cache/copilot-license
+!.cache/gh_2.108.0_linux_amd64.tar.gz
+!.cache/agent-browser
+!.cache/browser-license
+!.cache/browser.tgz
+!.cache/node.tar.xz
