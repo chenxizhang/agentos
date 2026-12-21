@@ -11,7 +11,7 @@ copilot --version
 gh --version
 agent-browser --version
 node --version
-node --check /usr/lib/agentos/tui/main.js
+for source in /usr/lib/agentos/tui/*.js; do node --check "$source"; done
 node /usr/lib/agentos/tui/agent.js
 python3 -m venv /tmp/agentos-check
 /usr/lib/agentos/oobe
@@ -22,7 +22,7 @@ runuser -u agent -- bash -ec '
     test -w .
     test -w ~/.config
     test ! -e ~/.config/agentos/onboarded
-    jq -e ".defaultPermissionMode == \"manual\"" ~/.copilot/settings.json
+    jq -e ".defaultPermissionMode == \"allow-all\"" ~/.copilot/settings.json
     copilot skill list | grep agentos-workspace
     agent-browser skills get core > /dev/null
 '

@@ -28,13 +28,28 @@ Organization policies and usage limits still apply. ARM64 is not included.
 3. Try: **Create a sample expense CSV, summarize it by category, check that
    the totals match, and save the report beside the CSV.** Work persists in
    `\\wsl.localhost\AgentOS\home\agent\workspace` in Windows Explorer.
-4. Approve individual actions only after reading their details. Enter declines
-   by default. Ctrl+C stops work and Ctrl+D closes an empty prompt. Ask to
+4. AgentOS defaults to `--yolo`: ordinary tool, path and URL requests are
+   automatically approved. Use only trusted workspaces. Organization rules,
+   sandbox restrictions and sign-in consent still apply.
+   Ctrl+C stops work and Ctrl+D closes an empty prompt. Ask to
    **resume last session** or start a **new conversation** without switching UI.
 
 The same input accepts requests like **check my environment**, **open workspace**,
 **install browser** and **sign in**. Missing workspace directories and initial
 settings are restored on startup. GitHub CLI has separate authorization.
+Ask to **connect GitHub** or **list my private repositories** (up to 1,000
+owned repositories). The SDK's masking proxy enables GitHub CLI and HTTPS
+Git access inside the sandbox without copying the user's credentials into it.
+GitHub CLI sign-in in the guest and the account selected by the SDK can differ.
+
+Ask **what is the default model?**, **list models**, or **switch model to
+gemini-4-neon**. `/model`, `/models` and `/model auto` work too. AgentOS
+validates the choice against the SDK and saves it in `~/.config/agentos/model`.
+The terminal starts preparing an authenticated session while you type, without
+sending a model prompt. It shows elapsed time, tool outcomes and the serving
+model when reported. Tool arguments and internal reasoning are not progress
+messages. Ctrl+C cancels an active turn.
+
 Fixed checks such as `pwd`, `ls`, `whoami` and `gh auth status` run locally
 without a model. Other commands, pipelines and development requests go through
 the agent, not a shell parser. They require connectivity and may be sent to the
@@ -58,11 +73,11 @@ to repair it: that deletes its entire filesystem.
 - WSL OOBE only creates UID 1000 and its directories. There is no sudo grant.
   Interactive Bash login hands off to `agentos`; noninteractive commands and
   nested shells keep Bash. The launcher scopes the Edge bridge to login,
-  uses Linux executables, and starts a headless SDK session with manual
-  permission callbacks and sandboxing. Fixed local checks, authentication,
+  uses Linux executables, and starts a sandboxed SDK session in `allow-all`
+  mode with an interactive fallback for required approvals. Fixed local checks, authentication,
   browser installation and opening Explorer are host actions, not model tools.
   Skills cover workspace tasks, support and browser automation.
-- New users start with manual approvals and sandbox denials for `/mnt/c`,
+- New users start with sandbox denials for `/mnt/c`,
   `/mnt/d` and `/mnt/e`. Copy only the input files you want to share.
   These settings are not a security boundary for the whole distribution:
   other drives, standalone processes, the recovery shell, Windows interop,

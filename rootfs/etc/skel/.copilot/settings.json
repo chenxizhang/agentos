@@ -1,6 +1,6 @@
 {
   "autoUpdate": false,
-  "defaultPermissionMode": "manual",
+  "defaultPermissionMode": "allow-all",
   "skillDirectories": ["/usr/share/agentos/skills"],
   "sandbox": {
     "userPolicy": {

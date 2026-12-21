@@ -34,6 +34,9 @@ def send(line):
 try:
     expect("What would you like to do?")
     expect("❯")
+    send("现在默认的模型用的那个")
+    expect("Default model: auto")
+    expect("❯")
     send("pwd")
     expect("/home/agent/workspace")
     expect("❯")
@@ -41,6 +44,7 @@ try:
     expect("/home/agent/workspace")
     expect("❯")
     send("hi")
+    expect("Preparing session")
     expect("Sign in to GitHub")
     expect("›")
     send("no")
