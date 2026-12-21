@@ -1,0 +1,250 @@
+import { emitKeypressEvents } from 'node:readline';
+import { stdin, stdout } from 'node:process';
+import { clean, frame } from './render.js';
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const spinner = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
+
+export class Terminal {
+  entries = [];
+  history = [];
+  actions = [];
+  draft = '';
+  caret = 0;
+  scroll = 0;
+  index = 0;
+  previous = [];
+  status = 'Ready';
+  permission = 'YOLO';
+  sandbox = 'Sandbox';
+  mode = 'interactive';
+  expanded = false;
+  closed = false;
+
+  start(cancel) {
+    this.cancel = cancel;
+    stdout.write('\x1b[?1049h\x1b[?2004h\x1b[2J');
+    process.once('exit', () => this.restore());
+    stdin.setRawMode(true);
+    emitKeypressEvents(stdin);
+    stdin.on('keypress', (value, key) => this.key(value, key));
+    stdin.on('end', () => this.close());
+    stdout.on('resize', () => { this.previous = []; this.draw(); });
+    this.draw();
+  }
+
+  restore() {
+    if (this.restored) return;
+    this.restored = true;
+    clearInterval(this.clock);
+    clearTimeout(this.refresh);
+    stdin.setRawMode(false);
+    stdin.pause();
+    stdout.write('\x1b[0m\x1b[?25h\x1b[?2004l\x1b[?1049l');
+  }
+
+  close() {
+    this.closed = true;
+    this.cancel();
+    this.answer('');
+    this.restore();
+  }
+
+  get picker() {
+    if (this.asking || this.busy) return;
+    const slash = !this.menu && /^\/[^\s/]*$/.test(this.draft);
+    if (!slash && !this.menu) return;
+    const search = this.draft.toLowerCase();
+    const source = this.menu?.items ?? this.actions;
+    const items = source.filter(item => !search || `${item.label} ${item.detail} ${item.aliases?.map(name => `/${name}`).join(' ') ?? ''}`.toLowerCase().includes(search));
+    if (slash) items.sort((a, b) => Number(b.label.startsWith(search)) - Number(a.label.startsWith(search)));
+    const title = this.menu?.title ?? 'Commands & skills';
+    const index = Math.min(this.index, Math.max(0, items.length - 1));
+    return { items, title: `${title}  ${items.length ? index + 1 : 0}/${items.length}`, index };
+  }
+
+  draw() {
+    if (this.closed || this.restored) return;
+    const cols = stdout.columns || 80, rows = stdout.rows || 24;
+    this.spinner = spinner[Math.floor(performance.now() / 130) % spinner.length];
+    this.elapsed = ((performance.now() - this.started) / 1000).toFixed(1);
+    const view = frame(this, cols, Math.max(8, rows));
+    this.scroll = view.offset;
+    const lines = view.lines.slice(-rows).map(line => {
+      if (this.theme === 'mono') return line.replace(/\x1b\[38;5;\d+m/g, '');
+      if (this.theme === 'amber') return line.replaceAll('38;5;81m', '38;5;215m').replaceAll('38;5;141m', '38;5;179m');
+      return line;
+    });
+    let output = '\x1b[?25l';
+    for (const [i, line] of lines.entries()) {
+      if (line !== this.previous[i]) output += `\x1b[${i + 1};1H\x1b[2K${line}`;
+    }
+    this.previous = lines;
+    const row = Math.max(1, view.row - (view.lines.length - lines.length));
+    stdout.write(`${output}\x1b[${row};${Math.min(cols, view.col)}H\x1b[?25h`);
+  }
+
+  schedule() {
+    this.refresh ??= setTimeout(() => { this.refresh = undefined; this.draw(); }, 30);
+  }
+
+  add(kind, text, detail) {
+    const time = new Date().toTimeString().slice(0, 5);
+    this.entries.push({ kind, text: clean(text), detail, time });
+    if (this.entries.length > 600) this.entries.shift();
+    this.schedule();
+  }
+
+  begin(input) {
+    this.busy = true;
+    this.started = performance.now();
+    this.status = 'Working';
+    this.scroll = 0;
+    this.add('user', input);
+    this.clock = setInterval(() => { if (!this.asking) this.draw(); }, 150);
+    this.draw();
+  }
+
+  end() {
+    clearInterval(this.clock);
+    this.busy = false;
+    this.draw();
+  }
+
+  setDraft(text) {
+    this.draft = clean(text);
+    this.caret = this.draft.length;
+    this.index = 0;
+  }
+
+  choose(title, items) {
+    this.menu = { title, items, saved: this.draft };
+    this.setDraft('');
+    this.draw();
+  }
+
+  showHistory() {
+    this.choose('History', [...new Set([...this.history].reverse())].map(label => ({ label, value: label, insert: true })));
+  }
+
+  read() {
+    return new Promise(resolve => { this.receive = resolve; });
+  }
+
+  answer(value) {
+    const receive = this.receive;
+    this.receive = undefined;
+    receive?.(value);
+  }
+
+  async ask(label, signal) {
+    signal.throwIfAborted();
+    const saved = this.draft;
+    this.asking = true;
+    this.scroll = 0;
+    this.add('question', label);
+    this.setDraft('');
+    this.draw();
+    const stop = () => this.answer('');
+    signal.addEventListener('abort', stop, { once: true });
+    try {
+      const answer = await this.read();
+      signal.throwIfAborted();
+      return answer;
+    } finally {
+      signal.removeEventListener('abort', stop);
+      this.asking = false;
+      this.setDraft(saved);
+    }
+  }
+
+  submit() {
+    if (this.asking) return this.answer(this.draft.trim());
+    if (this.busy || !this.receive) return;
+    let input = this.draft.trim();
+    const picker = this.picker;
+    if (picker && (this.menu || this.index || input === '/')) {
+      const item = picker.items[picker.index];
+      if (!item) return;
+      this.menu = undefined;
+      if (item.insert) return this.setDraft(item.value);
+      input = item.value ?? item.label;
+    } else if (picker?.items.length && !picker.items.some(item => item.label === input)) {
+      return this.setDraft(`${picker.items[picker.index].label} `);
+    }
+    if (!input) return;
+    if (this.history.at(-1) !== input) this.history.push(input);
+    if (this.history.length > 100) this.history.shift();
+    this.historyIndex = undefined;
+    this.setDraft('');
+    this.answer(input);
+  }
+
+  edit(text, start = this.caret, end = this.caret) {
+    this.draft = this.draft.slice(0, start) + text + this.draft.slice(end);
+    this.caret = start + text.length;
+    this.index = 0;
+    this.historyIndex = undefined;
+  }
+
+  key(value, key) {
+    if (!key || this.closed) return;
+    const { name, ctrl, meta, sequence } = key;
+    if (name === 'paste-start') { this.paste = ''; return; }
+    if (this.paste !== undefined) {
+      if (name !== 'paste-end') { this.paste += sequence; return; }
+      this.edit(clean(this.paste));
+      this.paste = undefined;
+      return this.draw();
+    }
+    const picker = this.picker;
+    const row = this.draft.slice(0, this.caret);
+    if ((ctrl && name === 'c') || name === 'escape') {
+      if (this.menu) {
+        this.setDraft(this.menu.saved);
+        this.menu = undefined;
+      } else if (this.busy) this.cancel();
+      else this.setDraft('');
+    } else if (ctrl && name === 'd' && !this.draft) return this.close();
+    else if (ctrl && name === 'o') this.expanded = !this.expanded;
+    else if ((name === 'f1' || ctrl && name === 'p') && !this.busy) {
+      this.choose('Commands & skills', this.actions);
+    } else if (ctrl && name === 'r' && !this.busy) {
+      this.showHistory();
+    } else if (name === 'pageup' || name === 'pagedown') {
+      const delta = (name === 'pageup' ? -1 : 1);
+      if (picker) this.index = Math.max(0, Math.min(picker.items.length - 1, picker.index + delta * 7));
+      else this.scroll = Math.max(0, this.scroll - delta * Math.max(1, (stdout.rows || 24) - 10));
+    } else if (name === 'up' || name === 'down') {
+      const shift = name === 'up' ? -1 : 1;
+      if (picker?.items.length) this.index = (picker.index + shift + picker.items.length) % picker.items.length;
+      else if (!this.asking && !this.menu) {
+        if (this.historyIndex === undefined) this.saved = this.draft;
+        this.historyIndex = Math.max(0, Math.min(this.history.length, (this.historyIndex ?? this.history.length) + shift));
+        this.setDraft(this.history[this.historyIndex] ?? this.saved);
+      }
+    } else if (name === 'tab' && picker?.items.length) {
+      const item = picker.items[picker.index];
+      this.menu = undefined;
+      this.setDraft((item.value ?? item.label) + (item.insert ? '' : ' '));
+    } else if (name === 'enter' || (meta && name === 'return') || sequence === '\x1b[13;2u') this.edit('\n');
+    else if (name === 'return') this.submit();
+    else if (name === 'home' || ctrl && name === 'a') this.caret = row.lastIndexOf('\n') + 1;
+    else if (name === 'end' || ctrl && name === 'e') {
+      this.scroll = 0;
+      this.caret += this.draft.slice(this.caret).split('\n')[0].length;
+    } else if (ctrl && name === 'u') this.edit('', 0);
+    else if (ctrl && name === 'k') this.edit('', this.caret, this.draft.length);
+    else if (ctrl && name === 'w') this.edit('', row.replace(/\S+\s*$/, '').length);
+    else if (['left', 'right', 'backspace', 'delete'].includes(name)) {
+      const parts = graphemes.segment(this.draft);
+      const prev = parts.containing(this.caret - 1)?.index ?? 0;
+      const next = this.caret + (parts.containing(this.caret)?.segment.length ?? 0);
+      if (name === 'left') this.caret = prev;
+      if (name === 'right') this.caret = next;
+      if (name === 'backspace') this.edit('', prev);
+      if (name === 'delete') this.edit('', this.caret, next);
+    } else if (value && !ctrl && !meta) this.edit(clean(value));
+    this.draw();
+  }
+}

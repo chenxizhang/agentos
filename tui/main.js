@@ -1,80 +1,42 @@
-import { createInterface } from 'node:readline/promises';
-import { stdin, stdout } from 'node:process';
-import { stripVTControlCharacters } from 'node:util';
+import { execFile } from 'node:child_process';
 import { createClient, openSession, rememberSession, turn } from './agent.js';
+import { catalog, installedCatalog, invoke, parseSlash, refreshCommands, refreshStatus } from './commands.js';
 import { connectGitHub, execute, localCommand, login } from './local.js';
 import { defaultModel, modelIntent, selectModel } from './models.js';
+import { Terminal } from './terminal.js';
+import { clean } from './render.js';
 
-const rl = createInterface({ input: stdin, output: stdout, terminal: true });
-const paint = (code, value) => `\x1b[${code}m${value}\x1b[0m`;
-const accent = value => paint('1;36', value);
-const muted = value => paint('90', value);
-const clean = value => stripVTControlCharacters(String(value))
-  .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
-const write = value => stdout.write(value);
-const rule = () => muted('─'.repeat(Math.min(76, (stdout.columns || 80) - 1)));
-let client, session, controller, activeQuestion;
-let model = await defaultModel();
-let lastUsed, started, timer, catalog, firstReply;
-let runningTurn = false;
-let asking = false;
-let closed = false;
-let streaming = false;
-let statusVisible = false;
+const screen = new Terminal();
+screen.model = await defaultModel();
+screen.actions = catalog({});
+let client, session, controller, firstReply, stream, runningTurn;
 let pending = Promise.resolve();
-
-function finishLine() {
-  clearInterval(timer);
-  if (statusVisible) write('\r\x1b[2K');
-  if (streaming) write('\n');
-  statusVisible = streaming = false;
-}
-
-const elapsed = () => ((performance.now() - started) / 1000).toFixed(1);
+const elapsed = () => ((performance.now() - screen.started) / 1000).toFixed(1);
 const ui = {
-  text(message) {
-    finishLine();
-    write(`${clean(message)}\n`);
+  text(message) { screen.add('local', message); },
+  activity(message, detail) { screen.add(detail ? 'tool' : 'meta', message, detail); },
+  context(used, limit) {
+    screen.context = `${Math.round(100 * used / limit)}% context`;
   },
   status(activity) {
-    if (asking) return;
-    finishLine();
-    const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
-    let frame = 0;
-    const render = () => {
-      const label = clean(activity).replace(/\s+/g, ' ').slice(0, Math.max(1, (stdout.columns || 80) - 23));
-      write(`\r\x1b[2K${accent(frames[frame++ % frames.length])}  ${label}  ${muted(`${elapsed()}s`)}`);
-    };
-    render();
-    timer = setInterval(render, 150);
-    statusVisible = true;
-  },
-  activity(message) {
-    finishLine();
-    write(`  ${muted(clean(message))}\n`);
+    stream = undefined;
+    screen.status = clean(activity).replaceAll('\n', ' ');
+    screen.draw();
   },
   delta(fragment) {
     firstReply ??= elapsed();
-    if (!streaming) {
-      finishLine();
-      write(accent('◆  '));
-      streaming = true;
+    screen.status = 'Writing';
+    if (!stream || screen.entries.at(-1) !== stream) {
+      screen.add('agent', '');
+      stream = screen.entries.at(-1);
     }
-    write(clean(fragment));
+    stream.text += fragment;
+    screen.schedule();
   },
   ask(label) {
-    const signal = controller.signal;
-    const next = pending.then(async () => {
-      signal.throwIfAborted();
-      ui.text(label);
-      asking = true;
-      try {
-        return (await rl.question(accent('  › '), { signal })).trim();
-      } finally {
-        asking = false;
-        if (!signal.aborted) ui.status('Working');
-      }
-    });
+    if (!controller) return Promise.reject(new Error('No active request.'));
+    const { signal } = controller;
+    const next = pending.then(() => screen.ask(label, signal));
     pending = next.then(() => {}, () => {});
     return next;
   },
@@ -88,20 +50,30 @@ const ui = {
 
 async function disconnect() {
   const previous = client;
-  session = client = lastUsed = catalog = undefined;
+  session = client = screen.lastUsed = screen.context = undefined;
+  screen.actions = catalog(screen.installed);
+  screen.runtime = screen.skills = undefined;
   if (previous) await previous.stop();
 }
 
-// Start while the user types, without sending a prompt or replacing the resume pointer.
+async function attach(resume = false) {
+  const current = client;
+  const ready = await openSession(current, ui, resume, screen.model);
+  if (current !== client || screen.closed) return;
+  session = ready;
+  screen.context = screen.lastUsed = undefined;
+  await Promise.all([refreshStatus(ready, screen), refreshCommands(ready, screen)]);
+}
+
 async function warmup() {
   const current = createClient();
   client = current;
   await current.start();
-  if ((await current.getAuthStatus()).isAuthenticated && client === current && !closed) {
-    // The SDK caches the catalog. Never delay a turn or prompt for login to fill it.
-    catalog = current.listModels().then(() => undefined, error => error);
-    const ready = await openSession(current, ui, false, model);
-    if (client === current && !closed) session = ready;
+  if ((await current.getAuthStatus()).isAuthenticated && client === current && !screen.closed) {
+    current.listModels().catch(error => {
+      if (current === client && !screen.closed) screen.add('error', `Model catalog: ${error.message}`);
+    });
+    await attach();
   }
 }
 
@@ -121,7 +93,231 @@ async function connect(force, signal) {
   return true;
 }
 
+async function restoreTimeline() {
+  const events = await session.getEvents();
+  screen.entries = [];
+  for (const { type, data, agentId, timestamp } of events) {
+    if (agentId || !['user.message', 'assistant.message'].includes(type)) continue;
+    const text = data.displayPrompt ?? data.content;
+    if (!text) continue;
+    screen.add(type === 'user.message' ? 'user' : 'agent', text);
+    screen.entries.at(-1).time = new Date(timestamp).toTimeString().slice(0, 5);
+  }
+}
+
+async function switchSession(id) {
+  const previous = session;
+  if (id !== previous?.sessionId || !id) {
+    await attach(id);
+    await previous?.disconnect();
+  }
+  if (id) {
+    await restoreTimeline();
+    await rememberSession(session);
+    ui.activity('Session resumed.');
+  } else {
+    screen.entries = [];
+    ui.activity('New conversation ready.');
+  }
+}
+
+function chooseActions(skillsOnly = false) {
+  const items = screen.actions.filter(item => !skillsOnly || /skill/i.test(item.type));
+  screen.choose(skillsOnly ? 'Skills' : 'Commands & skills', items);
+}
+
+async function copyReply() {
+  const reply = screen.entries.findLast(entry => entry.kind === 'agent');
+  if (!reply) throw new Error('No assistant reply to copy.');
+  await new Promise((resolve, reject) => {
+    const child = execFile('/mnt/c/Windows/System32/clip.exe', error => error ? reject(error) : resolve());
+    child.stdin.on('error', reject);
+    child.stdin.end(reply.text, 'utf16le');
+  });
+  ui.activity('Copied Markdown to Windows.');
+}
+
+async function modelControl(intent) {
+  ui.status('Checking available models');
+  if (intent.action === 'list') {
+    const models = await client.listModels();
+    const items = [{ id: 'auto', name: 'Automatic selection' }, ...models.filter(m => m.policy?.state !== 'disabled' && m.id !== 'auto')];
+    screen.choose('Choose model', items.map(({ id, name }) => ({
+      label: id, detail: id === screen.model ? 'Current' : name, value: `/model ${id}`,
+    })));
+    return;
+  }
+  screen.model = await selectModel(client, session, intent.name);
+  ui.text(`Default model: ${screen.model}  ·  Saved for future sessions.`);
+}
+
+async function sessionCommand(command) {
+  const { name, input } = command;
+  const rpc = session.rpc;
+  switch (name) {
+    case 'collect-debug-logs': {
+      if (!await ui.confirm('Save session diagnostics locally? Review the archive before sharing.')) return;
+      const result = await rpc.debug.collectLogs({
+        destination: { kind: 'archive', outputPath: `${process.cwd()}/agentos-debug.tgz`, noOverwrite: true },
+      });
+      return ui.text(`Saved locally: ${result.path}`);
+    }
+    case 'ide': {
+      const state = await rpc.mcp.ide.state();
+      return ui.text(state.connectedIde ? 'IDE connected.' : 'IDE not connected. Starting a connection requires the native CLI.');
+    }
+    case 'limits': {
+      const { quotaSnapshots } = await client.rpc.account.getQuota({});
+      const rows = Object.entries(quotaSnapshots).map(([key, q]) =>
+        `${key}  ${q.isUnlimitedEntitlement ? 'Unlimited' : `${q.remainingPercentage}% remaining`}  ${q.resetDate ?? ''}`);
+      return ui.text(rows.join('\n') || 'No quota data available.');
+    }
+    case 'environments': {
+      const { environments } = await client.rpc.environments.list({});
+      return ui.text(environments.map(env => `${env.name} · ${env.kind} · ${env.status}`).join('\n') || 'No environments available.');
+    }
+    case 'restart': {
+      const id = session.sessionId;
+      await disconnect();
+      if (await connect(false, controller.signal)) await switchSession(id);
+      return;
+    }
+    case 'refine': {
+      const prompt = input || await ui.ask('What prompt should I improve?');
+      if (!prompt) return;
+      const draft = await client.createSession({
+        model: screen.model, tools: { availableTools: [] },
+        permissions: { mode: 'manual', sandbox: { enabled: true }, onRequest: () => ({ kind: 'reject' }) },
+      });
+      const stop = () => draft.abort().catch(error => screen.add('error', error.message));
+      controller.signal.addEventListener('abort', stop, { once: true });
+      try {
+        ui.status('Refining prompt');
+        const result = await draft.sendAndWait({ prompt: `Rewrite this request clearly, in its original language. Return only the edited prompt. Do not perform the task.\n${prompt}` });
+        if (!result?.data.content) throw new Error('No refined prompt returned.');
+        screen.setDraft(result.data.content);
+      } finally {
+        controller.signal.removeEventListener('abort', stop);
+        await draft.disconnect();
+      }
+      return;
+    }
+    case 'resume': {
+      const sessions = (await client.listSessions({ workingDirectory: process.cwd() }))
+        .filter(s => !s.isRemote && s.sessionId !== session.sessionId);
+      if (input) {
+        const match = sessions.filter(s => s.sessionId.startsWith(input) || s.summary === input);
+        if (match.length !== 1) throw new Error('Choose a unique local session from /resume.');
+        return switchSession(match[0].sessionId);
+      }
+      if (!sessions.length) return ui.text('No earlier sessions in this workspace.');
+      return screen.choose('Resume session', sessions.map(s => ({
+        label: s.summary || s.sessionId, detail: s.modifiedTime.toLocaleString(), value: `/resume ${s.sessionId}`,
+      })));
+    }
+    case 'fork': {
+      if (/^worktree\b/.test(input)) throw new Error('Worktree forks require the native CLI.');
+      const fork = await client.rpc.sessions.fork({ sessionId: session.sessionId, name: input || undefined });
+      return switchSession(fork.sessionId);
+    }
+    case 'rewind': {
+      const { points, unavailableReason } = await rpc.history.listRewindPoints();
+      if (!points.length) return ui.text(unavailableReason || 'Nothing to rewind.');
+      if (!input) return screen.choose('Rewind conversation', points.map(p => ({
+        label: p.userMessage, detail: p.timestamp, value: `/rewind ${p.eventId}`,
+      })));
+      const point = points.find(p => p.eventId === input);
+      if (!point) throw new Error('Choose a turn from /rewind.');
+      if (!await ui.confirm(`Remove this turn and later messages? Files will not change.\n${point.userMessage}`)) return;
+      const result = await rpc.history.rewind({ eventId: input, mode: 'conversation' });
+      if (result.error) throw new Error(result.error);
+      await restoreTimeline();
+      return ui.text(result.outcome);
+    }
+    case 'agent':
+    case 'subagents': {
+      if (input) return ui.text(`Agent: ${(await rpc.agent.select({ name: input })).agent.displayName}`);
+      const { agents } = await rpc.agent.list();
+      const items = agents.filter(a => a.userInvocable !== false)
+        .map(a => ({ label: a.displayName, detail: a.description, value: `/agent ${a.name}` }));
+      return items.length ? screen.choose('Agents', items) : ui.text('No selectable agents.');
+    }
+    case 'tasks': {
+      const { tasks } = await rpc.tasks.list();
+      return ui.text(tasks.map(t => `${t.status}  ${t.description}`).join('\n') || 'No running tasks.');
+    }
+    case 'instructions':
+      return ui.text((await rpc.instructions.getSources()).sources.map(s => s.sourcePath).join('\n') || 'No instruction files.');
+    case 'lsp':
+      return ui.text((await rpc.lsp.list({})).configs.map(s => s.id).join('\n') || 'No language servers.');
+    case 'user': {
+      const auth = await client.getAuthStatus();
+      return ui.text(`${auth.login || auth.authType} · ${auth.host || 'github.com'}`);
+    }
+    case 'logout':
+      if (await ui.confirm('Sign out of the current Copilot account?')) {
+        await rpc.account.logout();
+        await disconnect();
+        ui.text('Copilot account signed out. Separate GitHub CLI credentials are unchanged.');
+      }
+      return;
+    case 'ask':
+      if (!input) return screen.setDraft('/ask ');
+      return `Answer this question without modifying files: ${input}`;
+    default:
+      return invoke(session, command, screen, ui);
+  }
+}
+
 async function handle(input, signal) {
+  const slash = parseSlash(input, screen.actions);
+  if (slash) {
+    const { name, input: arg } = slash;
+    if (name === 'help') {
+      if (!arg) return chooseActions();
+      const item = screen.actions.find(a => a.label === `/${arg.replace(/^\//, '')}`);
+      return ui.text(item ? `${item.label} · ${item.type}\n${item.summary}` : 'Command not found.');
+    }
+    if (name === 'history') return screen.showHistory();
+    if (name === 'search') {
+      const items = screen.entries.slice(0, -1).filter(e => ['user', 'agent', 'local'].includes(e.kind))
+        .map(e => ({ label: e.text, detail: e.time, value: e.text, insert: true })).reverse();
+      screen.choose('Search transcript', items);
+      screen.setDraft(arg);
+      return;
+    }
+    if (name === 'copy') return copyReply();
+    if (name === 'feedback') return ui.text('Report AgentOS issues privately: https://github.com/arechen_microsoft/agentos/issues/new');
+    if (name === 'terminal-setup') return ui.text('Alt+Enter or Ctrl+J inserts a newline. Bracketed paste is enabled.');
+    if (name === 'version') return execute(['/usr/local/bin/copilot', '--version'], ui, signal);
+    if (name === 'theme') {
+      if (!arg) return screen.choose('Theme', ['ocean', 'amber', 'mono'].map(label => ({ label, value: `/theme ${label}` })));
+      if (!['ocean', 'amber', 'mono'].includes(arg)) throw new Error('Choose a theme from /theme.');
+      screen.theme = arg;
+      return;
+    }
+    if (['settings', 'config', 'footer', 'statusline'].includes(name)) {
+      if (!arg) return screen.choose('Session settings', screen.actions.filter(a =>
+        ['model', 'permissions', 'theme', 'sandbox', 'user', 'context', 'usage'].includes(a.name)));
+      if (!arg.startsWith('model ')) throw new Error('Open /settings to see supported options.');
+      input = `/${arg}`;
+    }
+    if (['skills', 'skill'].includes(name) && !arg) {
+      await discovery;
+      if (session) await refreshCommands(session, screen);
+      return chooseActions(true);
+    }
+    if (name === 'diff' || name === 'pr') {
+      if (arg) throw new Error(`Use /${name} without arguments, or describe the task.`);
+      return execute(name === 'diff' ? ['/usr/bin/git', '--no-pager', 'diff', '--no-ext-diff', '--no-textconv']
+        : ['/usr/local/bin/gh', 'pr', 'status'], ui, signal);
+    }
+    if (['doctor', 'diagnose'].includes(name)) input = 'check my environment';
+    if (name === 'workspace') input = 'open workspace';
+    if (name === 'github') input = 'connect github';
+    if (name === 'login') input = 'sign in';
+    if (['new', 'clear'].includes(name) && arg) throw new Error('Use /new without arguments to start a conversation.');
+  }
   const command = localCommand(input);
   if (command) {
     ui.status(`Running ${command[0].split('/').pop()}`);
@@ -135,9 +331,9 @@ async function handle(input, signal) {
     if (!distro) throw new Error('Windows Explorer requires WSL.');
     return execute(['/mnt/c/Windows/explorer.exe', `\\\\wsl.localhost\\${distro}\\home\\agent\\workspace`], ui, signal);
   }
-  const intent = modelIntent(input);
+  const intent = input === '/model' ? { action: 'list' } : modelIntent(input);
   if (intent?.action === 'show') {
-    return ui.text(`Default model: ${model}${lastUsed ? `  ·  Last reply: ${lastUsed}` : ''}`);
+    return ui.text(`Default model: ${screen.model}${screen.lastUsed ? `  ·  Last reply: ${screen.lastUsed}` : ''}`);
   }
   ui.status('Preparing session');
   const failure = await warming;
@@ -148,96 +344,66 @@ async function handle(input, signal) {
   }
   signal.throwIfAborted();
   const signIn = /^(sign in|登录|重新登录)$/i.test(input);
-  if ((!session || signIn) && !await connect(signIn, signal)) {
-    return ui.text('Sign-in cancelled. Local checks still work.');
-  }
-  if (signIn) return ui.text('Signed in.');
-  if (intent) {
-    ui.status('Checking available models');
-    if (catalog) {
-      const error = await catalog;
-      catalog = undefined;
-      if (error) ui.activity(`Model discovery failed: ${error.message}. Retrying…`);
-    }
-    signal.throwIfAborted();
-    if (intent.action === 'list') {
-      const models = await client.listModels();
-      return ui.text(['auto', ...models.filter(item => item.policy?.state !== 'disabled')
-        .map(item => item.id)].join('\n'));
-    }
-    model = await selectModel(client, session, intent.name);
-    return ui.text(`Default model: ${model}  ·  Saved for future sessions.`);
-  }
-  const resume = /^(resume last session|继续上次会话|继续上次的工作)$/i.test(input);
-  const fresh = /^(new conversation|新对话|开始新对话)$/i.test(input);
-  if (fresh || resume) {
-    await session?.disconnect();
-    session = lastUsed = undefined;
-  }
+  if ((!session || signIn) && !await connect(signIn, signal)) return ui.text('Sign-in cancelled. Local checks still work.');
+  if (signIn) { await attach(); return ui.text('Signed in.'); }
+  if (intent) return modelControl(intent);
+  if (/^(resume last session|继续上次会话|继续上次的工作)$/i.test(input)) return switchSession(true);
+  if (/^(new conversation|新对话|开始新对话|\/new|\/clear)$/i.test(input)) return switchSession(false);
+  if (!session) await attach();
   signal.throwIfAborted();
-  session ??= await openSession(client, ui, resume, model);
-  if (resume || fresh) return ui.text(resume ? 'Session resumed.' : 'New conversation ready.');
-  signal.throwIfAborted();
+  let prompt = input;
+  if (slash) {
+    const current = parseSlash(input, screen.actions) ?? slash;
+    if (current.name === 'skill') current.name = 'skills';
+    prompt = await sessionCommand(current);
+    if (!prompt) return;
+  }
   await rememberSession(session);
   runningTurn = true;
   try {
-    lastUsed = await turn(session, input, ui);
+    screen.lastUsed = await turn(session, prompt, ui);
   } finally {
     runningTurn = false;
   }
   if (!signal.aborted) {
     const latency = firstReply ? `first text ${firstReply}s  ·  ` : '';
-    ui.activity(`${lastUsed || model}  ·  ${latency}total ${elapsed()}s`);
+    ui.activity(`${screen.lastUsed || screen.model}  ·  ${latency}total ${elapsed()}s`);
   }
 }
 
 function cancel() {
   controller?.abort();
-  activeQuestion?.abort();
-  if (runningTurn) session.abort().catch(error => ui.text(error.message));
+  if (runningTurn) session.abort().catch(error => screen.add('error', error.message));
 }
-rl.on('SIGINT', cancel);
-rl.on('close', () => { closed = true; cancel(); });
-process.on('SIGTERM', () => rl.close());
-process.on('SIGHUP', () => rl.close());
 
-write(`\n${accent('  ◆  AgentOS')}   ${muted(`~/workspace  ·  ${model}  ·  Sandbox`)}\n`);
-write(`  What would you like to do?\n${muted('  Describe a task or type a Linux command.  Ctrl+C stop  ·  Ctrl+D exit')}\n`);
+screen.start(cancel);
+process.on('SIGTERM', () => screen.close());
+process.on('SIGHUP', () => screen.close());
 let warming = warmup().catch(error => error);
+const discovery = installedCatalog().then(installed => {
+  screen.installed = installed;
+  screen.actions = catalog(installed, screen.runtime, screen.skills);
+  screen.schedule();
+}).catch(error => screen.add('error', `Command catalog: ${error.message}`));
 try {
-  while (!closed) {
-    finishLine();
-    write(`${rule()}\n`);
-    activeQuestion = new AbortController();
-    let input;
-    try {
-      input = (await rl.question(accent('  ❯ '), { signal: activeQuestion.signal })).trim();
-    } catch (error) {
-      if (error.name !== 'AbortError') throw error;
-      continue;
-    } finally {
-      activeQuestion = undefined;
-    }
-    if (!input) continue;
-    if (/^(exit|quit|退出|关闭会话)$/i.test(input)) break;
+  while (!screen.closed) {
+    const input = await screen.read();
+    if (screen.closed || /^(exit|quit|退出|关闭会话|\/exit|\/quit)$/i.test(input)) break;
     controller = new AbortController();
-    started = performance.now();
-    firstReply = undefined;
-    ui.status('Working');
+    firstReply = stream = undefined;
+    screen.begin(input);
     try {
       await handle(input, controller.signal);
     } catch (error) {
-      if (!controller.signal.aborted) {
-        ui.text(`AgentOS: ${error.message}`);
-        if (!session) await disconnect();
-      }
+      if (!controller.signal.aborted) screen.add('error', error.message);
     } finally {
       if (controller.signal.aborted) ui.text('Stopped.');
       controller = undefined;
+      screen.end();
     }
   }
 } finally {
-  finishLine();
-  rl.close();
+  screen.closed = true;
+  screen.restore();
   await disconnect();
 }

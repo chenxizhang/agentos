@@ -62,6 +62,37 @@ For a clean shell use `wsl -d AgentOS --exec /bin/bash --noprofile --norc -i`.
 Back up work before changing installations. Do not unregister the distribution
 to repair it: that deletes its entire filesystem.
 
+## Terminal workspace
+
+Start typing a task, or press `/` to browse the installed CLI command list,
+live SDK actions, aliases and skills. Type to filter, use arrows or Page Up/Down,
+Tab to complete a name with space for arguments, Enter to run a selection and
+Escape to go back. `/help name` shows the full description. F1 or Ctrl+P also
+opens the palette without needing to remember a command.
+
+| Input | Result |
+| --- | --- |
+| `/model` | Search the live model catalog and select a model |
+| `/skills` | Discover skills; `/agentos-workspace <task>` invokes one |
+| `/resume` | Pick a local session from the workspace and restore its timeline |
+| `/usage`, `/context`, `/tasks` | View usage, context or background work |
+| `/theme` | Select Ocean, Amber or Mono for this terminal |
+| Ctrl+R, Up/Down | Search or recall inputs in this window |
+| Alt+Enter or Ctrl+J | Insert a line break; bracketed paste stays editable |
+| Page Up/Down, End | Scroll the timeline or return to the latest response |
+| Ctrl+O | Toggle extra tool metadata, not raw arguments or private reasoning |
+| `/copy` | Copy the last assistant response as Markdown to Windows |
+| Ctrl+C, Ctrl+D | Cancel or clear input; close an empty prompt |
+
+`SDK` means the session runtime handles the command. `AgentOS` means a local
+equivalent; not every native subcommand or dialog is implemented. For example,
+`/rewind` affects conversation history only, `/diff` shows unstaged changes,
+and `/settings` presents supported session controls. `CLI only` marks commands
+listed in CLI help that require a different host. These are discoverable but
+not executable here. `Agent skill` marks skills the runtime does not expose
+for direct invocation. No unsupported slash command is sent as a chat prompt.
+The palette is populated asynchronously and may change after sign-in.
+
 ## Design and limits
 
 - Canonical's WSL rootfs supplies systemd, Git, curl and Python. A local Docker
@@ -96,7 +127,7 @@ sha256sum, from the repository root:
 
 ```bash
 bash build/build.sh
-node --test tests/agent.test.js
+node --test tests/*.test.js
 docker run --rm --network none -v "$PWD/tests:/tests:ro" agentos:local bash /tests/launcher.sh
 bash tests/wsl.sh --browser
 ```

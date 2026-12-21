@@ -71,7 +71,9 @@ the sandbox, or open a second shell UI. Ask before destructive actions or extern
 export async function openSession(client, ui, resume, model) {
   const options = sessionOptions(ui, model);
   let session;
-  if (resume) {
+  if (typeof resume === 'string') {
+    session = await client.resumeSession(resume, options);
+  } else if (resume) {
     let id;
     try {
       id = (await readFile(lastSession, 'utf8')).trim();
@@ -114,6 +116,8 @@ export async function turn(session, prompt, ui) {
       ui.status('Waiting for reply');
     } else if (type === 'assistant.usage') {
       actualModel = data.model ?? actualModel;
+    } else if (type === 'session.usage_info' && data.tokenLimit > 0) {
+      ui.context(data.currentTokens, data.tokenLimit);
     } else if (type === 'assistant.message_delta') {
       if (!data.deltaContent) return;
       streamed = true;
@@ -126,7 +130,10 @@ export async function turn(session, prompt, ui) {
       const tool = tools.get(data.toolCallId);
       if (!tool) return;
       tools.delete(data.toolCallId);
-      ui.activity(`${data.success ? '✓' : '✗'} ${tool.name}  ${((performance.now() - tool.start) / 1000).toFixed(1)}s`);
+      const detail = [data.sandboxed && 'Sandboxed', data.fileEdits?.length && `${data.fileEdits.length} file edits`,
+        data.shellExecution?.exitCode != null && `Exit ${data.shellExecution.exitCode}`].filter(Boolean).join(' · ');
+      ui.activity(`${data.success ? '✓' : '✗'} ${tool.name}  ${((performance.now() - tool.start) / 1000).toFixed(1)}s`,
+        detail || (data.success ? 'Completed' : 'Failed'));
       ui.status(tools.size ? `Running ${tools.size} tools` : 'Waiting for reply');
     } else if (type === 'assistant.message') {
       if (!streamed && data.content) {
@@ -137,7 +144,7 @@ export async function turn(session, prompt, ui) {
     }
   });
   try {
-    const result = await session.sendAndWait({ prompt }, 30 * 60 * 1000);
+    const result = await session.sendAndWait(typeof prompt === 'string' ? { prompt } : prompt, 30 * 60 * 1000);
     if (!responded) ui.text(result?.data.content || 'The turn ended without a reply.');
     return actualModel;
   } finally {
