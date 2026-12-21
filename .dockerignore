@@ -3,6 +3,12 @@
 !rootfs/**
 !build/
 !build/**
+!tui/
+tui/**
+!tui/*.js
+!tui/package*.json
+!tui/node_modules/
+!tui/node_modules/**
 !.cache/
 .cache/**
 !.cache/ubuntu.wsl

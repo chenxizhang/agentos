@@ -1,0 +1,28 @@
+#!/bin/bash
+set -uo pipefail
+failed=0
+for tool in copilot gh git python3 node rg jq agent-browser bwrap slirp4netns ip iptables ip6tables unshare nsenter; do
+    if command -v "$tool" >/dev/null; then
+        printf '  ready    %s\n' "$tool"
+    else
+        printf '  missing  %s\n' "$tool"
+        failed=1
+    fi
+done
+if [[ ! -w $HOME/workspace || ! -w $HOME/.config ]]; then
+    echo "Workspace or configuration is not writable."
+    failed=1
+fi
+if [[ ! -w /dev/net/tun ]] || ! unshare -Urn true; then
+    echo "Network sandbox unavailable. Check WSL kernel and namespace support."
+    failed=1
+fi
+if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-user --unshare-net true; then
+    echo "Cannot start bubblewrap. Check the WSL host before running tasks."
+    failed=1
+fi
+if ! timeout 12 curl -fsSI --max-time 10 https://github.com >/dev/null; then
+    echo "Cannot reach GitHub. Check DNS, network and proxy settings."
+    failed=1
+fi
+exit "$failed"

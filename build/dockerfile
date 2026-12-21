@@ -21,7 +21,8 @@ RUN --mount=type=bind,source=.cache,target=/inputs \
     install -m 644 /inputs/*-license /usr/share/doc/agentos/ && \
     chmod 755 /usr/local/bin/{copilot,node,gh}
 COPY rootfs/ /
-RUN chmod 755 /usr/lib/agentos/{oobe,check,edge} /usr/local/bin/agentos && \
+COPY tui/ /usr/lib/agentos/tui/
+RUN chmod 755 /usr/lib/agentos/{oobe,check,edge,doctor} /usr/local/bin/agentos && \
     printf '\n. /usr/lib/agentos/start.sh\n' >> /etc/skel/.bashrc && \
     for skill in /usr/share/agentos/skills/*; do mv "$skill/skill.md" "$skill/SKILL.md"; done && \
     ln -s /opt/agent-browser/skills/agent-browser /usr/share/agentos/skills/agent-browser

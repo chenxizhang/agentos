@@ -1,8 +1,10 @@
 # AgentOS for WSL
 
 AgentOS is a personal, agent-first Ubuntu 24.04 LTS workspace for Windows x64.
-Open it, sign in, and describe the outcome you want. The normal interface is
-GitHub Copilot CLI. Bash remains available for recovery, scripts and IDEs.
+Open it and describe the outcome you want. The only interactive login surface
+is AgentOS, a terminal UI built with the Microsoft Copilot SDK. It talks to
+the bundled Copilot runtime over stdio, without launching its interactive UI.
+Bash remains available for recovery, scripts and IDEs.
 This is a private preview, not an official Ubuntu, Microsoft or GitHub product.
 
 ## Start here
@@ -17,7 +19,8 @@ Organization policies and usage limits still apply. ARM64 is not included.
    the SHA-256 using `Get-FileHash .\agentos-amd64.wsl` in PowerShell, then
    double-click the image. Alternatively use
    `wsl --install --from-file .\agentos-amd64.wsl`.
-2. Press Enter and approve Copilot in Edge. The first launch creates a local
+2. Type a request in any language. If needed, confirm sign-in in the terminal
+   and authorize GitHub in Edge. The first launch creates a local
    `agent` account automatically. No Windows or Linux password is needed.
    If no credential store is available, Copilot may ask to store credentials
    in plain text in the guest. Decline if that is unacceptable. Never paste
@@ -25,25 +28,21 @@ Organization policies and usage limits still apply. ARM64 is not included.
 3. Try: **Create a sample expense CSV, summarize it by category, check that
    the totals match, and save the report beside the CSV.** Work persists in
    `\\wsl.localhost\AgentOS\home\agent\workspace` in Windows Explorer.
-4. Exit Copilot to return to the numbered menu. On subsequent launches the
-   interactive login opens Copilot automatically. Choose **2** for a previous
-   session. The onboarding marker is not a credential or an auth check.
+4. Approve individual actions only after reading their details. Enter declines
+   by default. Ctrl+C stops work and Ctrl+D closes an empty prompt. Ask to
+   **resume last session** or start a **new conversation** without switching UI.
 
-| Menu | Action |
-| --- | --- |
-| 1 / Enter | Start a new session in `~/workspace` |
-| 2 | Pick a session to resume |
-| 3 | Repeat browser sign-in if authorization expired |
-| 4 | Check tools, workspace, namespaces, bubblewrap and GitHub connectivity |
-| 5 | Recreate missing directories and default settings without replacing edits |
-| 6 | Open ordinary Bash; `exit` returns to the menu |
-| 7 | Connect GitHub CLI separately for repository operations |
-| 8 | Download Chrome for Testing into the guest for agent-browser |
-| 9 | Open the workspace in Windows Explorer |
-| 0 | Close AgentOS |
+The same input accepts requests like **check my environment**, **open workspace**,
+**install browser** and **sign in**. Missing workspace directories and initial
+settings are restored on startup. GitHub CLI has separate authorization.
+Fixed checks such as `pwd`, `ls`, `whoami` and `gh auth status` run locally
+without a model. Other commands, pipelines and development requests go through
+the agent, not a shell parser. They require connectivity and may be sent to the
+model. Do not paste secrets. This is not a persistent interactive Bash PTY;
+full-screen programs like vim and interactive SSH are not supported inline.
 
-The menu works without GitHub or a model. If startup fails, use PowerShell:
-`wsl -d AgentOS --cd /home/agent --exec /usr/local/bin/agentos menu`.
+If startup fails, use PowerShell:
+`wsl -d AgentOS --cd /home/agent --exec /usr/local/bin/agentos doctor`.
 For a clean shell use `wsl -d AgentOS --exec /bin/bash --noprofile --norc -i`.
 Back up work before changing installations. Do not unregister the distribution
 to repair it: that deletes its entire filesystem.
@@ -59,7 +58,9 @@ to repair it: that deletes its entire filesystem.
 - WSL OOBE only creates UID 1000 and its directories. There is no sudo grant.
   Interactive Bash login hands off to `agentos`; noninteractive commands and
   nested shells keep Bash. The launcher scopes the Edge bridge to login,
-  uses Linux executables, and starts Copilot with `--sandbox --no-auto-update`.
+  uses Linux executables, and starts a headless SDK session with manual
+  permission callbacks and sandboxing. Fixed local checks, authentication,
+  browser installation and opening Explorer are host actions, not model tools.
   Skills cover workspace tasks, support and browser automation.
 - New users start with manual approvals and sandbox denials for `/mnt/c`,
   `/mnt/d` and `/mnt/e`. Copy only the input files you want to share.
@@ -75,12 +76,13 @@ to repair it: that deletes its entire filesystem.
 
 ## Build and verify locally
 
-On Linux x86-64 with Docker Engine/BuildKit, Bash, GNU tar, gzip, curl and
+On Linux x86-64 with Docker Engine/BuildKit, Node.js 24+, npm, Bash, GNU tar, gzip, curl and
 sha256sum, from the repository root:
 
 ```bash
 bash build/build.sh
-docker run --rm -i --network none agentos:local bash -s < tests/launcher.sh
+node --test tests/agent.test.js
+docker run --rm --network none -v "$PWD/tests:/tests:ro" agentos:local bash /tests/launcher.sh
 bash tests/wsl.sh --browser
 ```
 
@@ -88,8 +90,8 @@ The last command runs **from WSL** with Windows interop enabled. It registers
 a uniquely named temporary distro, checks first boot and a guest login PTY,
 tests optional Chrome startup, terminates that guest, verifies persistent
 data after restart, and unregisters only the temporary guest. Omit `--browser`
-to skip the browser download. The container tests use a fake login and CLI
-to cover rejection, retry, session resume and repair without personal tokens.
+to skip the browser download. The terminal tests run in a clean account,
+decline the inline sign-in request and verify offline actions remain usable.
 Real OAuth, an authorized model response, Windows UI and end-to-end sandbox
 tool execution require manual acceptance. Never put login state in the image.
 

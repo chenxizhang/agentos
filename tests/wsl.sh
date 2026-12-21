@@ -12,7 +12,7 @@ run() {
 }
 # WSL interop pipes do not carry the calling terminal into the guest.
 "$wsl" -d "$name" --cd / </dev/null
-printf '0\n' | run script -qec 'bash -il' /dev/null | grep -F 'AgentOS [1]'
+run python3 - < ../tests/terminal.py
 run bash -ec '
     test "$(id -u)" = 1000
     test "$USER" = agent

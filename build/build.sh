@@ -13,10 +13,12 @@ while read -r digest name url; do
     echo "$digest  $file" | sha256sum -c -
 done < build/artifacts
 
+npm ci --prefix tui --ignore-scripts --omit=optional --no-fund
 docker build -f build/dockerfile -t agentos:local .
 docker run --rm --network none agentos:local bash /usr/lib/agentos/check
 docker run --rm --network none agentos:local dpkg-query -W > dist/packages.tsv
 awk '{print $2 "\t" $1 "\t" $3}' build/artifacts >> dist/packages.tsv
+node -e 'for (const [name,p] of Object.entries(require("./tui/package-lock.json").packages)) if (name && !p.optional) console.log([name,p.version,p.integrity].join("\t"))' >> dist/packages.tsv
 cid=$(docker create agentos:local /bin/true)
 trap 'docker rm "$cid" >/dev/null' EXIT
 docker export "$cid" | tar --delete -f - .dockerenv etc/hostname etc/hosts etc/resolv.conf |

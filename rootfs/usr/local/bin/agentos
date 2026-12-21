@@ -1,104 +1,15 @@
 #!/bin/bash
-set -uo pipefail
+set -euo pipefail
 umask 077
 export AGENTOS_ACTIVE=1 COPILOT_AUTO_UPDATE=false
 export PATH="$HOME/.local/bin:$PATH" NPM_CONFIG_PREFIX="$HOME/.local"
-state="$HOME/.config/agentos"
-workspace="$HOME/workspace"
-edge=/usr/lib/agentos/edge
-
-doctor() {
-    local tool failed=0
-    printf 'AgentOS | %s | workspace: %s\n' "${WSL_DISTRO_NAME:-Linux}" "$workspace"
-    for tool in copilot gh git python3 node rg jq agent-browser bwrap slirp4netns ip iptables ip6tables unshare nsenter; do
-        if command -v "$tool" >/dev/null; then
-            printf '  ready    %s\n' "$tool"
-        else
-            printf '  missing  %s\n' "$tool"
-            failed=1
-        fi
-    done
-    if [[ ! -d $workspace || ! -w $workspace ]]; then
-        echo "Workspace missing or not writable. Select Repair."
-        failed=1
-    fi
-    if [[ ! -w /dev/net/tun ]] || ! unshare -Urn true; then
-        echo "Network sandbox unavailable. Check WSL kernel and namespace support."
-        failed=1
-    fi
-    if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-user --unshare-net true; then
-        echo "Cannot start bubblewrap. Check the WSL host before running tasks."
-        failed=1
-    fi
-    if ! timeout 12 curl -fsSI --max-time 10 https://github.com >/dev/null; then
-        echo "Cannot reach GitHub. Check DNS, network and proxy settings."
-        failed=1
-    fi
-    return "$failed"
-}
-
-repair() {
-    mkdir -p "$state" "$workspace" "$HOME/.copilot" "$HOME/.local/bin" || return 1
-    if [[ ! -e $HOME/.copilot/settings.json ]]; then
-        cp -n /etc/skel/.copilot/settings.json "$HOME/.copilot/" || return 1
-    fi
-}
-
-sign_in() {
-    echo "Authorize GitHub Copilot in Windows Edge. Cancel to return to the menu."
-    if BROWSER="$edge" GH_BROWSER="$edge" copilot login --web-flow; then
-        touch "$state/onboarded"
-    else
-        echo "Login did not complete. Retry when online or choose Diagnostics." >&2
-        return 1
-    fi
-}
-
-session() {
-    cd "$workspace" || return 1
-    echo "Describe your task in any language. Exit Copilot to return to AgentOS."
-    copilot --sandbox --no-auto-update "$@"
-}
-
-case ${1:-} in
-    doctor) doctor; exit $? ;;
-    menu|'') ;;
-    *) echo "Usage: agentos [menu|doctor]" >&2; exit 2 ;;
-esac
-[[ $EUID != 0 && -t 0 && -t 1 ]] || { echo "Use an interactive, non-root account." >&2; exit 1; }
-trap 'echo "Cancelled."' INT
-echo "AgentOS | Your personal Ubuntu workspace"
-printf 'Windows files: \\\\wsl.localhost\\%s\\home\\agent\\workspace\n' "${WSL_DISTRO_NAME:-AgentOS}"
-if ! repair; then
-    echo "Could not initialize the workspace. Use the recovery terminal." >&2
-elif [[ ${1:-} != menu && -f $state/onboarded ]]; then
-    session || echo "Session ended with an error. Try Diagnostics or Sign in." >&2
+if [[ ${1:-} == doctor ]]; then
+    exec /usr/lib/agentos/doctor
 fi
-while true; do
-    if [[ ! -f $state/onboarded ]]; then
-        echo "Welcome! Press Enter to sign in and start. No Linux password required."
-    fi
-    printf '\n  1 Start Copilot     2 Resume work     3 Sign in again\n'
-    printf '  4 Diagnostics       5 Repair          6 Terminal\n'
-    printf '  7 Connect gh        8 Install browser 9 Open workspace in Explorer\n'
-    printf '  0 Exit\n'
-    read -r -p "AgentOS [1] > " choice || exit 0
-    case $choice in
-        1|2|'')
-            [[ -f $state/onboarded ]] || sign_in || continue
-            args=()
-            [[ $choice == 2 ]] && args+=(--resume)
-            session "${args[@]}" || echo "Session failed. Try Diagnostics or Sign in." >&2 ;;
-        3) sign_in || continue ;;
-        4) doctor || echo "One or more checks failed." ;;
-        5) repair && echo "Restored missing directories and settings; existing files preserved." ||
-               echo "Repair failed. Check disk space and permissions." >&2 ;;
-        6) (cd "$HOME" && bash -i) ;;
-        7) GH_BROWSER="$edge" gh auth login --hostname github.com --web --git-protocol https ||
-               echo "GitHub CLI authorization failed." >&2 ;;
-        8) agent-browser install || echo "Browser download failed. Check your network." >&2 ;;
-        9) /mnt/c/Windows/explorer.exe "$(wslpath -w "$workspace")" ;;
-        0|q) exit 0 ;;
-        *) echo "Choose a number from 0 to 9." ;;
-    esac
-done
+[[ $EUID != 0 && -t 0 && -t 1 ]] || { echo "Use an interactive, non-root account." >&2; exit 1; }
+mkdir -p "$HOME/workspace" "$HOME/.config/agentos" "$HOME/.local/bin" "$HOME/.copilot"
+if [[ ! -e $HOME/.copilot/settings.json ]]; then
+    cp -n /etc/skel/.copilot/settings.json "$HOME/.copilot/"
+fi
+cd "$HOME/workspace"
+exec /usr/local/bin/node /usr/lib/agentos/tui/main.js
