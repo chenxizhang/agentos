@@ -100,6 +100,9 @@ export async function turn(session, prompt, ui) {
   let thinking = false;
   ui.status('Waiting for model');
   const off = session.on(event => {
+    if (event.type === 'tool.execution_complete') {
+      for (const edit of event.data.fileEdits ?? []) ui.file?.(edit.path);
+    }
     if (event.agentId) return;
     const { type, data } = event;
     if (type === 'assistant.turn_start') {

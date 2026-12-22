@@ -107,7 +107,12 @@ opens the palette without needing to remember a command.
 | `/theme` | Select Ocean, Amber or Mono for this terminal |
 | Ctrl+R, Up/Down | Search or recall inputs in this window |
 | Alt+Enter or Ctrl+J | Insert a line break; bracketed paste stays editable |
+| Mouse wheel | Scroll chat, a picker or the preview without changing your draft |
 | Page Up/Down, End | Scroll the timeline or return to the latest response |
+| F8, `/canvas` | Toggle the live preview, including during generation with F8 |
+| F6, `/files` | Search recent workspace files and pin the selection |
+| F7 / F9 | Pin the previous or next file |
+| Ctrl+Page Up/Down | Scroll the preview independently |
 | Ctrl+O | Toggle extra tool metadata, not raw arguments or private reasoning |
 | `/copy` | Copy the last assistant response as Markdown to Windows |
 | Ctrl+C, Ctrl+D | Cancel or clear input; close an empty prompt |
@@ -120,6 +125,32 @@ listed in CLI help that require a different host. These are discoverable but
 not executable here. `Agent skill` marks skills the runtime does not expose
 for direct invocation. No unsupported slash command is sent as a chat prompt.
 The palette is populated asynchronously and may change after sign-in.
+
+### Canvas
+
+Ask to **open canvas**, type **preview report.md**, or use `/preview path`.
+The pane follows the newest workspace file until you pin one. Use `/canvas live`
+to follow new files again. The pane sits on the right at 76 columns or wider
+and stacks above the conversation in narrow windows with at least 15 rows.
+Use Shift while selecting text if the terminal reserves mouse input for apps.
+
+Canvas watches only while open. It previews Markdown, numbered source or plain
+text (first 64 KiB), and true-color terminal thumbnails of non-interlaced PNGs
+and JPEGs (12 MiB, 16 MP maximum). It does not run HTML or send file contents
+to the model. It skips hidden paths, symlinks and common dependency trees.
+Discovery is bounded to 80 directories, 1,500 entries and 100 recent files;
+use a workspace-relative path for other files. Do not place secrets in
+previewable files. Close Canvas before sharing the terminal.
+
+### Runtime choice
+
+Keep the Node SDK and terminal together while skills use both Node and Python.
+An all-Rust UI would still need those runtimes in the development images.
+Image decoding runs in a time-limited child process; the editor, renderer and
+preview model remain separate from Copilot session handling. If sustained
+render latency becomes an issue, profile long transcripts, large pastes and
+image refreshes first. Compare a Rust renderer using Ratatui and Crossterm
+against those same workloads before replacing the SDK or adding IPC.
 
 ## Design and limits
 

@@ -62,9 +62,17 @@ try:
     expect("Local")
     expect("agent")
     expect("Ready")
+    os.write(fd, "草稿".encode() + b"\x1b[<64;10;10M")
+    expect("草稿")
+    expect("End to follow")
+    os.write(fd, b"\x15\x1b[19~")
+    expect("Canvas")
+    expect("Live")
+    os.write(fd, b"\x1b[19~")
     assert b"Choose a number" not in transcript
     assert b"Copilot CLI" not in transcript
     send("退出")
+    expect("\x1b[?1006l")
     expect("\x1b[?1049l")
     signal.alarm(10)
     _, result = os.waitpid(pid, 0)

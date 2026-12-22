@@ -1,11 +1,13 @@
 import { emitKeypressEvents } from 'node:readline';
 import { stdin, stdout } from 'node:process';
 import { clean, frame } from './render.js';
+import { Canvas } from './canvas.js';
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const spinner = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 
 export class Terminal {
+  canvas = new Canvas(() => this.schedule());
   entries = [];
   history = [];
   actions = [];
@@ -23,7 +25,7 @@ export class Terminal {
 
   start(cancel) {
     this.cancel = cancel;
-    stdout.write('\x1b[?1049h\x1b[?2004h\x1b[2J');
+    stdout.write('\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[2J');
     process.once('exit', () => this.restore());
     stdin.setRawMode(true);
     emitKeypressEvents(stdin);
@@ -36,11 +38,12 @@ export class Terminal {
   restore() {
     if (this.restored) return;
     this.restored = true;
+    this.canvas.close();
     clearInterval(this.clock);
     clearTimeout(this.refresh);
     stdin.setRawMode(false);
     stdin.pause();
-    stdout.write('\x1b[0m\x1b[?25h\x1b[?2004l\x1b[?1049l');
+    stdout.write('\x1b[0m\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1049l');
   }
 
   close() {
@@ -70,6 +73,8 @@ export class Terminal {
     this.elapsed = ((performance.now() - this.started) / 1000).toFixed(1);
     const view = frame(this, cols, Math.max(8, rows));
     this.scroll = view.offset;
+    this.anchor = view.anchor;
+    this.canvasArea = view.canvasArea;
     const lines = view.lines.slice(-rows).map(line => {
       if (this.theme === 'mono') return line.replace(/\x1b\[38;5;\d+m/g, '');
       if (this.theme === 'amber') return line.replaceAll('38;5;81m', '38;5;215m').replaceAll('38;5;141m', '38;5;179m');
@@ -187,6 +192,28 @@ export class Terminal {
     this.historyIndex = undefined;
   }
 
+  wheel(button, x, y) {
+    const direction = (button & 67) === 64 ? -1 : (button & 67) === 65 ? 1 : 0;
+    if (!direction) return;
+    const area = this.canvasArea;
+    const picker = this.picker;
+    if (area && x >= area.x && y <= area.bottom) {
+      this.canvas.offset = Math.max(0, this.canvas.offset + direction * 3);
+    } else if (picker?.items.length) {
+      this.index = Math.min(picker.items.length - 1, Math.max(0, picker.index + direction));
+    } else {
+      this.scroll = Math.max(0, this.scroll - direction * 3);
+    }
+    this.schedule();
+  }
+
+  async showFiles(requested = false) {
+    if (!this.canvas.visible) await this.canvas.show();
+    if ((!this.busy || requested) && this.canvas.visible && this.canvas.files.length) {
+      this.choose('Preview file', this.canvas.files.map(path => ({ label: path, value: `/preview ${path}` })));
+    }
+  }
+
   key(value, key) {
     if (!key || this.closed) return;
     const { name, ctrl, meta, sequence } = key;
@@ -195,6 +222,34 @@ export class Terminal {
       if (name !== 'paste-end') { this.paste += sequence; return; }
       this.edit(clean(this.paste));
       this.paste = undefined;
+      return this.draw();
+    }
+    // Node emits the SGR prefix and each following character as individual keys.
+    if (sequence === '\x1b[<') { this.mouse = ''; return; }
+    if (this.mouse !== undefined) {
+      if (/^[\d;]$/.test(sequence) && this.mouse.length < 32) {
+        this.mouse += sequence;
+        return;
+      }
+      const report = this.mouse;
+      this.mouse = undefined;
+      if (sequence === 'M' || sequence === 'm') {
+        if (sequence === 'M' && /^\d+;\d+;\d+$/.test(report)) this.wheel(...report.split(';').map(Number));
+        return;
+      }
+    }
+    if (name === 'f8') {
+      if (this.canvas.visible) this.canvas.close();
+      else void this.canvas.show();
+      return this.draw();
+    }
+    if (name === 'f6' && !this.busy) return void this.showFiles();
+    if (this.canvas.visible && (name === 'f7' || name === 'f9')) {
+      void this.canvas.move(name === 'f7' ? -1 : 1);
+      return;
+    }
+    if (this.canvas.visible && ctrl && (name === 'pageup' || name === 'pagedown')) {
+      this.canvas.offset = Math.max(0, this.canvas.offset + (name === 'pageup' ? -1 : 1) * Math.max(1, (stdout.rows || 24) - 5));
       return this.draw();
     }
     const picker = this.picker;

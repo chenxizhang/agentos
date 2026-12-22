@@ -137,7 +137,7 @@ function pickerRows(picker, cols, height) {
   return rows;
 }
 
-export function frame(state, columns, height) {
+function chatFrame(state, columns, height) {
   const cols = Math.max(20, columns - 1);
   const { entries, picker, busy, asking, scroll, expanded, model, context, status, draft, caret } = state;
   const input = layoutInput(draft, caret, cols - 7);
@@ -150,10 +150,15 @@ export function frame(state, columns, height) {
   const options = picker && room >= 4 ? pickerRows(picker, cols, Math.min(room, 9)) : [];
   const available = room - options.length;
   let body = [];
-  for (let i = entries.length - 1; i >= 0 && body.length < available + scroll; i--) {
+  // Keep the same transcript rows on screen as new output streams below them.
+  const anchor = scroll > 0 && state.anchor;
+  const anchorIndex = anchor ? entries.lastIndexOf(anchor.entry) : -1;
+  let requested = scroll;
+  for (let i = entries.length - 1; i >= 0 && (i >= anchorIndex && anchorIndex >= 0 || body.length < available + requested); i--) {
     body = entryRows(entries[i], cols, expanded).concat(body);
+    if (i === anchorIndex && anchor.cols === cols) requested += body.length - anchor.rows;
   }
-  const offset = Math.min(scroll, Math.max(0, body.length - available));
+  const offset = Math.max(0, Math.min(requested, body.length - available));
   if (!entries.length && !picker) body = welcome(cols, available);
   const end = body.length - offset;
   lines.push(...body.slice(Math.max(0, end - available), end));
@@ -176,7 +181,84 @@ export function frame(state, columns, height) {
   lines.push(border('╰' + '─'.repeat(cols - 2) + '╯'));
   const hints = picker ? '↑↓ choose   Tab complete   Enter run   Esc back   PgUp/PgDn page' :
     busy ? 'Ctrl+C stop   PgUp/PgDn scroll   Ctrl+O tools' :
-    'F1 actions   Ctrl+R history   Alt+Enter newline   Ctrl+O tools   Ctrl+D exit';
+    'F1 actions   F8 Canvas   Ctrl+R history   Alt+Enter newline   Ctrl+O tools   Ctrl+D exit';
   lines.push(muted(` ${hints}`));
-  return { lines: lines.map(s => fit(s, Math.max(1, columns - 1))), row, col: input.cursorX + 5, offset };
+  const tail = entries.at(-1);
+  return { lines: lines.map(s => fit(s, Math.max(1, columns - 1))), row, col: input.cursorX + 5, offset,
+    anchor: offset && tail ? { entry: tail, rows: tail.cached.lines.length, cols } : undefined };
+}
+
+function raster({ w, h, rgb }, cols, rows) {
+  const scale = Math.min(cols / w, rows * 2 / h);
+  const size = Math.max(1, Math.round(w * scale));
+  const count = Math.max(1, Math.round(h * scale / 2));
+  const color = (x, y) => {
+    const i = 3 * (Math.floor(y * h / (count * 2)) * w + Math.floor(x * w / size));
+    return `${rgb[i]};${rgb[i + 1]};${rgb[i + 2]}`;
+  };
+  return Array.from({ length: count }, (_, y) => {
+    let line = ' '.repeat(Math.floor((cols - size) / 2));
+    for (let x = 0; x < size; x++) line += `\x1b[38;2;${color(x, y * 2)};48;2;${color(x, y * 2 + 1)}m▀`;
+    return line + '\x1b[0m';
+  });
+}
+
+function canvasRows(canvas, cols, height) {
+  const { content, files, follow } = canvas;
+  const room = height - 4;
+  const name = clean(content?.path || 'No recent files').replaceAll('\n', ' ');
+  const index = files.indexOf(content?.path);
+  const label = index >= 0 ? `${index + 1}/${files.length}` : '';
+  const lines = [
+    between(cyan(bold('Canvas')), follow ? mint('● Live') : purple('Pinned'), cols),
+    between(fit(name, Math.max(5, cols - width(label) - 1)), muted(label), cols),
+    edge('─'.repeat(cols)),
+  ];
+  let body;
+  if (!content || content.message) {
+    body = split(clean(content?.message || 'Waiting for workspace files. Use /preview path to select one.'), cols, true);
+  } else if (content.cache?.cols === cols && content.cache.room === room) {
+    body = content.cache.rows;
+  } else {
+    if (content.image) {
+      body = raster(content.image, cols, room);
+    } else if (['.md', '.markdown'].includes(content.ext)) {
+      body = markdown(content.text, cols);
+    } else {
+      body = clean(content.text).split('\n').flatMap((line, i) =>
+        split(codeLine(line), cols - 6).map((part, j) => muted(j ? '      ' : `${String(i + 1).padStart(5)} `) + part));
+    }
+    if (content.truncated) body.push(gold('Preview limited to 64 KiB'));
+    content.cache = { cols, room, rows: body };
+  }
+  canvas.offset = Math.min(canvas.offset, Math.max(0, body.length - room));
+  lines.push(...body.slice(canvas.offset, canvas.offset + room));
+  while (lines.length < height - 1) lines.push('');
+  const size = content?.image && `${content.image.width}×${content.image.height}`;
+  lines.push(between(muted('F6 list  F7/9 ±  F8 close'), muted(canvas.warning || size || `${canvas.offset + 1}/${body.length}`), cols));
+  return lines.map(line => fit(line, cols));
+}
+
+export function frame(state, columns, height) {
+  if (!state.canvas?.visible) return chatFrame(state, columns, height);
+  if (columns < 76 || height < 12) {
+    if (height < 15 || columns < 24) {
+      const view = chatFrame(state, columns, height);
+      view.lines[1] = fit(gold(' Widen window for Canvas'), Math.max(1, columns - 1));
+      return view;
+    }
+    const count = Math.floor(height * 0.45);
+    const view = chatFrame(state, columns, height - count);
+    view.lines.unshift(...canvasRows(state.canvas, columns - 1, count));
+    view.row += count;
+    view.canvasArea = { x: 1, bottom: count };
+    return view;
+  }
+  const right = Math.floor(columns * 0.42);
+  const left = columns - right - 3;
+  const view = chatFrame(state, left + 1, height);
+  const panel = canvasRows(state.canvas, right - 1, height);
+  view.lines = view.lines.map((line, i) => line + ' '.repeat(Math.max(0, left - width(line))) + edge(' │ ') + panel[i]);
+  view.canvasArea = { x: left + 2, bottom: height };
+  return view;
 }

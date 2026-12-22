@@ -13,6 +13,7 @@ let client, session, controller, firstReply, stream, runningTurn;
 let pending = Promise.resolve();
 const elapsed = () => ((performance.now() - screen.started) / 1000).toFixed(1);
 const ui = {
+  file(path) { screen.canvas.changed(path); },
   text(message) { screen.add('local', message); },
   activity(message, detail) { screen.add(detail ? 'tool' : 'meta', message, detail); },
   context(used, limit) {
@@ -271,8 +272,19 @@ async function sessionCommand(command) {
 
 async function handle(input, signal) {
   const slash = parseSlash(input, screen.actions);
+  if (/^(打开预览|打开画布|open canvas|show preview)$/i.test(input)) return screen.canvas.show();
+  if (/^(关闭预览|关闭画布|close canvas|hide preview)$/i.test(input)) return screen.canvas.close();
+  if (/^(查看最近文件|浏览文件|show recent files|\/files)$/i.test(input)) {
+    return screen.showFiles(true);
+  }
+  const preview = input.match(/^(?:预览(?:文件)?|preview)\s+(.+)$/i);
+  if (preview) return screen.canvas.show(preview[1]);
   if (slash) {
     const { name, input: arg } = slash;
+    if (name === 'canvas' || name === 'preview') {
+      if (arg === 'close' || (!arg && screen.canvas.visible && name === 'canvas')) return screen.canvas.close();
+      return screen.canvas.show(arg === 'live' ? '' : arg);
+    }
     if (name === 'help') {
       if (!arg) return chooseActions();
       const item = screen.actions.find(a => a.label === `/${arg.replace(/^\//, '')}`);
