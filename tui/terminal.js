@@ -51,7 +51,7 @@ export class Terminal {
     clearTimeout(this.refresh);
     stdin.setRawMode(false);
     stdin.pause();
-    stdout.write('\x1b[0m\x1b[?25h\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[?1049l');
+    stdout.write('\x1b[0m\x1b[?25h\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?2004l\x1b[?1049l');
   }
 
   close() {
@@ -90,6 +90,12 @@ export class Terminal {
     this.scroll = view.offset;
     this.anchor = view.anchor;
     this.canvasArea = view.canvasArea;
+    this.webArea = view.webArea;
+    const hover = !!view.webArea && !this.asking;
+    if (hover !== this.hover) {
+      this.hover = hover;
+      stdout.write(hover ? '\x1b[?1002l\x1b[?1003h' : '\x1b[?1003l\x1b[?1002h');
+    }
     const lines = view.lines.slice(-rows).map(line => {
       if (this.theme === 'mono') return line.replace(/\x1b\[38;5;\d+m/g, '');
       if (this.theme === 'amber') return line.replaceAll('38;5;81m', '38;5;215m').replaceAll('38;5;141m', '38;5;179m');
@@ -99,7 +105,7 @@ export class Terminal {
     this.graphic = view.graphic;
     this.previous = lines;
     const row = Math.max(1, view.row - (view.lines.length - lines.length));
-    const cursor = this.canvas.fullscreen ? '' : `\x1b[${row};${Math.min(cols, view.col)}H\x1b[?25h`;
+    const cursor = this.canvas.fullscreen || this.canvas.web?.focused ? '' : `\x1b[${row};${Math.min(cols, view.col)}H\x1b[?25h`;
     stdout.write(`\x1b[?25l${output}${cursor}`);
   }
 
@@ -159,6 +165,7 @@ export class Terminal {
   async ask(label, signal) {
     signal.throwIfAborted();
     const saved = this.draft;
+    if (this.canvas.web) this.canvas.web.focused = false;
     this.canvas.fullscreen = false;
     this.asking = true;
     this.scroll = 0;
@@ -213,7 +220,9 @@ export class Terminal {
     const area = this.canvasArea;
     const picker = this.picker;
     if (area && x >= area.x && y <= area.bottom) {
-      if (this.canvas.content?.image) {
+      if (this.canvas.web) {
+        this.canvas.web.pointer('mouseWheel', this.webArea, x, y, direction * 110);
+      } else if (this.canvas.content?.image) {
         this.canvas.adjust(this.canvas.zoom * (direction < 0 ? 1.25 : 0.8), this.canvas.panX, this.canvas.panY);
       } else this.canvas.offset = Math.max(0, this.canvas.offset + direction * 3);
     } else if (picker?.items.length) {
@@ -225,12 +234,25 @@ export class Terminal {
   }
 
   pointer(button, x, y, release, cols = stdout.columns || 80) {
-    if (release) { this.dragging = false; return; }
+    const { web } = this.canvas;
+    if (release) {
+      if (web?.pressed) web.pointer('mouseReleased', this.webArea, x, y);
+      this.dragging = false;
+      return;
+    }
     if (button & 64) return this.wheel(button, x, y);
-    if ((button & 3) !== 0 || !this.canvasArea?.divider) return;
-    if (!(button & 32)) this.dragging = Math.abs(x - this.canvasArea.divider) <= 1;
+    if ((button & 35) === 35 && !this.asking) {
+      web?.pointer('mouseMoved', this.webArea, x, y);
+      return;
+    }
+    if ((button & 3) !== 0) return;
+    if (!(button & 32)) this.dragging = this.canvasArea?.divider && Math.abs(x - this.canvasArea.divider) <= 1;
     if (this.dragging) {
       this.canvas.ratio = Math.min(cols - 35, Math.max(26, cols - x - 1)) / cols;
+      this.schedule();
+    } else if (web?.picture && !this.asking) {
+      if (button & 32) web.pointer('mouseMoved', this.webArea, x, y);
+      else web.focused = !!web.pointer('mousePressed', this.webArea, x, y);
       this.schedule();
     }
   }
@@ -249,7 +271,8 @@ export class Terminal {
     if (name === 'paste-start') { this.paste = ''; return; }
     if (this.paste !== undefined) {
       if (name !== 'paste-end') { this.paste += sequence; return; }
-      if (!this.canvas.fullscreen) this.edit(clean(this.paste));
+      if (this.canvas.web?.focused) this.canvas.web.send({ type: 'input_insert_text', text: clean(this.paste) });
+      else if (!this.canvas.fullscreen) this.edit(clean(this.paste));
       this.paste = undefined;
       return this.draw();
     }
@@ -267,6 +290,14 @@ export class Terminal {
         return;
       }
     }
+    if (name === 'f4' && !this.asking && this.canvas.content?.html) {
+      void this.canvas.interact();
+      return;
+    }
+    if (name === 'f5' && this.canvas.web && !this.asking) {
+      void this.canvas.interact(true);
+      return;
+    }
     if (name === 'f10' && !this.asking) {
       this.canvas.fullscreen = !this.canvas.fullscreen;
       if (!this.canvas.visible) void this.canvas.show();
@@ -279,10 +310,20 @@ export class Terminal {
     }
     if (name === 'f6' && !this.busy) {
       this.canvas.fullscreen = false;
+      if (this.canvas.web) this.canvas.web.focused = false;
       return void this.showFiles();
     }
     if (this.canvas.visible && (name === 'f7' || name === 'f9')) {
       void this.canvas.move(name === 'f7' ? -1 : 1);
+      return;
+    }
+    if (this.canvas.web?.focused) {
+      if (name === 'escape' || (ctrl && name === 'c')) {
+        this.canvas.web.focused = false;
+        this.canvas.fullscreen = false;
+        return this.draw();
+      }
+      this.canvas.web.key(value, key);
       return;
     }
     if (this.canvas.fullscreen && !(ctrl && ['c', 'd'].includes(name))) {

@@ -112,6 +112,8 @@ opens the palette without needing to remember a command.
 | F8, `/canvas` | Toggle the live preview, including during generation with F8 |
 | F6, `/files` | Search recent workspace files and pin the selection |
 | F7 / F9 | Pin the previous or next file |
+| F4 / F5 on HTML | Start or stop local JavaScript / reload the interactive page |
+| Click in the page / Esc | Focus the browser / return to chat without discarding page state |
 | F10 / Esc | Expand Canvas to the whole terminal / return to split view |
 | Drag the divider, Alt+Left/Right | Resize the right pane |
 | Mouse wheel on an image | Zoom the image or HTML snapshot |
@@ -148,13 +150,25 @@ graphics only if you know the terminal supports it. Large animations show
 their first frame instead of buffering all frames. Zoom ranges from 25% to
 800% of fit. No browser or GPU is needed for these five formats.
 
-**Preview report.html** renders a full-page snapshot in a separate headless
-Chrome session. Ask to **install browser** once if needed. Canvas serves the
-document on a temporary loopback-only URL, allows inline CSS and local styles,
-images and fonts under its folder, and blocks page scripts, forms and remote
-resources. It is a read-only visual preview, not an interactive browser.
-Pin the document to follow changes to its styles. File contents are not sent
-to the model by Canvas. It skips hidden paths, symlinks and common dependency trees.
+**Preview report.html** renders a read-only snapshot in a separate headless
+Chrome session. Ask to **install browser** once if needed. Pin the document
+to follow changes to its styles. Scripts are off in ordinary previews.
+
+For a trusted local page press **F4**, say **interactive preview report.html**,
+or use `/interact report.html`. Canvas keeps Chrome running and streams the
+viewport into the terminal. Buttons, keyboard input, paste, Tab, Enter and
+mouse-wheel scrolling operate the page. Resize the divider or use F10 for
+more space. Escape or clicking the chat pane returns input to the agent.
+Click the page to resume. Edits do not automatically run new code; F5 starts
+a new session from disk. F4, closing Canvas or switching files ends the page.
+
+This is not a general web browser. The page runs in a sandboxed iframe at a
+temporary loopback URL. It can load inline scripts, local `.js`/`.mjs`, CSS,
+images and fonts under its folder. Remote dependencies, network requests from
+scripts, persistent storage, popups and form navigation are not supported.
+Use self-contained apps and do not enter credentials. Sixel is recommended
+for readable text. File contents and browser keystrokes are not sent to the
+model by Canvas. It skips hidden paths, symlinks and common dependency trees.
 Discovery is bounded to 80 directories, 1,500 entries and 100 recent files;
 use a workspace-relative path for other files. Do not place secrets in
 previewable files. Close Canvas before sharing the terminal.
@@ -211,7 +225,7 @@ bash tests/wsl.sh core --browser
 bash build/build.sh
 node --test tests/*.test.js
 # With agent-browser and Chrome installed locally, also run the HTML pixel check:
-AGENTOS_TEST_BROWSER=1 node --test tests/canvas.test.js
+AGENTOS_TEST_BROWSER=1 node --test tests/canvas.test.js tests/web.test.js
 docker run --rm --network none -v "$PWD/tests:/tests:ro" agentos:local bash /tests/launcher.sh
 bash tests/wsl.sh --browser
 ```

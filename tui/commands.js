@@ -16,6 +16,7 @@ const extras = {
   canvas: 'Toggle live workspace previews, or open a file by path',
   files: 'Choose a recent workspace file to preview',
   preview: 'Preview a workspace file in Canvas',
+  interact: 'Run a trusted local HTML page with JavaScript in Canvas',
   workspace: 'Open the workspace in Windows Explorer',
   doctor: 'Check local tools and connectivity',
   github: 'Connect GitHub CLI',

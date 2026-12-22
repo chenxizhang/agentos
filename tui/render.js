@@ -206,23 +206,34 @@ function raster({ w, h }, rgba, cols, rows, ready) {
 function canvasRows(canvas, cols, height, view, start = 1) {
   const { content, files, follow } = canvas;
   const room = height - 4;
+  canvas.cols = cols;
+  canvas.rows = room;
+  const { web } = canvas;
+  if (web) web.resize(canvas.webSize(cols, room));
   const name = clean(content?.path || 'No recent files').replaceAll('\n', ' ');
   const index = files.indexOf(content?.path);
   const label = index >= 0 ? `${index + 1}/${files.length}` : '';
   const lines = [
-    between(cyan(bold('Canvas')), follow ? mint('● Live') : purple('Pinned'), cols),
+    between(cyan(bold('Canvas')), web ? gold(web.focused ? '● Browser focus' : 'Browser') : follow ? mint('● Live') : purple('Pinned'), cols),
     between(fit(name, Math.max(5, cols - width(label) - 1)), muted(label), cols),
     edge('─'.repeat(cols)),
   ];
   let body, picture;
-  if (!content || content.message) {
+  if (web && !web.picture) {
+    body = split(clean(web.status), cols, true);
+    lines[2] = gold('Local HTML · JavaScript');
+  } else if (!content || content.message) {
     body = split(clean(content?.message || 'Waiting for workspace files. Use /preview path to select one.'), cols, true);
   } else if (content.image) {
-    picture = canvas.viewport(cols, room);
+    picture = web ? web.picture : canvas.viewport(cols, room);
     const imageFrame = picture.frames[canvas.frameIndex];
     if (imageFrame.sixel) {
-      const col = start + Math.floor((cols - Math.ceil(picture.w / canvas.cell.width)) / 2);
-      const row = 4 + Math.floor((room - Math.ceil(picture.h / canvas.cell.height)) / 2);
+      const w = Math.ceil(picture.w / canvas.cell.width);
+      const h = Math.ceil(picture.h / canvas.cell.height);
+      if (web && (w > cols || h > room)) return [...lines, muted('Resizing…'), ...Array(room).fill('')];
+      const col = start + Math.floor((cols - w) / 2);
+      const row = 4 + Math.floor((room - h) / 2);
+      if (web) view.webArea = { x: col, y: row, width: w, height: h };
       view.graphic = {
         col, row, first: 3, last: 3 + room, data: imageFrame.sixel,
         geometry: [row, col, start, height, cols, picture.w, picture.h].join(':'),
@@ -230,16 +241,22 @@ function canvasRows(canvas, cols, height, view, start = 1) {
       body = [];
     } else {
       if (imageFrame.cols !== cols || imageFrame.room !== room) {
-        imageFrame.rows = raster(picture, imageFrame.rgba, cols, room, canvas.picture);
+        imageFrame.rows = raster(picture, imageFrame.rgba, cols, room, web ? picture.w <= cols && picture.h <= room * 2 : canvas.picture);
         imageFrame.cols = cols;
         imageFrame.room = room;
       }
-      body = Array(Math.floor((room - imageFrame.rows.length) / 2)).fill('').concat(imageFrame.rows);
+      const top = Math.floor((room - imageFrame.rows.length) / 2);
+      body = Array(top).fill('').concat(imageFrame.rows);
+      if (web) {
+        const w = Math.min(cols, picture.w);
+        view.webArea = { x: start + Math.floor((cols - w) / 2), y: 4 + top, width: w, height: imageFrame.rows.length };
+      }
     }
     const info = [content.html && 'HTML', imageFrame.sixel ? 'Sixel' : 'ANSI',
       canvas.zoom === 1 ? 'Fit' : `${Math.round(canvas.zoom * 100)}%`,
       picture.pages > 1 && (picture.frames.length === 1 ? 'Still' : canvas.paused ? 'Paused' : 'Playing')].filter(Boolean);
-    lines[2] = blue(info.join(' · '));
+    lines[2] = web ? gold(canvas.webDirty ? 'Page changed · F5 reload' :
+      web.focused ? 'JS on · Esc to chat' : 'JS on · Click to focus') : blue(info.join(' · '));
   } else if (content.cache?.cols === cols && content.cache.room === room) {
     body = content.cache.rows;
   } else {
@@ -256,8 +273,9 @@ function canvasRows(canvas, cols, height, view, start = 1) {
   lines.push(...body.slice(canvas.offset, canvas.offset + room));
   while (lines.length < height - 1) lines.push('');
   const size = content?.image && `${content.image.width}×${content.image.height}`;
-  const hint = canvas.fullscreen ? (picture ? 'Esc back  +/- zoom  0 fit  Arrows pan  Space pause' : 'Esc back  ↑↓ scroll')
-    : 'F10 expand  F7/9 files';
+  const hint = web ? 'F4 stop  F5 reload  F10 size' : content?.html ? 'F4 run JS  F10 size' :
+    canvas.fullscreen ? (picture ? 'Esc back  +/- zoom  0 fit  Arrows pan  Space pause' : 'Esc back  ↑↓ scroll')
+      : 'F10 expand  F7/9 files';
   lines.push(between(muted(hint), muted(canvas.warning || size || `${canvas.offset + 1}/${body.length}`), cols));
   return lines.map(line => fit(line, cols));
 }

@@ -1,9 +1,11 @@
-import { execFile } from 'node:child_process';
+import { execFile, fork } from 'node:child_process';
+import { once } from 'node:events';
 import { constants, watch } from 'node:fs';
 import { open, opendir, realpath, stat } from 'node:fs/promises';
 import { dirname, extname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { renderHtml } from './html.js';
+import { WebView } from './web.js';
 
 const decoder = fileURLToPath(new URL('./thumbnail.js', import.meta.url));
 const fonts = fileURLToPath(new URL('./fonts.conf', import.meta.url));
@@ -16,6 +18,28 @@ function allowed(path) {
     !/[\x00-\x1f\x7f]|(?:^|\/)(?:credentials|secrets?|id_rsa)(?:\.|$)/i.test(path);
 }
 
+function unpack(image) {
+  for (const frame of image.frames) {
+    if (frame.rgba) frame.rgba = Buffer.from(frame.rgba, 'base64');
+    else if (!/^\x1bP[0-9;]*q[\x20-\x7e\n]+\x1b\\$/.test(frame.sixel)) throw new Error('Invalid Sixel stream.');
+  }
+  return image;
+}
+
+function browserDecoder() {
+  let worker;
+  return async (data, signal, size) => {
+    signal.throwIfAborted();
+    if (!worker) {
+      worker = fork(decoder, [], { execArgv: ['--max-old-space-size=192'], stdio: 'ignore', env: { LANG: 'C.UTF-8' } });
+      signal.addEventListener('abort', () => worker.kill(), { once: true });
+    }
+    const result = once(worker, 'message', { signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) });
+    worker.send({ data, size });
+    return unpack((await result)[0]);
+  };
+}
+
 export function decode(bytes, signal, options = {}) {
   return new Promise((resolve, reject) => {
     const child = execFile(process.execPath, ['--max-old-space-size=192', decoder, JSON.stringify(options)], {
@@ -24,12 +48,7 @@ export function decode(bytes, signal, options = {}) {
     }, (error, output) => {
       if (error) return reject(new Error('Cannot render image. Use PNG, JPEG, GIF, WebP or SVG up to 16 MP.'));
       try {
-        const image = JSON.parse(output);
-        for (const frame of image.frames) {
-          if (frame.rgba) frame.rgba = Buffer.from(frame.rgba, 'base64');
-          else if (!/^\x1bP[0-9;]*q[\x20-\x7e\n]+\x1b\\$/.test(frame.sixel)) throw new Error('Invalid Sixel stream.');
-        }
-        resolve(image);
+        resolve(unpack(JSON.parse(output)));
       } catch (error) { reject(error); }
     });
     child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error); });
@@ -58,19 +77,23 @@ async function readLocal(root, path, binary) {
   }
 }
 
+function assetReader(root, path, assets) {
+  const directory = dirname(resolve(root, path));
+  return async name => {
+    const asset = resolve(directory, name);
+    if (!allowed(relative(directory, asset))) throw new Error('Asset outside document folder');
+    assets.add(asset);
+    return (await readLocal(root, asset, true)).data;
+  };
+}
+
 export async function preview(root, path, signal) {
   const ext = extname(path).toLowerCase();
   const { data, mtimeMs, truncated } = await readLocal(root, path, imageTypes.has(ext));
   if (imageTypes.has(ext)) {
     const html = ext === '.html' || ext === '.htm';
-    const directory = dirname(resolve(root, path));
     const assets = new Set();
-    const bytes = html ? await renderHtml(data, async name => {
-      const asset = resolve(directory, name);
-      if (!allowed(relative(directory, asset))) throw new Error('Asset outside document folder');
-      assets.add(asset);
-      return (await readLocal(root, asset, true)).data;
-    }, signal) : data;
+    const bytes = html ? await renderHtml(data, assetReader(root, path, assets), signal) : data;
     return { path, ext, mtimeMs, bytes, image: await decode(bytes, signal), html, assets };
   }
   if (data.includes(0)) throw new Error('Binary file. Choose a supported image or text file.');
@@ -102,6 +125,7 @@ export class Canvas {
   }
 
   close() {
+    this.stopWeb();
     this.visible = false;
     this.fullscreen = false;
     this.stopImage();
@@ -113,6 +137,49 @@ export class Canvas {
     this.watchers.clear();
     this.content = undefined;
     this.redraw();
+  }
+
+  stopWeb() {
+    const web = this.web;
+    this.web = undefined;
+    return web?.close();
+  }
+
+  webSize(cols, rows) {
+    const width = Math.max(160, Math.min(1280, cols * this.cell.width));
+    const height = Math.max(64, Math.min(960, rows * this.cell.height));
+    return { width, height, boxWidth: this.sixel ? Math.min(width, cols * this.cell.width) : cols,
+      boxHeight: this.sixel ? Math.min(height, rows * this.cell.height) : rows * 2, sixel: this.sixel };
+  }
+
+  async interact(reload = false) {
+    if (!this.content?.html) {
+      this.warning = 'Preview an HTML file first.';
+      this.redraw();
+      return;
+    }
+    if (this.web) {
+      const closed = this.stopWeb();
+      this.redraw();
+      if (!reload) {
+        if (this.webDirty) await this.select(this.content.path);
+        return closed;
+      }
+    }
+    this.follow = false;
+    this.webDirty = false;
+    this.stopImage();
+    const web = this.web = new WebView(this.redraw, browserDecoder());
+    this.redraw();
+    try {
+      const { path, assets } = this.content;
+      const { data } = await readLocal(this.root, path, true);
+      if (web !== this.web) return;
+      await web.start({ data, readAsset: assetReader(this.root, path, assets) },
+        this.webSize(this.cols || 60, this.rows || 20));
+    } catch (error) {
+      web.fail(error.message);
+    }
   }
 
   stopImage() {
@@ -170,6 +237,7 @@ export class Canvas {
   }
 
   async show(path) {
+    this.stopWeb();
     this.visible = true;
     this.follow = !path;
     this.warning = '';
@@ -179,7 +247,7 @@ export class Canvas {
 
   changed(path) {
     const name = relative(this.root, resolve(this.root, path));
-    if (!allowed(name) || !this.visible) return;
+    if (!allowed(name) || !this.visible || this.web) return;
     if (this.follow || name === this.content?.path) void this.select(name);
     else if (!this.files.includes(name)) this.files.unshift(name);
   }
@@ -248,6 +316,13 @@ export class Canvas {
     if (selected && !this.files.includes(selected)) this.files.unshift(selected);
     const current = files.find(f => f.path === selected);
     const dependencyChanged = changes && this.content?.assets && [...this.content.assets].some(asset => changes.has(asset));
+    if (this.web) {
+      if (dependencyChanged || changes?.has(resolve(this.root, selected))) {
+        this.webDirty = true;
+        this.redraw();
+      }
+      return;
+    }
     if (selected && (this.content?.path !== selected || dependencyChanged ||
         (changes && this.content.mtimeMs !== current?.time))) {
       await this.select(selected);
@@ -265,6 +340,7 @@ export class Canvas {
   }
 
   select(path) {
+    this.stopWeb();
     if (this.loading && this.content?.path === path) return this.loading;
     const work = this.readPreview(path).finally(() => {
       if (this.loading === work) this.loading = undefined;

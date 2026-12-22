@@ -272,6 +272,12 @@ async function sessionCommand(command) {
 
 async function handle(input, signal) {
   const slash = parseSlash(input, screen.actions);
+  const interact = input.match(/^(?:\/interact|交互预览|互动预览|interactive preview)(?:\s+(.+))?$/i);
+  if (interact) {
+    if (interact[1]) await screen.canvas.show(interact[1]);
+    if (!screen.canvas.content?.html) return ui.text('Preview a local HTML document first, then press F4.');
+    return screen.canvas.interact();
+  }
   if (/^(打开预览|打开画布|open canvas|show preview)$/i.test(input)) return screen.canvas.show();
   if (/^(关闭预览|关闭画布|close canvas|hide preview)$/i.test(input)) return screen.canvas.close();
   if (/^(查看最近文件|浏览文件|show recent files|\/files)$/i.test(input)) {
