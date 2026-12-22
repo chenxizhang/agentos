@@ -16,7 +16,7 @@ RUN test "$(id -u ubuntu)" = 1000 && userdel -r ubuntu && \
     DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install \
       systemd-sysv libpam-systemd dbus-user-session kmod udev ca-certificates curl git openssh-client \
       python3-venv bubblewrap slirp4netns iptables iproute2 jq ripgrep fd-find libatomic1 \
-      procps xz-utils unzip && \
+      procps xz-utils unzip fonts-liberation && \
     ln -s /usr/bin/fdfind /usr/local/bin/fd && \
     sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources && \
     rm /usr/sbin/policy-rc.d /etc/dpkg/dpkg.cfg.d/docker-apt-speedup /etc/apt/apt.conf.d/docker-* && \

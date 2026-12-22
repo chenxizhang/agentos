@@ -6,6 +6,7 @@
 !tui/
 tui/**
 !tui/*.js
+!tui/fonts.conf
 !tui/package*.json
 !tui/node_modules/
 !tui/node_modules/**

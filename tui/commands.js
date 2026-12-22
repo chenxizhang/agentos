@@ -32,7 +32,10 @@ export function parseHelp(text) {
 }
 
 export async function installedCatalog() {
-  const options = { timeout: 12000, maxBuffer: 4 * 1024 * 1024 };
+  const options = {
+    timeout: 30000, maxBuffer: 4 * 1024 * 1024,
+    env: { ...process.env, COPILOT_OFFLINE: 'true' },
+  };
   const [help, skills] = await Promise.all([
     run('/usr/local/bin/copilot', ['help', 'commands'], options),
     run('/usr/local/bin/copilot', ['skill', 'list', '--json'], options),

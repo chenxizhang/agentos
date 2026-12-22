@@ -8,13 +8,14 @@ import { join } from 'node:path';
 import { stripVTControlCharacters as plain } from 'node:util';
 import { setTimeout as wait } from 'node:timers/promises';
 import { createRequire } from 'node:module';
-import { Canvas, preview } from '../tui/canvas.js';
+import { Canvas, preview, decode } from '../tui/canvas.js';
+import { Graphics, paintFrame } from '../tui/graphics.js';
 import { Terminal } from '../tui/terminal.js';
 import { frame } from '../tui/render.js';
 
 const require = createRequire(new URL('../tui/package.json', import.meta.url));
-const { PNG } = require('pngjs');
-const jpeg = require('jpeg-js');
+const sharp = require('sharp');
+const { decode: readSixel } = require('sixel');
 
 async function workspace(t) {
   const root = await mkdtemp(join(tmpdir(), 'agentos-preview-'));
@@ -90,15 +91,23 @@ test('preview refuses hidden files, outside paths, links, binary data and oversi
   }
 });
 
-test('PNG and JPEG render in true color, with stacked layout in narrow terminals', async t => {
+test('all image formats render in true color and as pixel-level Sixel rasters', async t => {
   const { root, canvas } = await workspace(t);
   const screen = new Terminal();
   screen.canvas = canvas;
-  const image = { width: 2, height: 2, data: Buffer.from('ff0000ffff0000ff0000ffff0000ffff', 'hex') };
-  for (const [name, bytes] of [['a.png', PNG.sync.write(image)], ['b.jpg', jpeg.encode(image).data]]) {
+  const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"><rect width="32" height="16" fill="red"/></svg>');
+  for (const format of ['png', 'jpeg', 'gif', 'webp', 'svg']) {
+    const name = `a.${format}`;
+    const bytes = format === 'svg' ? svg : await sharp(svg).toFormat(format).toBuffer();
     await writeFile(join(root, name), bytes);
     await canvas.show(name);
-    assert.equal(canvas.content.image.width, 2);
+    assert.equal(canvas.content.image.width, 32);
+    const hd = await decode(bytes, undefined, { boxWidth: 480, boxHeight: 360, sixel: true });
+    const stream = hd.frames[0].sixel;
+    const actual = readSixel(stream.slice(stream.indexOf('q') + 1, -2));
+    assert.equal(actual.width, 480);
+    assert.equal(actual.height, 240);
+    assert.ok((actual.data32[0] & 255) > 220);
     for (const cols of [62, 108]) {
       const view = frame(screen, cols, 24);
       assert.equal(view.lines.length, 24);
@@ -108,3 +117,86 @@ test('PNG and JPEG render in true color, with stacked layout in narrow terminals
     }
   }
 });
+
+test('terminal capability and size replies never enter a draft; dragging respects both pane minima', () => {
+  const screen = new Terminal();
+  screen.schedule = screen.draw = () => {};
+  screen.graphics = new Graphics(screen.canvas, 'auto');
+  screen.canvas.visible = true;
+  screen.canvasArea = frame(screen, 80, 24).canvasArea;
+  const input = new PassThrough();
+  emitKeypressEvents(input);
+  input.on('keypress', (value, key) => screen.key(value, key));
+  input.write('draft\x1b[?61;1;');
+  input.write('4;22c\x1b[6;18;9t');
+  assert.equal(screen.canvas.sixel, true);
+  assert.deepEqual(screen.canvas.cell, { width: 9, height: 18 });
+  input.write(`\x1b[<0;${screen.canvasArea.divider};7M\x1b[<32;20;7M\x1b[<0;20;7m`);
+  assert.equal(screen.dragging, false);
+  assert.ok(screen.canvas.ratio > 0.42);
+  const ratio = screen.canvas.ratio;
+  input.write('\x1b[<32;60;7M');
+  assert.equal(screen.canvas.ratio, ratio);
+  input.write('\x1b[?1;2c');
+  assert.equal(screen.canvas.sixel, false);
+  assert.equal(screen.draft, 'draft');
+  for (const cols of [76, 80, 120]) {
+    const { divider } = frame(screen, cols, 24).canvasArea;
+    assert.ok(divider >= 34 && divider <= cols - 26);
+  }
+});
+
+test('fullscreen zoom, pan and escape preserve the conversation and cursor', () => {
+  const screen = new Terminal();
+  screen.schedule = screen.draw = () => {};
+  screen.setDraft('keep me');
+  screen.canvas.visible = true;
+  screen.canvas.content = { image: {} };
+  screen.key(null, { name: 'f10' });
+  screen.key('+', {});
+  screen.key(null, { name: 'right' });
+  assert.ok(screen.canvas.zoom > 1 && screen.canvas.panX > 0);
+  screen.key('0', {});
+  assert.equal(screen.canvas.zoom, 1);
+  screen.key(null, { name: 'escape' });
+  assert.equal(screen.canvas.fullscreen, false);
+  assert.equal(screen.canvas.visible, true);
+  assert.equal(screen.draft, 'keep me');
+});
+
+test('Sixel is not erased by chat updates and is cleared when leaving the panel', () => {
+  const graphic = { first: 0, last: 1, col: 60, row: 1, geometry: 'same', data: 'bitmap', left: ['reply'] };
+  assert.match(paintFrame([], ['loading'], null, graphic), /bitmap/);
+  const delta = paintFrame(['loading'], ['reply'], graphic, graphic);
+  assert.ok(delta.includes('reply') && !delta.includes('bitmap') && !delta.includes('\x1b[2K'));
+  assert.match(paintFrame(['reply'], ['reply'], graphic), /\x1b\[2J/);
+});
+
+test('animated GIF and WebP preserve distinct frames and timing', async () => {
+  const pixels = Buffer.from('ff0000ffff0000ff0000ffff0000ffff', 'hex');
+  for (const format of ['gif', 'webp']) {
+    const bytes = await sharp(pixels, { raw: { width: 2, height: 2, pageHeight: 1, channels: 4 } })
+      .toFormat(format, { delay: [100, 200], lossless: true }).toBuffer();
+    const { frames } = await decode(bytes);
+    assert.deepEqual(frames.map(f => f.delay), [100, 200]);
+    assert.notDeepEqual(frames[0].rgba, frames[1].rgba);
+  }
+});
+
+test('Chrome renders local CSS but not scripts, and HTML never becomes raw chat text',
+  { skip: process.env.AGENTOS_TEST_BROWSER !== '1' }, async t => {
+    const { root } = await workspace(t);
+    await writeFile(join(root, 'style.css'), 'body {background:rgb(10,110,210)}');
+    await writeFile(join(root, 'page.html'), '<link rel="stylesheet" href="style.css"><body><script>document.body.style.background="red"</script><h1>Canvas</h1>');
+    const page = await preview(root, 'page.html');
+    assert.equal(page.html, true);
+    assert.equal(page.text, undefined);
+    assert.deepEqual([...page.image.frames[0].rgba.subarray(0, 3)], [10, 110, 210]);
+    const bitmap = await decode(page.bytes, undefined, { boxWidth: 860, boxHeight: 520, sixel: true });
+    const data = bitmap.frames[0].sixel;
+    const { data32 } = readSixel(data.slice(data.indexOf('q') + 1, -2));
+    for (const index of [0, 600, data32.length - 1]) {
+      const rgb = [0, 8, 16].map(shift => (data32[index] >>> shift) & 255);
+      assert.ok(rgb.every((channel, i) => Math.abs(channel - [10, 110, 210][i]) < 5), rgb.join(','));
+    }
+  });

@@ -188,13 +188,13 @@ function chatFrame(state, columns, height) {
     anchor: offset && tail ? { entry: tail, rows: tail.cached.lines.length, cols } : undefined };
 }
 
-function raster({ w, h, rgb }, cols, rows) {
-  const scale = Math.min(cols / w, rows * 2 / h);
+function raster({ w, h }, rgba, cols, rows, ready) {
+  const scale = ready ? 1 : Math.min(cols / w, rows * 2 / h);
   const size = Math.max(1, Math.round(w * scale));
   const count = Math.max(1, Math.round(h * scale / 2));
   const color = (x, y) => {
-    const i = 3 * (Math.floor(y * h / (count * 2)) * w + Math.floor(x * w / size));
-    return `${rgb[i]};${rgb[i + 1]};${rgb[i + 2]}`;
+    const i = 4 * (Math.floor(y * h / (count * 2)) * w + Math.floor(x * w / size));
+    return `${rgba[i]};${rgba[i + 1]};${rgba[i + 2]}`;
   };
   return Array.from({ length: count }, (_, y) => {
     let line = ' '.repeat(Math.floor((cols - size) / 2));
@@ -203,7 +203,7 @@ function raster({ w, h, rgb }, cols, rows) {
   });
 }
 
-function canvasRows(canvas, cols, height) {
+function canvasRows(canvas, cols, height, view, start = 1) {
   const { content, files, follow } = canvas;
   const room = height - 4;
   const name = clean(content?.path || 'No recent files').replaceAll('\n', ' ');
@@ -214,15 +214,36 @@ function canvasRows(canvas, cols, height) {
     between(fit(name, Math.max(5, cols - width(label) - 1)), muted(label), cols),
     edge('─'.repeat(cols)),
   ];
-  let body;
+  let body, picture;
   if (!content || content.message) {
     body = split(clean(content?.message || 'Waiting for workspace files. Use /preview path to select one.'), cols, true);
+  } else if (content.image) {
+    picture = canvas.viewport(cols, room);
+    const imageFrame = picture.frames[canvas.frameIndex];
+    if (imageFrame.sixel) {
+      const col = start + Math.floor((cols - Math.ceil(picture.w / canvas.cell.width)) / 2);
+      const row = 4 + Math.floor((room - Math.ceil(picture.h / canvas.cell.height)) / 2);
+      view.graphic = {
+        col, row, first: 3, last: 3 + room, data: imageFrame.sixel,
+        geometry: [row, col, start, height, cols, picture.w, picture.h].join(':'),
+      };
+      body = [];
+    } else {
+      if (imageFrame.cols !== cols || imageFrame.room !== room) {
+        imageFrame.rows = raster(picture, imageFrame.rgba, cols, room, canvas.picture);
+        imageFrame.cols = cols;
+        imageFrame.room = room;
+      }
+      body = Array(Math.floor((room - imageFrame.rows.length) / 2)).fill('').concat(imageFrame.rows);
+    }
+    const info = [content.html && 'HTML', imageFrame.sixel ? 'Sixel' : 'ANSI',
+      canvas.zoom === 1 ? 'Fit' : `${Math.round(canvas.zoom * 100)}%`,
+      picture.pages > 1 && (picture.frames.length === 1 ? 'Still' : canvas.paused ? 'Paused' : 'Playing')].filter(Boolean);
+    lines[2] = blue(info.join(' · '));
   } else if (content.cache?.cols === cols && content.cache.room === room) {
     body = content.cache.rows;
   } else {
-    if (content.image) {
-      body = raster(content.image, cols, room);
-    } else if (['.md', '.markdown'].includes(content.ext)) {
+    if (['.md', '.markdown'].includes(content.ext)) {
       body = markdown(content.text, cols);
     } else {
       body = clean(content.text).split('\n').flatMap((line, i) =>
@@ -235,12 +256,19 @@ function canvasRows(canvas, cols, height) {
   lines.push(...body.slice(canvas.offset, canvas.offset + room));
   while (lines.length < height - 1) lines.push('');
   const size = content?.image && `${content.image.width}×${content.image.height}`;
-  lines.push(between(muted('F6 list  F7/9 ±  F8 close'), muted(canvas.warning || size || `${canvas.offset + 1}/${body.length}`), cols));
+  const hint = canvas.fullscreen ? (picture ? 'Esc back  +/- zoom  0 fit  Arrows pan  Space pause' : 'Esc back  ↑↓ scroll')
+    : 'F10 expand  F7/9 files';
+  lines.push(between(muted(hint), muted(canvas.warning || size || `${canvas.offset + 1}/${body.length}`), cols));
   return lines.map(line => fit(line, cols));
 }
 
 export function frame(state, columns, height) {
   if (!state.canvas?.visible) return chatFrame(state, columns, height);
+  if (state.canvas.fullscreen && columns >= 24 && height >= 8) {
+    const view = { row: 1, col: 1, offset: state.scroll, anchor: state.anchor, canvasArea: { x: 1, bottom: height } };
+    view.lines = canvasRows(state.canvas, columns - 1, height, view);
+    return view;
+  }
   if (columns < 76 || height < 12) {
     if (height < 15 || columns < 24) {
       const view = chatFrame(state, columns, height);
@@ -249,16 +277,19 @@ export function frame(state, columns, height) {
     }
     const count = Math.floor(height * 0.45);
     const view = chatFrame(state, columns, height - count);
-    view.lines.unshift(...canvasRows(state.canvas, columns - 1, count));
+    view.lines.unshift(...canvasRows(state.canvas, columns - 1, count, view));
     view.row += count;
     view.canvasArea = { x: 1, bottom: count };
     return view;
   }
-  const right = Math.floor(columns * 0.42);
+  const right = Math.max(26, Math.min(columns - 35, Math.round(columns * state.canvas.ratio)));
   const left = columns - right - 3;
   const view = chatFrame(state, left + 1, height);
-  const panel = canvasRows(state.canvas, right - 1, height);
-  view.lines = view.lines.map((line, i) => line + ' '.repeat(Math.max(0, left - width(line))) + edge(' │ ') + panel[i]);
-  view.canvasArea = { x: left + 2, bottom: height };
+  const panel = canvasRows(state.canvas, right - 1, height, view, left + 4);
+  const pane = view.lines.map((line, i) => line + ' '.repeat(Math.max(0, left - width(line))) +
+    (i === Math.floor(height / 2) ? cyan(' ┃ ') : edge(' │ ')));
+  if (view.graphic) view.graphic.left = pane;
+  view.lines = pane.map((line, i) => line + panel[i]);
+  view.canvasArea = { x: left + 2, bottom: height, divider: left + 2 };
   return view;
 }

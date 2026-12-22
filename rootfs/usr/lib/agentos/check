@@ -27,6 +27,8 @@ if grep -qx 'defaultName = AgentOS-Core' /etc/wsl-distribution.conf; then
 fi
 for source in /usr/lib/agentos/tui/*.js; do node --check "$source"; done
 node /usr/lib/agentos/tui/agent.js
+cd /usr/lib/agentos/tui
+node --input-type=module -e 'import sharp from "sharp"; import "sixel"; for (const format of ["png","jpeg","gif","webp","svg"]) if (!sharp.format[format].input.buffer) throw new Error(format)'
 python3 -m venv /tmp/agentos-check
 /usr/lib/agentos/oobe
 /usr/lib/agentos/oobe

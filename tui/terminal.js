@@ -2,12 +2,14 @@ import { emitKeypressEvents } from 'node:readline';
 import { stdin, stdout } from 'node:process';
 import { clean, frame } from './render.js';
 import { Canvas } from './canvas.js';
+import { Graphics, paintFrame, probe } from './graphics.js';
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const spinner = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 
 export class Terminal {
   canvas = new Canvas(() => this.schedule());
+  graphics = new Graphics(this.canvas);
   entries = [];
   history = [];
   actions = [];
@@ -25,13 +27,19 @@ export class Terminal {
 
   start(cancel) {
     this.cancel = cancel;
-    stdout.write('\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[2J');
+    stdout.write('\x1b[?1049h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[2J');
     process.once('exit', () => this.restore());
     stdin.setRawMode(true);
     emitKeypressEvents(stdin);
     stdin.on('keypress', (value, key) => this.key(value, key));
     stdin.on('end', () => this.close());
-    stdout.on('resize', () => { this.previous = []; this.draw(); });
+    stdout.on('resize', () => {
+      this.previous = [];
+      this.graphics.cellReported = false;
+      stdout.write('\x1b[16t\x1b[14t');
+      this.draw();
+    });
+    stdout.write(probe);
     this.draw();
   }
 
@@ -43,7 +51,7 @@ export class Terminal {
     clearTimeout(this.refresh);
     stdin.setRawMode(false);
     stdin.pause();
-    stdout.write('\x1b[0m\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1049l');
+    stdout.write('\x1b[0m\x1b[?25h\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[?1049l');
   }
 
   close() {
@@ -68,6 +76,13 @@ export class Terminal {
 
   draw() {
     if (this.closed || this.restored) return;
+    if (stdout.writableNeedDrain) {
+      if (!this.waitingForDrain) {
+        this.waitingForDrain = true;
+        stdout.once('drain', () => { this.waitingForDrain = false; this.schedule(); });
+      }
+      return;
+    }
     const cols = stdout.columns || 80, rows = stdout.rows || 24;
     this.spinner = spinner[Math.floor(performance.now() / 130) % spinner.length];
     this.elapsed = ((performance.now() - this.started) / 1000).toFixed(1);
@@ -80,13 +95,12 @@ export class Terminal {
       if (this.theme === 'amber') return line.replaceAll('38;5;81m', '38;5;215m').replaceAll('38;5;141m', '38;5;179m');
       return line;
     });
-    let output = '\x1b[?25l';
-    for (const [i, line] of lines.entries()) {
-      if (line !== this.previous[i]) output += `\x1b[${i + 1};1H\x1b[2K${line}`;
-    }
+    const output = paintFrame(this.previous, lines, this.graphic, view.graphic);
+    this.graphic = view.graphic;
     this.previous = lines;
     const row = Math.max(1, view.row - (view.lines.length - lines.length));
-    stdout.write(`${output}\x1b[${row};${Math.min(cols, view.col)}H\x1b[?25h`);
+    const cursor = this.canvas.fullscreen ? '' : `\x1b[${row};${Math.min(cols, view.col)}H\x1b[?25h`;
+    stdout.write(`\x1b[?25l${output}${cursor}`);
   }
 
   schedule() {
@@ -145,6 +159,7 @@ export class Terminal {
   async ask(label, signal) {
     signal.throwIfAborted();
     const saved = this.draft;
+    this.canvas.fullscreen = false;
     this.asking = true;
     this.scroll = 0;
     this.add('question', label);
@@ -198,13 +213,26 @@ export class Terminal {
     const area = this.canvasArea;
     const picker = this.picker;
     if (area && x >= area.x && y <= area.bottom) {
-      this.canvas.offset = Math.max(0, this.canvas.offset + direction * 3);
+      if (this.canvas.content?.image) {
+        this.canvas.adjust(this.canvas.zoom * (direction < 0 ? 1.25 : 0.8), this.canvas.panX, this.canvas.panY);
+      } else this.canvas.offset = Math.max(0, this.canvas.offset + direction * 3);
     } else if (picker?.items.length) {
       this.index = Math.min(picker.items.length - 1, Math.max(0, picker.index + direction));
     } else {
       this.scroll = Math.max(0, this.scroll - direction * 3);
     }
     this.schedule();
+  }
+
+  pointer(button, x, y, release, cols = stdout.columns || 80) {
+    if (release) { this.dragging = false; return; }
+    if (button & 64) return this.wheel(button, x, y);
+    if ((button & 3) !== 0 || !this.canvasArea?.divider) return;
+    if (!(button & 32)) this.dragging = Math.abs(x - this.canvasArea.divider) <= 1;
+    if (this.dragging) {
+      this.canvas.ratio = Math.min(cols - 35, Math.max(26, cols - x - 1)) / cols;
+      this.schedule();
+    }
   }
 
   async showFiles(requested = false) {
@@ -217,10 +245,11 @@ export class Terminal {
   key(value, key) {
     if (!key || this.closed) return;
     const { name, ctrl, meta, sequence } = key;
+    if (this.paste === undefined && this.graphics.consume(sequence, stdout.columns || 80, stdout.rows || 24)) return;
     if (name === 'paste-start') { this.paste = ''; return; }
     if (this.paste !== undefined) {
       if (name !== 'paste-end') { this.paste += sequence; return; }
-      this.edit(clean(this.paste));
+      if (!this.canvas.fullscreen) this.edit(clean(this.paste));
       this.paste = undefined;
       return this.draw();
     }
@@ -234,19 +263,49 @@ export class Terminal {
       const report = this.mouse;
       this.mouse = undefined;
       if (sequence === 'M' || sequence === 'm') {
-        if (sequence === 'M' && /^\d+;\d+;\d+$/.test(report)) this.wheel(...report.split(';').map(Number));
+        if (/^\d+;\d+;\d+$/.test(report)) this.pointer(...report.split(';').map(Number), sequence === 'm');
         return;
       }
+    }
+    if (name === 'f10' && !this.asking) {
+      this.canvas.fullscreen = !this.canvas.fullscreen;
+      if (!this.canvas.visible) void this.canvas.show();
+      return this.draw();
     }
     if (name === 'f8') {
       if (this.canvas.visible) this.canvas.close();
       else void this.canvas.show();
       return this.draw();
     }
-    if (name === 'f6' && !this.busy) return void this.showFiles();
+    if (name === 'f6' && !this.busy) {
+      this.canvas.fullscreen = false;
+      return void this.showFiles();
+    }
     if (this.canvas.visible && (name === 'f7' || name === 'f9')) {
       void this.canvas.move(name === 'f7' ? -1 : 1);
       return;
+    }
+    if (this.canvas.fullscreen && !(ctrl && ['c', 'd'].includes(name))) {
+      const canvas = this.canvas;
+      if (name === 'escape') canvas.fullscreen = false;
+      else if (canvas.content?.image) {
+        const { zoom, panX, panY } = canvas;
+        if (value === '+' || value === '=') canvas.adjust(zoom * 1.25, panX, panY);
+        if (value === '-') canvas.adjust(zoom / 1.25, panX, panY);
+        if (value === '0') canvas.adjust();
+        if (value === ' ') { canvas.paused = !canvas.paused; canvas.animate(); }
+        if (name === 'left' || name === 'right') canvas.adjust(zoom, panX + (name === 'left' ? -0.2 : 0.2), panY);
+        if (name === 'up' || name === 'down') canvas.adjust(zoom, panX, panY + (name === 'up' ? -0.2 : 0.2));
+      } else {
+        const step = (stdout.rows || 24) - 5;
+        const delta = { up: -1, down: 1, pageup: -step, pagedown: step }[name] || 0;
+        canvas.offset = Math.max(0, canvas.offset + delta);
+      }
+      return this.draw();
+    }
+    if (this.canvas.visible && meta && (name === 'left' || name === 'right')) {
+      this.canvas.ratio = Math.max(0.15, Math.min(0.85, this.canvas.ratio + (name === 'left' ? 0.05 : -0.05)));
+      return this.draw();
     }
     if (this.canvas.visible && ctrl && (name === 'pageup' || name === 'pagedown')) {
       this.canvas.offset = Math.max(0, this.canvas.offset + (name === 'pageup' ? -1 : 1) * Math.max(1, (stdout.rows || 24) - 5));

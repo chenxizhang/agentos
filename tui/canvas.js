@@ -1,12 +1,14 @@
 import { execFile } from 'node:child_process';
 import { constants, watch } from 'node:fs';
 import { open, opendir, realpath, stat } from 'node:fs/promises';
-import { extname, relative, resolve } from 'node:path';
+import { dirname, extname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { renderHtml } from './html.js';
 
 const decoder = fileURLToPath(new URL('./thumbnail.js', import.meta.url));
+const fonts = fileURLToPath(new URL('./fonts.conf', import.meta.url));
 const excluded = new Set(['node_modules', 'venv', '__pycache__', 'target', 'vendor']);
-const imageTypes = new Set(['.jpg', '.jpeg', '.png']);
+const imageTypes = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg', '.html', '.htm']);
 const textTypes = new Set('md markdown txt log csv tsv json jsonl yaml yml toml xml html css js mjs cjs ts tsx jsx py rs go sh java c h cpp cs sql diff patch'.split(' ').map(s => `.${s}`));
 
 function allowed(path) {
@@ -14,15 +16,20 @@ function allowed(path) {
     !/[\x00-\x1f\x7f]|(?:^|\/)(?:credentials|secrets?|id_rsa)(?:\.|$)/i.test(path);
 }
 
-function decode(bytes, signal) {
+export function decode(bytes, signal, options = {}) {
   return new Promise((resolve, reject) => {
-    const child = execFile(process.execPath, ['--max-old-space-size=192', decoder], {
-      timeout: 6000, signal, env: { LANG: 'C.UTF-8' },
+    const child = execFile(process.execPath, ['--max-old-space-size=192', decoder, JSON.stringify(options)], {
+      timeout: 10000, signal, maxBuffer: 21000000,
+      env: { LANG: 'C.UTF-8', FONTCONFIG_FILE: fonts, HOME: process.env.HOME },
     }, (error, output) => {
-      if (error) return reject(new Error('Cannot decode image. Use a non-interlaced PNG or JPEG up to 16 MP.'));
+      if (error) return reject(new Error('Cannot render image. Use PNG, JPEG, GIF, WebP or SVG up to 16 MP.'));
       try {
         const image = JSON.parse(output);
-        resolve({ ...image, rgb: Buffer.from(image.rgb, 'base64') });
+        for (const frame of image.frames) {
+          if (frame.rgba) frame.rgba = Buffer.from(frame.rgba, 'base64');
+          else if (!/^\x1bP[0-9;]*q[\x20-\x7e\n]+\x1b\\$/.test(frame.sixel)) throw new Error('Invalid Sixel stream.');
+        }
+        resolve(image);
       } catch (error) { reject(error); }
     });
     child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error); });
@@ -30,7 +37,7 @@ function decode(bytes, signal) {
   });
 }
 
-export async function preview(root, path, signal) {
+async function readLocal(root, path, binary) {
   const absolute = resolve(root, path);
   if (!allowed(relative(root, absolute)) || await realpath(absolute) !== absolute) {
     throw new Error('Choose a non-hidden workspace file, not a symbolic link.');
@@ -42,18 +49,32 @@ export async function preview(root, path, signal) {
     if (!info.isFile() || await realpath(`/proc/self/fd/${file.fd}`) !== absolute) {
       throw new Error('Preview requires a regular workspace file.');
     }
-    const ext = extname(path).toLowerCase();
-    const image = imageTypes.has(ext);
-    if (image && size > 12 * 1024 * 1024) throw new Error('Image exceeds 12 MiB.');
-    const bytes = Buffer.alloc(Math.min(size, image ? size : 64 * 1024));
+    if (binary && size > 12 * 1024 * 1024) throw new Error('Image exceeds 12 MiB.');
+    const bytes = Buffer.alloc(Math.min(size, binary ? size : 64 * 1024));
     const { bytesRead } = await file.read(bytes);
-    const data = bytes.subarray(0, bytesRead);
-    if (image) return { path, mtimeMs, image: await decode(data, signal) };
-    if (data.includes(0)) throw new Error('Binary file. Preview supports text, PNG and JPEG.');
-    return { path, ext, mtimeMs, text: data.toString('utf8'), truncated: size > bytesRead };
+    return { data: bytes.subarray(0, bytesRead), mtimeMs, truncated: size > bytesRead };
   } finally {
     await file.close();
   }
+}
+
+export async function preview(root, path, signal) {
+  const ext = extname(path).toLowerCase();
+  const { data, mtimeMs, truncated } = await readLocal(root, path, imageTypes.has(ext));
+  if (imageTypes.has(ext)) {
+    const html = ext === '.html' || ext === '.htm';
+    const directory = dirname(resolve(root, path));
+    const assets = new Set();
+    const bytes = html ? await renderHtml(data, async name => {
+      const asset = resolve(directory, name);
+      if (!allowed(relative(directory, asset))) throw new Error('Asset outside document folder');
+      assets.add(asset);
+      return (await readLocal(root, asset, true)).data;
+    }, signal) : data;
+    return { path, ext, mtimeMs, bytes, image: await decode(bytes, signal), html, assets };
+  }
+  if (data.includes(0)) throw new Error('Binary file. Choose a supported image or text file.');
+  return { path, ext, mtimeMs, text: data.toString('utf8'), truncated };
 }
 
 // Limit discovery in large repositories. SDK file edits and explicit paths also
@@ -62,8 +83,18 @@ export class Canvas {
   visible = false;
   files = [];
   watchers = new Map();
+  changes = new Set();
   offset = 0;
   follow = true;
+  ratio = 0.42;
+  fullscreen = false;
+  zoom = 1;
+  panX = 0;
+  panY = 0;
+  frameIndex = 0;
+  paused = false;
+  sixel = false;
+  cell = { width: 8, height: 16 };
 
   constructor(redraw, root = process.cwd()) {
     this.redraw = redraw;
@@ -72,13 +103,70 @@ export class Canvas {
 
   close() {
     this.visible = false;
+    this.fullscreen = false;
+    this.stopImage();
     this.scanId = undefined;
     this.load?.abort();
     clearTimeout(this.debounce);
+    this.changes.clear();
     for (const watcher of this.watchers.values()) watcher.close();
     this.watchers.clear();
     this.content = undefined;
     this.redraw();
+  }
+
+  stopImage() {
+    clearTimeout(this.animation);
+    clearTimeout(this.resize);
+    this.rendering?.abort();
+    this.frameIndex = 0;
+    this.pictureKey = undefined;
+    this.picture = undefined;
+  }
+
+  adjust(zoom = 1, x = 0, y = 0) {
+    this.zoom = Math.max(0.25, Math.min(8, zoom));
+    this.panX = this.zoom > 1 ? Math.min(1, Math.max(-1, x)) : 0;
+    this.panY = this.zoom > 1 ? Math.min(1, Math.max(-1, y)) : 0;
+    this.redraw();
+  }
+
+  animate() {
+    clearTimeout(this.animation);
+    const frames = this.picture?.frames;
+    if (this.paused || !frames || frames.length <= 1) return;
+    this.animation = setTimeout(() => {
+      this.frameIndex = (this.frameIndex + 1) % frames.length;
+      this.redraw();
+      this.animate();
+    }, frames[this.frameIndex].delay);
+    this.animation.unref();
+  }
+
+  viewport(cols, rows) {
+    const { zoom, panX, panY, sixel, cell, content } = this;
+    const boxWidth = Math.min(2048, cols * (sixel ? cell.width : 1));
+    const boxHeight = Math.min(1440, rows * (sixel ? cell.height : 2));
+    const options = { boxWidth, boxHeight, zoom, panX, panY, sixel };
+    const key = JSON.stringify(options);
+    if (key !== this.pictureKey) {
+      this.stopImage();
+      this.pictureKey = key;
+      const { signal } = this.rendering = new AbortController();
+      this.resize = setTimeout(async () => {
+        try {
+          const picture = await decode(content.bytes, signal, options);
+          if (signal.aborted) return;
+          this.picture = picture;
+          this.animate();
+        } catch (error) {
+          if (signal.aborted) return;
+          this.warning = error.message;
+        }
+        this.redraw();
+      }, 90);
+    }
+    return this.picture ?? content.image;
   }
 
   async show(path) {
@@ -101,8 +189,13 @@ export class Canvas {
     try {
       const watcher = watch(dir, { persistent: false }, (_, file) => {
         if (!file || !allowed(file)) return;
+        this.changes.add(resolve(dir, file));
         clearTimeout(this.debounce);
-        this.debounce = setTimeout(() => this.scan(), 180);
+        this.debounce = setTimeout(() => {
+          const changes = this.changes;
+          this.changes = new Set();
+          void this.scan(changes);
+        }, 180);
       });
       watcher.on('error', error => { this.warning = error.code; this.redraw(); });
       this.watchers.set(dir, watcher);
@@ -111,9 +204,13 @@ export class Canvas {
     }
   }
 
-  async scan() {
+  async scan(changes) {
     if (!this.visible) return;
     const version = this.scanId = Symbol();
+    // A file write can trigger both the SDK and the watcher. Do not cancel
+    // a requested preview just because its creation notification arrived late.
+    if (this.loading) await this.loading;
+    if (!this.visible || version !== this.scanId) return;
     const dirs = [this.root], files = [];
     let remaining = 1500;
     for (const dir of dirs) {
@@ -150,10 +247,12 @@ export class Canvas {
     const selected = this.follow ? files[0]?.path : this.content?.path;
     if (selected && !this.files.includes(selected)) this.files.unshift(selected);
     const current = files.find(f => f.path === selected);
-    if (selected && (this.content?.path !== selected || this.content.mtimeMs !== current?.time)) {
+    const dependencyChanged = changes && this.content?.assets && [...this.content.assets].some(asset => changes.has(asset));
+    if (selected && (this.content?.path !== selected || dependencyChanged ||
+        (changes && this.content.mtimeMs !== current?.time))) {
       await this.select(selected);
     } else {
-      if (!selected) this.content = undefined;
+      if (!selected) { this.stopImage(); this.content = undefined; }
       this.redraw();
     }
   }
@@ -165,11 +264,23 @@ export class Canvas {
     return this.select(this.files[(index + step + this.files.length) % this.files.length]);
   }
 
-  async select(path) {
+  select(path) {
+    if (this.loading && this.content?.path === path) return this.loading;
+    const work = this.readPreview(path).finally(() => {
+      if (this.loading === work) this.loading = undefined;
+    });
+    this.loading = work;
+    return work;
+  }
+
+  async readPreview(path) {
     this.load?.abort();
     const { signal } = this.load = new AbortController();
     const sameFile = this.content?.path === path;
     if (!sameFile) {
+      this.stopImage();
+      this.adjust();
+      this.paused = false;
       this.offset = 0;
       this.content = { path, message: 'Loading…' };
     }
@@ -177,11 +288,15 @@ export class Canvas {
     try {
       const content = await preview(this.root, path, signal);
       if (!signal.aborted) {
+        this.stopImage();
         this.content = content;
         if (!this.files.includes(path)) this.files.unshift(path);
       }
     } catch (error) {
-      if (!signal.aborted) this.content = { path, message: error.message };
+      if (!signal.aborted) {
+        this.stopImage();
+        this.content = { path, message: error.message };
+      }
     }
     this.redraw();
   }

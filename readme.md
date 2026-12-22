@@ -112,6 +112,11 @@ opens the palette without needing to remember a command.
 | F8, `/canvas` | Toggle the live preview, including during generation with F8 |
 | F6, `/files` | Search recent workspace files and pin the selection |
 | F7 / F9 | Pin the previous or next file |
+| F10 / Esc | Expand Canvas to the whole terminal / return to split view |
+| Drag the divider, Alt+Left/Right | Resize the right pane |
+| Mouse wheel on an image | Zoom the image or HTML snapshot |
+| Fullscreen: + / - / 0 | Zoom in, zoom out or fit the window |
+| Fullscreen: arrows / Space | Pan a zoomed picture or pause/resume an animation |
 | Ctrl+Page Up/Down | Scroll the preview independently |
 | Ctrl+O | Toggle extra tool metadata, not raw arguments or private reasoning |
 | `/copy` | Copy the last assistant response as Markdown to Windows |
@@ -135,9 +140,21 @@ and stacks above the conversation in narrow windows with at least 15 rows.
 Use Shift while selecting text if the terminal reserves mouse input for apps.
 
 Canvas watches only while open. It previews Markdown, numbered source or plain
-text (first 64 KiB), and true-color terminal thumbnails of non-interlaced PNGs
-and JPEGs (12 MiB, 16 MP maximum). It does not run HTML or send file contents
-to the model. It skips hidden paths, symlinks and common dependency trees.
+text (first 64 KiB), PNG, JPEG, GIF, WebP and SVG (12 MiB, 16 MP maximum).
+It probes the terminal for Sixel and pixel geometry. A supported terminal
+receives a pixel raster up to 2048 by 1440; other terminals get true-color
+half blocks. `AGENTOS_SIXEL=0` forces text mode; `AGENTOS_SIXEL=1` forces
+graphics only if you know the terminal supports it. Large animations show
+their first frame instead of buffering all frames. Zoom ranges from 25% to
+800% of fit. No browser or GPU is needed for these five formats.
+
+**Preview report.html** renders a full-page snapshot in a separate headless
+Chrome session. Ask to **install browser** once if needed. Canvas serves the
+document on a temporary loopback-only URL, allows inline CSS and local styles,
+images and fonts under its folder, and blocks page scripts, forms and remote
+resources. It is a read-only visual preview, not an interactive browser.
+Pin the document to follow changes to its styles. File contents are not sent
+to the model by Canvas. It skips hidden paths, symlinks and common dependency trees.
 Discovery is bounded to 80 directories, 1,500 entries and 100 recent files;
 use a workspace-relative path for other files. Do not place secrets in
 previewable files. Close Canvas before sharing the terminal.
@@ -193,6 +210,8 @@ bash tests/wsl.sh core --browser
 # Full
 bash build/build.sh
 node --test tests/*.test.js
+# With agent-browser and Chrome installed locally, also run the HTML pixel check:
+AGENTOS_TEST_BROWSER=1 node --test tests/canvas.test.js
 docker run --rm --network none -v "$PWD/tests:/tests:ro" agentos:local bash /tests/launcher.sh
 bash tests/wsl.sh --browser
 ```
