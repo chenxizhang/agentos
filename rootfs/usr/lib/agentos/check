@@ -11,6 +11,20 @@ copilot --version
 gh --version
 agent-browser --version
 node --version
+if grep -qx 'defaultName = AgentOS-Core' /etc/wsl-distribution.conf; then
+    test -x /sbin/init
+    test -x /usr/bin/kmod
+    test -f /usr/lib/tmpfiles.d/static-nodes-permissions.conf
+    test ! -e /usr/sbin/policy-rc.d
+    test "$(dpkg-query -W | wc -l)" -le 200
+    if dpkg-query -W | grep -E '^(mesa-|libllvm|libgl1|libvulkan|snapd|ubuntu-desktop)'; then
+        echo 'Unexpected graphics or desktop packages in Core' >&2
+        exit 1
+    fi
+    uv --version
+    fd --version
+    bash -n /usr/local/bin/agent-browser
+fi
 for source in /usr/lib/agentos/tui/*.js; do node --check "$source"; done
 node /usr/lib/agentos/tui/agent.js
 python3 -m venv /tmp/agentos-check

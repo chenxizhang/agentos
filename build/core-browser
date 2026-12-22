@@ -1,0 +1,40 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+browser=/opt/agent-browser/bin/agent-browser
+base="$HOME/.agent-browser"
+runtime="$base/core-libs"
+
+if [[ ${1:-} == install ]]; then
+    [[ $EUID != 0 ]] || { echo "Install the browser as the AgentOS user." >&2; exit 1; }
+    mkdir -p "$base"
+    if [[ ! -d $runtime ]]; then
+        stage=$(mktemp -d "$base/.install.XXXXXXXX")
+        trap 'rm -rf -- "$stage"' EXIT
+        (
+            cd "$stage"
+            mkdir -p lists/partial cache libs
+            apt=(apt-get -o "Dir::State::lists=$stage/lists" -o "Dir::Cache=$stage/cache"
+                -o Acquire::Languages=none -o Acquire::Retries=2)
+            "${apt[@]}" update -qq --error-on=any
+            # Extract only Chrome's shared libraries, not Mesa drivers or package scripts.
+            "${apt[@]}" download libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 \
+                libavahi-client3 libavahi-common3 libcairo2 libcups2t64 libdatrie1 libdrm2 \
+                libfontconfig1 libfreetype6 libfribidi0 libgbm1 libgraphite2-3 libharfbuzz0b \
+                libnspr4 libnss3 libpango-1.0-0 libpixman-1-0 libpng16-16t64 libthai0 libthai-data \
+                libx11-6 libxau6 libxcb-render0 libxcb-shm0 libxcb1 libxcomposite1 libxdamage1 \
+                libxdmcp6 libxext6 libxfixes3 libxi6 libxkbcommon0 libxrandr2 libxrender1 fonts-liberation
+            for package in *.deb; do dpkg-deb -x "$package" libs; done
+            printf '<fontconfig><dir>%s/usr/share/fonts</dir><cachedir prefix="xdg">fontconfig</cachedir></fontconfig>\n' \
+                "$runtime" > libs/fonts.conf
+            mv -T libs "$runtime"
+        )
+    fi
+    "$browser" install
+    exit 0
+fi
+if [[ -d $runtime ]]; then
+    export LD_LIBRARY_PATH="$runtime/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export FONTCONFIG_FILE="$runtime/fonts.conf"
+fi
+exec "$browser" "$@"

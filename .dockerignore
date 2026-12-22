@@ -19,3 +19,6 @@ tui/**
 !.cache/browser-license
 !.cache/browser.tgz
 !.cache/node.tar.xz
+!.cache/uv.tar.gz
+!.cache/uv-apache-license
+!.cache/uv-mit-license

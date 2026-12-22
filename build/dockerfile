@@ -1,4 +1,5 @@
-FROM scratch
+ARG edition=full
+FROM scratch AS full
 ADD .cache/ubuntu.wsl /
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources && \
@@ -7,6 +8,27 @@ RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources && \
       bubblewrap slirp4netns iptables jq ripgrep python3-venv libatomic1 libnss3 libasound2t64 fonts-liberation && \
     apt-get clean && find /var/lib/apt/lists -type f -delete && \
     truncate -s 0 /etc/machine-id && find /var/log -type f -exec truncate -s 0 {} +
+
+FROM ubuntu:24.04@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a AS core
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+RUN test "$(id -u ubuntu)" = 1000 && userdel -r ubuntu && \
+    apt-get -o Acquire::Retries=3 update --error-on=any && \
+    DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install \
+      systemd-sysv libpam-systemd dbus-user-session kmod udev ca-certificates curl git openssh-client \
+      python3-venv bubblewrap slirp4netns iptables iproute2 jq ripgrep fd-find libatomic1 \
+      procps xz-utils unzip && \
+    ln -s /usr/bin/fdfind /usr/local/bin/fd && \
+    sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources && \
+    rm /usr/sbin/policy-rc.d /etc/dpkg/dpkg.cfg.d/docker-apt-speedup /etc/apt/apt.conf.d/docker-* && \
+    apt-get clean && find /var/lib/apt/lists -type f -delete && \
+    truncate -s 0 /etc/machine-id && ln -sf /etc/machine-id /var/lib/dbus/machine-id && \
+    find /var/log -type f -exec truncate -s 0 {} +
+RUN --mount=type=bind,source=.cache,target=/inputs \
+    tar --no-same-owner -xzf /inputs/uv.tar.gz -C /usr/local/bin --strip-components=1 && \
+    install -Dm644 -t /usr/share/doc/agentos /inputs/uv-*-license
+
+FROM ${edition} AS agentos
+ARG edition
 RUN --mount=type=bind,source=.cache,target=/inputs \
     mkdir -p /usr/share/doc/agentos && \
     tar --no-same-owner -xzf /inputs/copilot-linux-x64.tar.gz -C /usr/local/bin copilot && \
@@ -15,13 +37,19 @@ RUN --mount=type=bind,source=.cache,target=/inputs \
     tar --no-same-owner -xJf /inputs/node.tar.xz -C /usr/local --strip-components=1 node-v26.15.1-linux-x64/bin/node node-v26.15.1-linux-x64/LICENSE && \
     mv /usr/local/LICENSE /usr/share/doc/agentos/node-license && \
     install -D -m 755 /inputs/agent-browser /opt/agent-browser/bin/agent-browser && \
-    ln -s /opt/agent-browser/bin/agent-browser /usr/local/bin/agent-browser && \
     tar --no-same-owner -xzf /inputs/browser.tgz -C /opt/agent-browser --strip-components=1 package/skill-data package/skills && \
     tar --no-same-owner -xzf /inputs/browser.tgz -C /usr/share/doc/agentos --strip-components=5 --wildcards 'package/cli/src/native/a11y/LICENSE*' && \
-    install -m 644 /inputs/*-license /usr/share/doc/agentos/ && \
+    install -m 644 /inputs/{browser,copilot}-license /usr/share/doc/agentos/ && \
     chmod 755 /usr/local/bin/{copilot,node,gh}
 COPY rootfs/ /
 COPY tui/ /usr/lib/agentos/tui/
+RUN --mount=type=bind,source=build,target=/build \
+    if [[ "$edition" == core ]]; then \
+      printf '\n[gpu]\nenabled=false\n' >> /etc/wsl.conf; \
+      sed -i 's/^defaultName = AgentOS$/defaultName = AgentOS-Core/' /etc/wsl-distribution.conf; \
+      sed -i 's/"AgentOS"/"AgentOS-Core"/' /usr/share/agentos/terminal.json; \
+      install -m755 /build/core-browser /usr/local/bin/agent-browser; \
+    else ln -s /opt/agent-browser/bin/agent-browser /usr/local/bin/agent-browser; fi
 RUN chmod 755 /usr/lib/agentos/{oobe,check,edge,doctor} /usr/local/bin/agentos && \
     printf '\n. /usr/lib/agentos/start.sh\n' >> /etc/skel/.bashrc && \
     for skill in /usr/share/agentos/skills/*; do mv "$skill/skill.md" "$skill/SKILL.md"; done && \

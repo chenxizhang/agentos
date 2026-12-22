@@ -7,6 +7,34 @@ the bundled Copilot runtime over stdio, without launching its interactive UI.
 Bash remains available for recovery, scripts and IDEs.
 This is a private preview, not an official Ubuntu, Microsoft or GitHub product.
 
+## Choose an edition
+
+| Edition | Windows name | Base | Installer |
+| --- | --- | --- | --- |
+| Core | AgentOS-Core | Ubuntu 24.04 minimal OCI rootfs | `agentos-core-amd64.wsl` |
+| Full | AgentOS | Canonical Ubuntu 24.04 WSL rootfs | `agentos-amd64.wsl` |
+
+Core is the CPU-only edition for agent workflows and AI application development.
+Both editions run the same terminal, Copilot runtime, GitHub CLI, Linux sandbox,
+Node.js, Git and Python. Both use systemd, including user services and timers.
+Timers do not wake a stopped WSL distribution or a sleeping Windows machine.
+Docker is a build tool only; neither edition needs Docker to run.
+
+Core adds `uv`, `uvx` and `fd`, skips Snap and the desktop graphics stack,
+and sets `[gpu] enabled=false` for this distribution only. WSL may still
+expose the shared kernel's `/dev/dxg` node; Core does not mount Windows GPU
+libraries or install GPU drivers. This is not a hardware isolation boundary.
+The `agent-browser` CLI and skill are included. Ask to **install browser**
+to download Chrome and extract the required Ubuntu libraries into
+`~/.agent-browser/core-libs` without sudo. These private libraries are not
+managed by system-wide apt upgrades. They are used only by agent-browser.
+
+Install Core by double-clicking its verified `.wsl` file or running
+`wsl --install --from-file .\agentos-core-amd64.wsl`. Open **AgentOS-Core**.
+Use `AgentOS-Core` instead of `AgentOS` in the paths and commands below.
+The two installations have independent workspaces, permissions and accounts.
+Do not unregister the full edition or copy its credential files.
+
 ## Start here
 
 Use Windows 11 with current WSL 2 (WSL 2.4.4 or later for `.wsl` packaging),
@@ -122,17 +150,23 @@ The palette is populated asynchronously and may change after sign-in.
 
 ## Build and verify locally
 
-On Linux x86-64 with Docker Engine/BuildKit, Node.js 24+, npm, Bash, GNU tar, gzip, curl and
+On Linux x86-64 with Docker Engine/BuildKit, Node.js 24+, npm, Bash, GNU tar, gzip, xz, curl and
 sha256sum, from the repository root:
 
 ```bash
+# Core
+bash build/build.sh core
+docker run --rm --network none -v "$PWD/tests:/tests:ro" agentos-core:local bash /tests/launcher.sh
+bash tests/wsl.sh core --browser
+
+# Full
 bash build/build.sh
 node --test tests/*.test.js
 docker run --rm --network none -v "$PWD/tests:/tests:ro" agentos:local bash /tests/launcher.sh
 bash tests/wsl.sh --browser
 ```
 
-The last command runs **from WSL** with Windows interop enabled. It registers
+Run `tests/wsl.sh` **from WSL** with Windows interop enabled. It registers
 a uniquely named temporary distro, checks first boot and a guest login PTY,
 tests optional Chrome startup, terminates that guest, verifies persistent
 data after restart, and unregisters only the temporary guest. Omit `--browser`
@@ -141,8 +175,12 @@ decline the inline sign-in request and verify offline actions remain usable.
 Real OAuth, an authorized model response, Windows UI and end-to-end sandbox
 tool execution require manual acceptance. Never put login state in the image.
 
-`build/artifacts` pins external archives by SHA-256. The Ubuntu image digest
-comes from Canonical's signed release checksums. Apt uses signed Noble indexes;
+`build/artifacts` pins external archives by SHA-256. Full uses Canonical's
+signed WSL release checksums. Core skips that image, pins the amd64 Ubuntu
+OCI manifest in `build/dockerfile` and adds `build/core-artifacts`. Its
+XZ-compressed installer, inventory and checksums live under `dist/core/`.
+The Core guest test also runs a user timer and checks GPU integration.
+Apt uses signed Noble indexes;
 package versions can change on a fresh build. Review advisories and package
 scripts before refreshing inputs. `dist/` contains the image, package inventory
 and checksums. Only these outputs belong in a private release, not in Git.
