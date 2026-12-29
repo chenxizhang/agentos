@@ -12,6 +12,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
+  actions: read
   contents: read
   checks: write
   pull-requests: read
@@ -63,7 +64,6 @@ jobs:
           }
 
           async function getOpenPullRequests() {
-            if (requestedPr) return [{ number: requestedPr }];
             const pulls = [];
             for (let page = 1; ; page++) {
               const batch = await apiGet(`/repos/${owner}/${repo}/pulls?state=open&per_page=100&page=${page}`);
@@ -71,6 +71,43 @@ jobs:
               if (batch.length < 100) break;
             }
             return pulls;
+          }
+
+          async function getTrustedReviewerChecks(headSha) {
+            const runs = [];
+            for (let page = 1; ; page++) {
+              const checks = await apiGet(
+                `/repos/${owner}/${repo}/commits/${headSha}/check-runs?check_name=copilot-pull-request-reviewer&filter=all&per_page=100&page=${page}`
+              );
+              for (const check of checks.check_runs || []) {
+                if (check.name !== "copilot-pull-request-reviewer") continue;
+                let details;
+                try {
+                  details = new URL(check.details_url);
+                } catch {
+                  continue;
+                }
+                const match = details.pathname.match(
+                  /^\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)\/job\/(\d+)$/
+                );
+                if (
+                  details.origin !== "https://github.com" ||
+                  !match || match[1] !== owner || match[2] !== repo ||
+                  match[4] !== String(check.id)
+                ) continue;
+                const workflow = await apiGet(`/repos/${owner}/${repo}/actions/runs/${match[3]}`);
+                if (
+                  workflow.event === "dynamic" &&
+                  workflow.path === "dynamic/agents/copilot-pull-request-reviewer" &&
+                  workflow.actor?.id === 175728472 &&
+                  workflow.actor?.login === "Copilot" &&
+                  workflow.head_sha === headSha &&
+                  workflow.check_suite_id === check.check_suite?.id
+                ) runs.push(check);
+              }
+              if ((checks.check_runs || []).length < 100) break;
+            }
+            return runs.sort((a, b) => b.id - a.id);
           }
 
           async function getPullRequest(prNumber) {
@@ -174,92 +211,75 @@ jobs:
             });
           }
 
-          async function reconcilePullRequest(prNumber) {
-            const pull = await getPullRequest(prNumber);
-            if (pull.draft) return true;
-
-            const headSha = pull.head.sha;
-            const gateCheck = await createGateCheck(headSha);
-            const deadline = requestedPr ? Date.now() + 10 * 60 * 1000 : Date.now() + 1000;
-            let checkSucceededAt = null;
-
-            while (Date.now() < deadline) {
-              const checks = await apiGet(
-                `/repos/${owner}/${repo}/commits/${headSha}/check-runs?check_name=copilot-pull-request-reviewer&per_page=100`
-              );
-              const runs = (checks.check_runs || [])
-                .filter((run) => run.name === "copilot-pull-request-reviewer")
-                .sort((a, b) => b.id - a.id);
-              const latest = runs[0];
-
-              if (!latest || latest.status !== "completed") {
-                console.log(`Waiting for copilot-pull-request-reviewer on PR #${prNumber} at ${headSha.slice(0, 7)} (status: ${latest?.status || "pending"})...`);
-                if (!requestedPr) return true;
-                await sleep(15_000);
-                continue;
-              }
-
-              if (latest.conclusion !== "success") {
-                const summary = `copilot-pull-request-reviewer completed with conclusion=${latest.conclusion}`;
-                await completeGateCheck(gateCheck.id, "failure", summary);
-                console.error(`PR #${prNumber}: ${summary}`);
-                return false;
-              }
-
-              if (!checkSucceededAt) checkSucceededAt = Date.now();
-
-              const reviews = await getAllReviews(prNumber);
-              const hasReviewForHead = reviews.some(
-                (review) =>
-                  review.user?.login === "copilot-pull-request-reviewer[bot]" &&
-                  review.commit_id === headSha
-              );
-
-              if (!hasReviewForHead && Date.now() - checkSucceededAt < 60_000) {
-                console.log(`Check succeeded; waiting for the Copilot review record on PR #${prNumber}...`);
-                await sleep(10_000);
-                continue;
-              }
-
-              if (!hasReviewForHead) {
-                const summary = `No copilot-pull-request-reviewer[bot] review recorded for ${headSha}.`;
-                if (!requestedPr) return true;
-                await completeGateCheck(gateCheck.id, "failure", summary);
-                console.error(`PR #${prNumber}: ${summary}`);
-                return false;
-              }
-
-              const unresolved = await getUnresolvedThreadCount(prNumber);
-              console.log(`PR #${prNumber}: Copilot review verified on ${headSha.slice(0, 7)}; unresolved review threads: ${unresolved}`);
-              if (unresolved > 0) {
-                const summary = `Blocking merge: ${unresolved} unresolved review thread(s) remain.`;
-                await completeGateCheck(gateCheck.id, "failure", summary);
-                console.error(`PR #${prNumber}: ${summary}`);
-                return false;
-              }
-
-              await completeGateCheck(
-                gateCheck.id,
-                "success",
-                `Copilot review is complete for ${headSha}, and all review threads are resolved.`
-              );
-              return true;
+          async function evaluatePullRequest(prNumber, headSha) {
+            const reviews = await getAllReviews(prNumber);
+            const hasReviewForHead = reviews.some(
+              (review) =>
+                review.user?.login === "copilot-pull-request-reviewer[bot]" &&
+                review.commit_id === headSha
+            );
+            if (!hasReviewForHead) {
+              return { state: "pending", summary: `PR #${prNumber}: waiting for the Copilot review record.` };
             }
+            const unresolved = await getUnresolvedThreadCount(prNumber);
+            return {
+              state: unresolved > 0 ? "failure" : "success",
+              summary: `PR #${prNumber}: ${unresolved} unresolved review thread(s).`,
+            };
+          }
+
+          async function reconcileHead(headSha, pulls) {
+            const gateCheck = await createGateCheck(headSha);
+            const deadline = Date.now() + 10 * 60 * 1000;
+
+            do {
+              const [latest] = await getTrustedReviewerChecks(headSha);
+              if (latest?.status === "completed" && latest.conclusion !== "success") {
+                const summary = `Trusted Copilot reviewer completed with conclusion=${latest.conclusion}.`;
+                await completeGateCheck(gateCheck.id, "failure", summary);
+                return false;
+              }
+              if (latest?.status === "completed" && latest.conclusion === "success") {
+                const results = [];
+                for (const pull of pulls) {
+                  results.push(await evaluatePullRequest(pull.number, headSha));
+                }
+                const summary = results.map((result) => result.summary).join("\n");
+                if (results.some((result) => result.state === "failure")) {
+                  await completeGateCheck(gateCheck.id, "failure", summary);
+                  return false;
+                }
+                if (results.every((result) => result.state === "success")) {
+                  await completeGateCheck(gateCheck.id, "success", summary);
+                  return true;
+                }
+              }
+              console.log(`Waiting for trusted Copilot checks and reviews on ${headSha}.`);
+              if (!requestedPr) return true;
+              await sleep(15_000);
+            } while (Date.now() < deadline);
 
             const summary = `Timed out waiting for Copilot review on ${headSha}.`;
             await completeGateCheck(gateCheck.id, "failure", summary);
-            console.error(`PR #${prNumber}: ${summary}`);
             return false;
           }
 
           async function main() {
             const pullRequests = await getOpenPullRequests();
-            let failed = false;
+            const target = requestedPr ? await getPullRequest(requestedPr) : null;
+            const heads = new Map();
             for (const pull of pullRequests) {
+              if (pull.draft || (target && pull.head.sha !== target.head.sha)) continue;
+              const pulls = heads.get(pull.head.sha) || [];
+              pulls.push(pull);
+              heads.set(pull.head.sha, pulls);
+            }
+            let failed = false;
+            for (const [headSha, pulls] of heads) {
               try {
-                if (!(await reconcilePullRequest(pull.number))) failed = true;
+                if (!(await reconcileHead(headSha, pulls))) failed = true;
               } catch (error) {
-                console.error(`PR #${pull.number}: ${error.stack || error.message}`);
+                console.error(`${headSha}: ${error.stack || error.message}`);
                 failed = true;
               }
             }
