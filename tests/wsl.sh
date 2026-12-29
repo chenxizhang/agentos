@@ -23,6 +23,9 @@ run() {
 "$wsl" -d "$name" --cd / </dev/null
 run python3 - < "$terminal_test"
 run bash -ec '
+    . /etc/os-release
+    echo "$PRETTY_NAME"
+    test "$PRETTY_NAME" = "Ubuntu 26.04.1 LTS"
     test "$(id -u)" = 1000
     test "$USER" = agent
     test "$(ps -p 1 -o comm=)" = systemd

@@ -12,7 +12,7 @@ tui/**
 !tui/node_modules/**
 !.cache/
 .cache/**
-!.cache/ubuntu.wsl
+!.cache/ubuntu-26.04.1.wsl
 !.cache/copilot-linux-x64.tar.gz
 !.cache/copilot-license
 !.cache/gh_2.108.0_linux_amd64.tar.gz

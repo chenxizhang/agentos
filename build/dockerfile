@@ -1,18 +1,20 @@
 ARG edition=full
 FROM scratch AS full
-ADD .cache/ubuntu.wsl /
+ADD .cache/ubuntu-26.04.1.wsl /
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources && \
     apt-get -o Acquire::Retries=3 update --error-on=any && \
+    DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends upgrade && \
     DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install \
       bubblewrap slirp4netns iptables jq ripgrep python3-venv libatomic1 libnss3 libasound2t64 fonts-liberation && \
     apt-get clean && find /var/lib/apt/lists -type f -delete && \
     truncate -s 0 /etc/machine-id && find /var/log -type f -exec truncate -s 0 {} +
 
-FROM ubuntu:24.04@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a AS core
+FROM ubuntu:26.04@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c AS core
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN test "$(id -u ubuntu)" = 1000 && userdel -r ubuntu && \
     apt-get -o Acquire::Retries=3 update --error-on=any && \
+    DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends upgrade && \
     DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install \
       systemd-sysv libpam-systemd dbus-user-session kmod udev ca-certificates curl git openssh-client \
       python3-venv bubblewrap slirp4netns iptables iproute2 jq ripgrep fd-find libatomic1 \

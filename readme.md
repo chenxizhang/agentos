@@ -1,6 +1,6 @@
 # AgentOS for WSL
 
-AgentOS is a personal, agent-first Ubuntu 24.04 LTS workspace for Windows x64.
+AgentOS is a personal, agent-first Ubuntu 26.04.1 LTS workspace for Windows x64.
 Open it and describe the outcome you want. The only interactive login surface
 is AgentOS, a terminal UI built with the Microsoft Copilot SDK. It talks to
 the bundled Copilot runtime over stdio, without launching its interactive UI.
@@ -11,8 +11,8 @@ This is a private preview, not an official Ubuntu, Microsoft or GitHub product.
 
 | Edition | Windows name | Base | Installer |
 | --- | --- | --- | --- |
-| Core | AgentOS-Core | Ubuntu 24.04 minimal OCI rootfs | `agentos-core-amd64.wsl` |
-| Full | AgentOS | Canonical Ubuntu 24.04 WSL rootfs | `agentos-amd64.wsl` |
+| Core | AgentOS-Core | Ubuntu 26.04.1 minimal OCI rootfs | `agentos-core-amd64.wsl` |
+| Full | AgentOS | Canonical Ubuntu 26.04.1 WSL rootfs | `agentos-amd64.wsl` |
 
 Core is the CPU-only edition for agent workflows and AI application development.
 Both editions run the same terminal, Copilot runtime, GitHub CLI, Linux sandbox,
@@ -244,7 +244,7 @@ signed WSL release checksums. Core skips that image, pins the amd64 Ubuntu
 OCI manifest in `build/dockerfile` and adds `build/core-artifacts`. Its
 XZ-compressed installer, inventory and checksums live under `dist/core/`.
 The Core guest test also runs a user timer and checks GPU integration.
-Apt uses signed Noble indexes;
+Apt upgrades the base packages using signed Resolute indexes;
 package versions can change on a fresh build. Review advisories and package
 scripts before refreshing inputs. `dist/` contains the image, package inventory
 and checksums. Only these outputs belong in a private release, not in Git.

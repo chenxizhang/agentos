@@ -10,7 +10,7 @@ case $edition in
 esac
 mkdir -p .cache "$output"
 if [[ $edition == core ]]; then
-    grep -v ' ubuntu.wsl ' build/artifacts > .cache/core-inputs
+    awk '$2 !~ /^ubuntu-.*\.wsl$/' build/artifacts > .cache/core-inputs
     cat build/core-artifacts >> .cache/core-inputs
     inputs=.cache/core-inputs
 else

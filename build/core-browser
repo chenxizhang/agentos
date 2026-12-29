@@ -23,7 +23,7 @@ if [[ ${1:-} == install ]]; then
                 libfontconfig1 libfreetype6 libfribidi0 libgbm1 libgraphite2-3 libharfbuzz0b \
                 libnspr4 libnss3 libpango-1.0-0 libpixman-1-0 libpng16-16t64 libthai0 libthai-data \
                 libx11-6 libxau6 libxcb-render0 libxcb-shm0 libxcb1 libxcomposite1 libxdamage1 \
-                libxdmcp6 libxext6 libxfixes3 libxi6 libxkbcommon0 libxrandr2 libxrender1
+                libxdmcp6 libxext6 libxfixes3 libxi6 libxkbcommon0 libxrandr2 libxrender1 libxres1
             for package in *.deb; do dpkg-deb -x "$package" libs; done
             printf '<fontconfig><dir>/usr/share/fonts</dir><cachedir prefix="xdg">fontconfig</cachedir></fontconfig>\n' > libs/fonts.conf
             mv -T libs "$runtime"
