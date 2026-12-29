@@ -109,19 +109,22 @@ export function isSandboxEnabled(sandbox) {
 
 export function applySandboxState(terminal, sandbox, { minSeq } = {}) {
   const currentSeq = terminal.sandboxSeq ?? 0;
-  const hasRev = typeof sandbox?.revision === 'number';
-  const hasCurRev = typeof terminal.sandboxRevision === 'number';
-  if (hasRev && hasCurRev) {
-    if (sandbox.revision < terminal.sandboxRevision) return terminal.sandboxEnabled;
-    if (sandbox.revision === terminal.sandboxRevision && minSeq !== undefined && currentSeq > minSeq) {
-      return terminal.sandboxEnabled;
-    }
-  } else if (minSeq !== undefined && currentSeq > minSeq) {
+  const hasVersion = typeof sandbox?.incarnation === 'number' && typeof sandbox?.revision === 'number';
+  const hasCurrentVersion = typeof terminal.sandboxIncarnation === 'number' &&
+    typeof terminal.sandboxRevision === 'number';
+  const sameIncarnation = hasVersion && hasCurrentVersion &&
+    sandbox.incarnation === terminal.sandboxIncarnation;
+  if (sameIncarnation && sandbox.revision < terminal.sandboxRevision) {
+    return terminal.sandboxEnabled;
+  }
+  if (minSeq !== undefined && currentSeq > minSeq &&
+    (!sameIncarnation || sandbox.revision === terminal.sandboxRevision)) {
     return terminal.sandboxEnabled;
   }
   const enabled = isSandboxEnabled(sandbox);
   terminal.sandboxSeq = currentSeq + 1;
-  if (hasRev) terminal.sandboxRevision = sandbox.revision;
+  terminal.sandboxIncarnation = hasVersion ? sandbox.incarnation : undefined;
+  terminal.sandboxRevision = hasVersion ? sandbox.revision : undefined;
   terminal.sandboxEnabled = enabled;
   terminal.sandbox = enabled ? 'Sandbox' : 'Sandbox (disabled)';
   terminal.schedule?.();
@@ -130,9 +133,11 @@ export function applySandboxState(terminal, sandbox, { minSeq } = {}) {
 
 export async function refreshStatus(session, terminal) {
   const seq = terminal.sandboxSeq ?? 0;
+  const attachment = terminal.sandboxAttachment;
   const [mode, permission, sandbox] = await Promise.all([
     session.rpc.mode.get(), session.rpc.permissions.getMode(), session.rpc.sandbox.getState(),
   ]);
+  if (terminal.sandboxAttachment !== attachment) return;
   terminal.mode = mode;
   if (!terminal.prefs?.permission) {
     terminal.permission = permission.mode === 'allow-all' ? 'YOLO' : permission.mode;

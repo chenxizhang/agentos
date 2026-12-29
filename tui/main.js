@@ -10,7 +10,7 @@ import { EFFORTS, HARNESSES, PERMISSIONS, loadPrefs, savePrefs } from './prefs.j
 import { listAllTasks, runUserTimerNow, stopUserTimer } from './tasks.js';
 import { Terminal } from './terminal.js';
 import { clean } from './render.js';
-import { applyUpdate, bundledVersion, checkRelease, currentVersion, loadedVersion, rollbackOverlay, TUI_ASSET } from './update.js';
+import { applyUpdate, bundledVersion, checkRelease, loadedVersion, rollbackOverlay, selectedVersion, TUI_ASSET } from './update.js';
 
 const exec = promisify(execFile);
 const PERMISSION_LABELS = { safe: 'Safe', balanced: 'Balanced', yolo: 'YOLO' };
@@ -70,7 +70,8 @@ async function disconnect() {
   const previous = client;
   offSessionEvents?.();
   offSessionEvents = undefined;
-  session = client = screen.lastUsed = screen.context = screen.sandboxRevision = undefined;
+  screen.sandboxAttachment = (screen.sandboxAttachment ?? 0) + 1;
+  session = client = screen.lastUsed = screen.context = screen.sandboxIncarnation = screen.sandboxRevision = undefined;
   screen.actions = catalog(screen.installed);
   screen.runtime = screen.skills = undefined;
   if (previous) await previous.stop();
@@ -87,7 +88,9 @@ async function attach(resume = false) {
   });
   if (current !== client || screen.closed) return;
   offSessionEvents?.();
+  screen.sandboxAttachment = (screen.sandboxAttachment ?? 0) + 1;
   session = ready;
+  screen.sandboxIncarnation = undefined;
   screen.sandboxRevision = undefined;
   offSessionEvents = typeof ready.on === 'function'
     ? ready.on(event => {
@@ -472,7 +475,7 @@ async function handle(input, signal) {
         return ui.text(`Installed ${res.tagName} (${res.name})\nSHA-256: ${res.sha256.slice(0, 16)}…\nRestart AgentOS to run the updated runtime. Use /update rollback to revert.`);
       }
       if (cmd && cmd !== 'check') throw new Error('Usage: /update [check|apply [tag]|rollback]');
-      const selected = await currentVersion();
+      const selected = await selectedVersion();
       const bundled = await bundledVersion();
       const nextRuntime = selected === 'bundled' ? `${bundled} (bundled)` : selected;
       const runningLine = selected === 'bundled' && screen.version === bundled

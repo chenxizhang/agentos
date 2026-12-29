@@ -94,7 +94,7 @@ test('header displays version, live working directory, and Sandbox (disabled) wh
     rpc: {
       mode: { get: async () => 'interactive' },
       permissions: { getMode: async () => ({ mode: 'allow-all' }) },
-      sandbox: { getState: async () => ({ config: { enabled: true }, disabledForSession: true, sessionOverride: false, configSource: 'session_disabled' }) },
+      sandbox: { getState: async () => ({ config: { enabled: true }, disabledForSession: true, sessionOverride: false, configSource: 'session_disabled', incarnation: 1, revision: 0 }) },
     },
   };
   await refreshStatus(mockSession, screen);
@@ -104,7 +104,7 @@ test('header displays version, live working directory, and Sandbox (disabled) wh
   assert.match(plain(disabledHeader), /Sandbox \(disabled\)/);
   assert.match(disabledHeader, /\x1b\[38;5;210mSandbox \(disabled\)/);
 
-  applySandboxState(screen, { config: { enabled: true }, disabledForSession: false, sessionOverride: null, configSource: 'session_flag', revision: 5 });
+  applySandboxState(screen, { config: { enabled: true }, disabledForSession: false, sessionOverride: null, configSource: 'session_flag', incarnation: 2, revision: 5 });
   assert.equal(screen.sandboxEnabled, true);
   assert.equal(screen.sandbox, 'Sandbox');
 
@@ -114,11 +114,11 @@ test('header displays version, live working directory, and Sandbox (disabled) wh
     rpc: {
       mode: { get: () => new Promise(r => { resolveMode = r; }) },
       permissions: { getMode: async () => ({ mode: 'allow-all' }) },
-      sandbox: { getState: async () => ({ config: { enabled: true }, disabledForSession: false, revision: 5 }) },
+      sandbox: { getState: async () => ({ config: { enabled: true }, disabledForSession: false, incarnation: 2, revision: 5 }) },
     },
   };
   const pendingRefresh = refreshStatus(staleSession, screen);
-  applySandboxState(screen, { config: { enabled: true }, disabledForSession: true, revision: 6 });
+  applySandboxState(screen, { config: { enabled: true }, disabledForSession: true, incarnation: 2, revision: 6 });
   resolveMode('interactive');
   await pendingRefresh;
   assert.equal(screen.sandboxEnabled, false);
@@ -130,16 +130,61 @@ test('header displays version, live working directory, and Sandbox (disabled) wh
     rpc: {
       mode: { get: () => new Promise(r => { resolveMode2 = r; }) },
       permissions: { getMode: async () => ({ mode: 'allow-all' }) },
-      sandbox: { getState: async () => ({ config: { enabled: true }, disabledForSession: true, revision: 8 }) },
+      sandbox: { getState: async () => ({ config: { enabled: true }, disabledForSession: true, incarnation: 2, revision: 8 }) },
     },
   };
-  applySandboxState(screen, { config: { enabled: true }, disabledForSession: false, revision: 7 });
+  applySandboxState(screen, { config: { enabled: true }, disabledForSession: false, incarnation: 2, revision: 7 });
   const pendingNewer = refreshStatus(newerSession, screen);
-  applySandboxState(screen, { config: { enabled: true }, disabledForSession: false, revision: 7 });
+  applySandboxState(screen, { config: { enabled: true }, disabledForSession: false, incarnation: 2, revision: 7 });
   resolveMode2('interactive');
   await pendingNewer;
   assert.equal(screen.sandboxEnabled, false);
   assert.equal(screen.sandbox, 'Sandbox (disabled)');
+
+  // Revisions are ordered only within one runtime incarnation.
+  let resolveMode3;
+  const replacementSession = {
+    rpc: {
+      mode: { get: () => new Promise(r => { resolveMode3 = r; }) },
+      permissions: { getMode: async () => ({ mode: 'allow-all' }) },
+      sandbox: { getState: async () => ({ config: { enabled: true }, disabledForSession: false, incarnation: 3, revision: 1 }) },
+    },
+  };
+  const pendingReplacement = refreshStatus(replacementSession, screen);
+  applySandboxState(screen, { config: { enabled: true }, disabledForSession: true, incarnation: 3, revision: 0 });
+  resolveMode3('interactive');
+  await pendingReplacement;
+  assert.equal(screen.sandboxEnabled, true);
+
+  // Attachment clears ordering metadata so a newly attached runtime's state is accepted.
+  screen.sandboxIncarnation = undefined;
+  screen.sandboxRevision = undefined;
+  applySandboxState(screen, { config: { enabled: true }, disabledForSession: true, incarnation: 1, revision: 0 });
+  assert.equal(screen.sandboxEnabled, false);
+
+  // An in-flight status request from the previous attachment cannot overwrite its replacement.
+  let resolveOldMode;
+  const oldSession = {
+    rpc: {
+      mode: { get: () => new Promise(r => { resolveOldMode = r; }) },
+      permissions: { getMode: async () => ({ mode: 'allow-all' }) },
+      sandbox: { getState: async () => ({ config: { enabled: true }, disabledForSession: false, incarnation: 2, revision: 200 }) },
+    },
+  };
+  screen.sandboxAttachment = 4;
+  const oldRefresh = refreshStatus(oldSession, screen);
+  screen.sandboxAttachment = 5;
+  screen.sandboxIncarnation = undefined;
+  screen.sandboxRevision = undefined;
+  applySandboxState(screen, { config: { enabled: true }, disabledForSession: true, incarnation: 1, revision: 0 });
+  resolveOldMode('interactive');
+  await oldRefresh;
+  assert.equal(screen.sandboxEnabled, false);
+
+  // Accepting an unversioned state clears old protocol metadata.
+  applySandboxState(screen, { config: { enabled: true }, disabledForSession: true });
+  assert.equal(screen.sandboxIncarnation, undefined);
+  assert.equal(screen.sandboxRevision, undefined);
 
   // Sanitize control chars/newlines in cwd and keep Sandbox (disabled) + permission visible on narrow headers
   screen.cwd = '/tmp/bad\x1b[31m\ndir';

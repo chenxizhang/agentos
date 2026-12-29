@@ -12,7 +12,7 @@ import { normalizeWindowsPaths } from '../tui/paths.js';
 import { DEFAULTS, loadPrefs, savePrefs } from '../tui/prefs.js';
 import { listAllTasks, stopUserTimer } from '../tui/tasks.js';
 import { Terminal } from '../tui/terminal.js';
-import { appVersion, applyUpdate, bundledVersion, currentVersion, installOverlayFromTarball, loadedVersion, parseChecksums, rollbackOverlay, verifySha256 } from '../tui/update.js';
+import { appVersion, applyUpdate, bundledVersion, currentVersion, installOverlayFromTarball, loadedVersion, parseChecksums, rollbackOverlay, selectedVersion, verifySha256 } from '../tui/update.js';
 
 const exec = promisify(execFile);
 
@@ -144,20 +144,36 @@ test('update verifies SHA-256, installs user-scoped overlay, and rolls back clea
 
     const overlay = join(root, 'overlay');
     const fakeModules = join(root, 'sys_node_modules');
+    const fakeSystemPackage = join(root, 'system-package.json');
+    await writeFile(fakeSystemPackage, JSON.stringify({ version: '0.0.0-test' }));
     await exec('/bin/mkdir', ['-p', fakeModules]);
     assert.equal(await currentVersion(overlay), 'bundled');
-    assert.match(await bundledVersion(), /^v\d+\.\d+\.\d+/);
-    assert.equal(await loadedVersion(), await bundledVersion());
+    assert.equal(await bundledVersion(fakeSystemPackage), 'v0.0.0-test');
     assert.equal(await appVersion(overlay), await loadedVersion());
     // Broken overlay symlink without main.js falls back to loaded runtime version
     const brokenDir = join(overlay, 'versions', 'v9.9.9');
     await exec('/bin/mkdir', ['-p', brokenDir]);
     await exec('/bin/ln', ['-s', brokenDir, join(overlay, 'current')]);
     assert.equal(await appVersion(overlay), await loadedVersion());
+    assert.equal(await selectedVersion(overlay), 'bundled');
     await rm(join(overlay, 'current'), { force: true });
     await installOverlayFromTarball('v1.0.0-preview.10', tarPath, sha, overlay, undefined, fakeModules);
     assert.equal(await currentVersion(overlay), 'v1.0.0-preview.10');
     assert.equal(await appVersion(overlay), 'v1.0.0-preview.10');
+    assert.equal(await selectedVersion(overlay), 'v1.0.0-preview.10');
+
+    const buildMetadataOverlay = join(root, 'build-metadata-overlay');
+    await installOverlayFromTarball('v1.2.3+build.1', tarPath, sha, buildMetadataOverlay, undefined, fakeModules);
+    assert.equal(await currentVersion(buildMetadataOverlay), 'v1.2.3+build.1');
+    const customTagOverlay = join(root, 'custom-tag-overlay');
+    await installOverlayFromTarball('preview_tag+build.1', tarPath, sha, customTagOverlay, undefined, fakeModules);
+    assert.equal(await currentVersion(customTagOverlay), 'preview_tag+build.1');
+    for (const unsafeTag of ['.', '..']) {
+      await assert.rejects(
+        installOverlayFromTarball(unsafeTag, tarPath, sha, join(root, 'invalid-overlay'), undefined, fakeModules),
+        /Invalid release tag/,
+      );
+    }
 
     // End-to-end applyUpdate with fetch fallback when gh fails
     const tarBytes = await readFile(tarPath);

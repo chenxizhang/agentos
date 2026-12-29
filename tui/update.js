@@ -76,6 +76,17 @@ export async function appVersion(root = overlayRoot(), pkgUrl = new URL('./packa
   return loadedVersion(pkgUrl);
 }
 
+export async function selectedVersion(root = overlayRoot()) {
+  const selected = await currentVersion(root);
+  if (selected !== 'bundled' && selected !== 'overlay') {
+    try {
+      await access(join(root, 'current', 'main.js'), constants.R_OK);
+      return selected;
+    } catch {}
+  }
+  return 'bundled';
+}
+
 function normalizeRelease(raw) {
   return {
     tagName: raw.tagName || raw.tag_name,
@@ -159,7 +170,9 @@ export async function installOverlayFromTarball(
   exec = run,
   systemNodeModules = SYSTEM_NODE_MODULES,
 ) {
-  if (!/^v?[\w.-]+$/.test(tag)) throw new Error(`Invalid release tag: ${tag}`);
+  if (!/^v?[\w.+-]+$/.test(tag) || tag === '.' || tag === '..') {
+    throw new Error(`Invalid release tag: ${tag}`);
+  }
   await verifySha256(tarballPath, expectedSha);
   const versionsDir = join(root, 'versions');
   const stageDir = join(versionsDir, `${tag}.stage-${Date.now()}`);
