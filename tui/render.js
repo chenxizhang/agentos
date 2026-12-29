@@ -51,7 +51,7 @@ function fitPath(label, maxCols) {
 export function scrollbarLayout(room, total, visible, position) {
   if (room < 2 || total <= visible) return null;
   const maxPos = total - visible;
-  const thumbSize = Math.max(1, Math.min(room, Math.round(room * visible / total)));
+  const thumbSize = Math.max(1, Math.min(room - 1, Math.round(room * visible / total)));
   const ratio = Math.min(1, Math.max(0, position / maxPos));
   const thumbTop = Math.round((room - thumbSize) * ratio);
   const cells = Array.from({ length: room }, (_, row) =>
@@ -206,10 +206,13 @@ function chatFrame(state, columns, height) {
   if (cwdBudget >= 6) {
     leftHeader += `  ${muted(fitPath(cwdText, cwdBudget))}`;
   }
+  const brandRoom = cols - width(essentialRight) - 1;
   const header = width(leftHeader) + width(rightHeader) < cols
     ? between(leftHeader, rightHeader, cols)
     : (width(essentialRight) <= cols
-      ? between(fit(brand, Math.max(0, cols - width(essentialRight) - 1)), essentialRight, cols)
+      ? (brandRoom >= 3
+        ? between(fit(brand, brandRoom), essentialRight, cols)
+        : ' '.repeat(cols - width(essentialRight)) + essentialRight)
       : fit(essentialRight, cols));
   const lines = [header, edge('─'.repeat(cols))];
   const room = Math.max(1, height - visible - 6);

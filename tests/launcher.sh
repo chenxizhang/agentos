@@ -11,7 +11,8 @@ echo "$settings" | sha256sum -c -
 runuser -u agent -- bash -lc 'echo ordinary' | grep -Fx ordinary
 # Verify non-login top-level interactive WSL bash (like wsl --install --from-file) launches TUI directly
 runuser -u agent -- python3 -c '
-import fcntl, os, pty, select, signal, struct, termios, time
+import fcntl, json, os, pty, select, signal, struct, termios, time
+expected_ver = ("v" + json.load(open("/usr/lib/agentos/tui/package.json"))["version"]).encode()
 pid, fd = pty.fork()
 if not pid:
     os.environ["WSL_DISTRO_NAME"] = "AgentOS"
@@ -23,7 +24,7 @@ deadline = time.monotonic() + 20
 while b"\xe2\x9d\xaf" not in buf and time.monotonic() < deadline:
     if select.select([fd], [], [], 1)[0]:
         buf += os.read(fd, 8192)
-assert b"What would you like to do?" in buf and b"v1." in buf and b"~/workspace" in buf, buf[-800:]
+assert b"What would you like to do?" in buf and expected_ver in buf and b"~/workspace" in buf, buf[-800:]
 os.write(fd, b"\x04")
 end = time.monotonic() + 10
 status = None

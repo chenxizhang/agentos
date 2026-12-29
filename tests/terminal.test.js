@@ -124,12 +124,31 @@ test('header displays version, live working directory, and Sandbox (disabled) wh
   assert.equal(screen.sandboxEnabled, false);
   assert.equal(screen.sandbox, 'Sandbox (disabled)');
 
+  // Newer revision snapshot must still apply even if an older event arrived mid-refresh
+  let resolveMode2;
+  const newerSession = {
+    rpc: {
+      mode: { get: () => new Promise(r => { resolveMode2 = r; }) },
+      permissions: { getMode: async () => ({ mode: 'allow-all' }) },
+      sandbox: { getState: async () => ({ config: { enabled: true }, disabledForSession: true, revision: 8 }) },
+    },
+  };
+  applySandboxState(screen, { config: { enabled: true }, disabledForSession: false, revision: 7 });
+  const pendingNewer = refreshStatus(newerSession, screen);
+  applySandboxState(screen, { config: { enabled: true }, disabledForSession: false, revision: 7 });
+  resolveMode2('interactive');
+  await pendingNewer;
+  assert.equal(screen.sandboxEnabled, false);
+  assert.equal(screen.sandbox, 'Sandbox (disabled)');
+
   // Sanitize control chars/newlines in cwd and keep Sandbox (disabled) + permission visible on narrow headers
   screen.cwd = '/tmp/bad\x1b[31m\ndir';
   const sanitized = frame(screen, 120, 14).lines[0];
   assert.ok(!sanitized.includes('\x1b[31m') && !sanitized.includes('\n'));
   assert.match(plain(sanitized), /\/tmp\/bad dir/);
-  const narrow = plain(frame(screen, 45, 14).lines[0]);
-  assert.match(narrow, /Sandbox \(disabled\)/);
-  assert.match(narrow, /YOLO/);
+  for (const cols of [27, 28, 45]) {
+    const narrow = plain(frame(screen, cols, 14).lines[0]);
+    assert.match(narrow, /Sandbox \(disabled\)/);
+    assert.match(narrow, /YOLO/);
+  }
 });

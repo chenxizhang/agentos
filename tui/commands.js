@@ -109,17 +109,19 @@ export function isSandboxEnabled(sandbox) {
 
 export function applySandboxState(terminal, sandbox, { minSeq } = {}) {
   const currentSeq = terminal.sandboxSeq ?? 0;
-  if (minSeq !== undefined && currentSeq > minSeq) return terminal.sandboxEnabled;
-  if (
-    typeof sandbox?.revision === 'number' &&
-    typeof terminal.sandboxRevision === 'number' &&
-    sandbox.revision < terminal.sandboxRevision
-  ) {
+  const hasRev = typeof sandbox?.revision === 'number';
+  const hasCurRev = typeof terminal.sandboxRevision === 'number';
+  if (hasRev && hasCurRev) {
+    if (sandbox.revision < terminal.sandboxRevision) return terminal.sandboxEnabled;
+    if (sandbox.revision === terminal.sandboxRevision && minSeq !== undefined && currentSeq > minSeq) {
+      return terminal.sandboxEnabled;
+    }
+  } else if (minSeq !== undefined && currentSeq > minSeq) {
     return terminal.sandboxEnabled;
   }
   const enabled = isSandboxEnabled(sandbox);
   terminal.sandboxSeq = currentSeq + 1;
-  if (typeof sandbox?.revision === 'number') terminal.sandboxRevision = sandbox.revision;
+  if (hasRev) terminal.sandboxRevision = sandbox.revision;
   terminal.sandboxEnabled = enabled;
   terminal.sandbox = enabled ? 'Sandbox' : 'Sandbox (disabled)';
   terminal.schedule?.();

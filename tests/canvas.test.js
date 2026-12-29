@@ -11,7 +11,7 @@ import { createRequire } from 'node:module';
 import { Canvas, preview, decode } from '../tui/canvas.js';
 import { Graphics, paintFrame } from '../tui/graphics.js';
 import { Terminal } from '../tui/terminal.js';
-import { frame } from '../tui/render.js';
+import { frame, scrollbarLayout } from '../tui/render.js';
 
 const require = createRequire(new URL('../tui/package.json', import.meta.url));
 const sharp = require('sharp');
@@ -263,6 +263,11 @@ test('HTML preview scrolls vertically on mouse wheel instead of zooming and supp
   screen.pointer(0, textView.canvasScrollArea.x, textView.canvasScrollArea.bottom, false);
   assert.ok(screen.canvas.offset > 40);
   screen.pointer(0, textView.canvasScrollArea.x, textView.canvasScrollArea.bottom, true);
+
+  // Slightly overflowing content must still keep thumbSize <= room - 1 so dragging can reach bottom
+  const slight = scrollbarLayout(16, 325, 320, 5);
+  assert.equal(slight.thumbSize, 15);
+  assert.equal(slight.thumbTop, 1);
 
   // Sixel scrollbar updates repaint right column without erasing bitmap
   const g1 = { first: 3, last: 5, col: 60, row: 4, geometry: 'same', data: 'bitmap', left: ['', '', '', 'l1', 'l2'], right: { col: 99, cells: ['┃', '│'] } };

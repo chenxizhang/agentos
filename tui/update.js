@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
 import { access, lstat, mkdir, mkdtemp, readFile, readlink, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -10,6 +11,7 @@ export const DEFAULT_REPO = 'chenxizhang/agentos';
 export const TUI_ASSET = 'agentos-tui.tar.gz';
 export const CHECKSUMS_ASSET = 'checksums.txt';
 const SYSTEM_NODE_MODULES = '/usr/lib/agentos/tui/node_modules';
+const SYSTEM_PACKAGE_JSON = '/usr/lib/agentos/tui/package.json';
 
 export function updateRepo() {
   return process.env.AGENTOS_UPDATE_REPO || DEFAULT_REPO;
@@ -36,21 +38,42 @@ export async function currentVersion(root = overlayRoot()) {
   }
 }
 
-export async function bundledVersion(pkgUrl = new URL('./package.json', import.meta.url)) {
+async function readPackageVersion(pkgPathOrUrl) {
   try {
-    const pkg = JSON.parse(await readFile(pkgUrl, 'utf8'));
+    const pkg = JSON.parse(await readFile(pkgPathOrUrl, 'utf8'));
     const raw = String(pkg.version || '').trim();
-    if (!raw) return 'dev';
+    if (!raw) return null;
     return raw.startsWith('v') ? raw : `v${raw}`;
   } catch {
-    return 'dev';
+    return null;
   }
+}
+
+export async function loadedVersion(pkgUrl = new URL('./package.json', import.meta.url)) {
+  const fromPkg = await readPackageVersion(pkgUrl);
+  if (fromPkg) return fromPkg;
+  const parts = (pkgUrl instanceof URL ? pkgUrl.pathname : String(pkgUrl)).split('/').filter(Boolean);
+  const versionsIdx = parts.lastIndexOf('versions');
+  if (versionsIdx >= 0 && parts[versionsIdx + 1]) return parts[versionsIdx + 1];
+  return 'dev';
+}
+
+export async function bundledVersion(
+  systemPkgPath = SYSTEM_PACKAGE_JSON,
+  fallbackPkgUrl = new URL('./package.json', import.meta.url),
+) {
+  return (await readPackageVersion(systemPkgPath)) ?? (await readPackageVersion(fallbackPkgUrl)) ?? 'dev';
 }
 
 export async function appVersion(root = overlayRoot(), pkgUrl = new URL('./package.json', import.meta.url)) {
   const active = await currentVersion(root);
-  if (active && active !== 'bundled' && active !== 'overlay') return active;
-  return bundledVersion(pkgUrl);
+  if (active && active !== 'bundled' && active !== 'overlay') {
+    try {
+      await access(join(root, 'current', 'main.js'), constants.R_OK);
+      return active;
+    } catch {}
+  }
+  return loadedVersion(pkgUrl);
 }
 
 function normalizeRelease(raw) {

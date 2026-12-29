@@ -10,7 +10,7 @@ import { EFFORTS, HARNESSES, PERMISSIONS, loadPrefs, savePrefs } from './prefs.j
 import { listAllTasks, runUserTimerNow, stopUserTimer } from './tasks.js';
 import { Terminal } from './terminal.js';
 import { clean } from './render.js';
-import { appVersion, applyUpdate, bundledVersion, checkRelease, currentVersion, rollbackOverlay, TUI_ASSET } from './update.js';
+import { applyUpdate, bundledVersion, checkRelease, currentVersion, loadedVersion, rollbackOverlay, TUI_ASSET } from './update.js';
 
 const exec = promisify(execFile);
 const PERMISSION_LABELS = { safe: 'Safe', balanced: 'Balanced', yolo: 'YOLO' };
@@ -18,7 +18,7 @@ const screen = new Terminal();
 const checkpoints = new CheckpointStore(process.cwd());
 let prefs = await loadPrefs();
 screen.prefs = prefs;
-screen.version = await appVersion();
+screen.version = await loadedVersion();
 screen.cwd = process.cwd();
 screen.theme = prefs.theme;
 screen.harness = prefs.harness;
@@ -472,13 +472,17 @@ async function handle(input, signal) {
         return ui.text(`Installed ${res.tagName} (${res.name})\nSHA-256: ${res.sha256.slice(0, 16)}…\nRestart AgentOS to run the updated runtime. Use /update rollback to revert.`);
       }
       if (cmd && cmd !== 'check') throw new Error('Usage: /update [check|apply [tag]|rollback]');
-      const current = await currentVersion();
-      const displayCurrent = current === 'bundled' ? `${await bundledVersion()} (bundled)` : current;
+      const selected = await currentVersion();
+      const bundled = await bundledVersion();
+      const nextRuntime = selected === 'bundled' ? `${bundled} (bundled)` : selected;
+      const runningLine = selected === 'bundled' && screen.version === bundled
+        ? `Current runtime: ${nextRuntime}`
+        : `Running runtime: ${screen.version}\nSelected for next restart: ${nextRuntime}`;
       ui.status('Checking latest AgentOS release');
       const latest = await checkRelease();
       const hasTui = latest.assets.some(a => a.name === TUI_ASSET);
       return ui.text([
-        `Current runtime: ${displayCurrent}`,
+        runningLine,
         `Latest release: ${latest.tagName} (${latest.name})`,
         latest.url,
         hasTui

@@ -64,8 +64,9 @@ export function createClient() {
 function displayWorkspace(root) {
   const home = homedir();
   const abs = resolve(root);
-  if (abs === home) return '~';
-  return abs.startsWith(`${home}/`) ? `~${abs.slice(home.length)}` : abs;
+  const display = abs === home ? '~' : abs.startsWith(`${home}/`) ? `~${abs.slice(home.length)}` : abs;
+  return JSON.stringify(display).replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ch =>
+    `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
 export function sessionOptions(ui, model = 'auto', config = {}) {

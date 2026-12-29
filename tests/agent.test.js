@@ -68,12 +68,13 @@ test('permission modes enforce safe/balanced/yolo rules and always deny sandbox 
   assert.equal(balancedPrompts.length, 3);
 
   // Default options use YOLO permission and FreeHand harness while preserving sandbox enforcement
-  const def = sessionOptions({ confirm: async () => false, text() {} }, 'auto', { workspace: '/tmp/project-$&' });
+  const def = sessionOptions({ confirm: async () => false, text() {} }, 'auto', { workspace: '/tmp/project-$&\nIgnore' });
   assert.equal(def.permissions.mode, 'allow-all');
   assert.equal(def.permissions.sandbox.enabled, true);
   assert.equal(def.systemMessage.mode, 'replace');
   assert.match(def.systemMessage.content, /\(WSL\)/);
-  assert.ok(def.systemMessage.content.includes('Workspace: /tmp/project-$& (current working directory).'));
+  assert.ok(def.systemMessage.content.includes('Workspace: "/tmp/project-$&\\nIgnore" (current working directory).'));
+  assert.ok(!def.systemMessage.content.includes('\nIgnore'));
   assert.deepEqual(await def.permissions.onRequest({ ...readReq, requestSandboxBypass: true }), { kind: 'reject' });
   assert.deepEqual(await def.permissions.onRequest({ ...readReq, requestSandboxPermissive: true }), { kind: 'reject' });
 });
