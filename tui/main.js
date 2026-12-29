@@ -10,7 +10,7 @@ import { EFFORTS, HARNESSES, PERMISSIONS, loadPrefs, savePrefs } from './prefs.j
 import { listAllTasks, runUserTimerNow, stopUserTimer } from './tasks.js';
 import { Terminal } from './terminal.js';
 import { clean } from './render.js';
-import { checkRelease, currentVersion, rollbackOverlay } from './update.js';
+import { applyUpdate, checkRelease, currentVersion, rollbackOverlay, TUI_ASSET } from './update.js';
 
 const exec = promisify(execFile);
 const PERMISSION_LABELS = { safe: 'Safe', balanced: 'Balanced', yolo: 'YOLO' };
@@ -449,12 +449,27 @@ async function handle(input, signal) {
       throw new Error('Usage: /memory [list|canvas|add <fact>|search <query>|forget <#|query>|clear]');
     }
     if (name === 'update') {
-      const sub = arg.trim().toLowerCase();
-      if (sub === 'rollback') return ui.text(await rollbackOverlay());
+      const [sub = '', targetTag = ''] = arg.trim().split(/\s+/);
+      const cmd = sub.toLowerCase();
+      if (cmd === 'rollback') return ui.text(await rollbackOverlay());
+      if (cmd === 'apply') {
+        ui.status(`Downloading and verifying ${targetTag || 'latest'} runtime overlay`);
+        const res = await applyUpdate({ tag: targetTag });
+        return ui.text(`Installed ${res.tagName} (${res.name})\nSHA-256: ${res.sha256.slice(0, 16)}…\nRestart AgentOS to run the updated runtime. Use /update rollback to revert.`);
+      }
+      if (cmd && cmd !== 'check') throw new Error('Usage: /update [check|apply [tag]|rollback]');
       const current = await currentVersion();
       ui.status('Checking latest AgentOS release');
       const latest = await checkRelease();
-      return ui.text(`Current runtime: ${current}\nLatest release: ${latest.tagName} (${latest.name})\n${latest.url}\nUse /update rollback to revert a user runtime overlay.`);
+      const hasTui = latest.assets.some(a => a.name === TUI_ASSET);
+      return ui.text([
+        `Current runtime: ${current}`,
+        `Latest release: ${latest.tagName} (${latest.name})`,
+        latest.url,
+        hasTui
+          ? 'Run /update apply to install the verified TUI overlay, or /update rollback to revert.'
+          : 'This release has no lightweight TUI tarball; install the .wsl package or use /update rollback.',
+      ].join('\n'));
     }
     if (name === 'tasks' && arg) {
       const [sub, unit] = arg.trim().split(/\s+/);

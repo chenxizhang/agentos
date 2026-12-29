@@ -108,7 +108,7 @@ opens the palette without needing to remember a command.
 | `/memory` | View, add, search, or forget persistent AgentOS memory (`~/.config/agentos/memory.md`) |
 | `/tasks` | View and manage SDK background tasks and `systemd --user` timers |
 | `/diff`, `/diff canvas` | Show colorized unstaged git diff inline or in Canvas |
-| `/update` | Check latest release or roll back a user-scoped runtime overlay |
+| `/update` | Check latest release, `/update apply` verified TUI overlay, or `/update rollback` |
 | `@file` | Fuzzy-autocomplete workspace files inline in the prompt |
 | `/skills` | Discover skills; `/agentos-workspace <task>` invokes one |
 | `/resume` | Pick a local session from the workspace and restore its timeline |
