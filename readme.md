@@ -2,7 +2,7 @@
 
 An agent-first **Ubuntu 26.04.1 LTS** workspace for Windows 11 (WSL 2 x64), powered by the GitHub Copilot SDK. Open it and describe what you want—with built-in `bubblewrap` sandboxing, automatic `/undo` checkpoints, live Canvas preview, and one-command self-updates.
 
-> **Preview notice:** AgentOS is a personal open-source preview, not an official Ubuntu, Microsoft, or GitHub product.
+> **Preview notice:** AgentOS is a personal preview, not an official Ubuntu, Microsoft, or GitHub product.
 
 ## Choose an edition
 
@@ -17,7 +17,7 @@ Both editions include the same AgentOS terminal UI, Copilot CLI, GitHub CLI (`gh
 
 **Requirements:** Windows 11 with WSL 2 (2.4.4+), Windows Edge, and a GitHub account with Copilot access.
 
-1. **Download & verify:** Get `agentos-core-amd64.wsl` (or `agentos-amd64.wsl`) and `checksums.txt` from [Releases](https://github.com/chenxizhang/agentos/releases). Optionally verify SHA-256 in PowerShell:
+1. **Download & verify:** Get `agentos-core-amd64.wsl` (or `agentos-amd64.wsl`) and `checksums.txt` from [Releases](https://github.com/chenxizhang/agentos/releases). Verify the SHA-256 in PowerShell, compare it against the matching filename in `checksums.txt`, and do not install if the hashes differ:
    ```powershell
    Get-FileHash .\agentos-core-amd64.wsl
    ```
@@ -58,7 +58,10 @@ Press `/` or `F1` / `Ctrl+P` to open the command palette at any time.
 
 ## Updating
 
-- **TUI hot-update (seconds):** Run `/update apply` inside AgentOS, then restart. If anything goes wrong, run `/update rollback`.
+- **TUI hot-update (seconds):** Run `/update apply` inside AgentOS, then restart. If anything goes wrong, run `/update rollback`. If a broken overlay prevents AgentOS from starting, remove the active symlink from a clean recovery shell to fall back to the bundled runtime:
+  ```powershell
+  wsl -d AgentOS-Core --exec /bin/rm -f /home/agent/.local/share/agentos/current
+  ```
 - **Full OS / base image upgrade:** Back up `~/workspace`, `~/.config/agentos`, `~/.copilot`, and `~/.config/gh` before reinstalling a newer `.wsl` package.
 
 ## Troubleshooting
