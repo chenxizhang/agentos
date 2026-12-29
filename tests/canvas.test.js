@@ -183,6 +183,70 @@ test('animated GIF and WebP preserve distinct frames and timing', async () => {
   }
 });
 
+test('HTML preview scrolls vertically on mouse wheel instead of zooming and supports draggable scrollbar', async () => {
+  const tallSvg = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="1600">' +
+    '<rect y="0" width="400" height="800" fill="#106ed2"/>' +
+    '<rect y="800" width="400" height="800" fill="#20b050"/></svg>'
+  );
+  const topSlice = await decode(tallSvg, undefined, { boxWidth: 100, boxHeight: 100, fitWidth: true, scrollY: 0 });
+  const bottomSlice = await decode(tallSvg, undefined, { boxWidth: 100, boxHeight: 100, fitWidth: true, scrollY: 1 });
+  assert.equal(topSlice.top, 0);
+  assert.equal(topSlice.cropW, 400);
+  assert.equal(topSlice.cropH, 400);
+  assert.equal(bottomSlice.top, 1200);
+  assert.ok(topSlice.frames[0].rgba[2] > 180 && topSlice.frames[0].rgba[1] < 140);
+  assert.ok(bottomSlice.frames[0].rgba[1] > 150 && bottomSlice.frames[0].rgba[2] < 110);
+
+  const screen = new Terminal();
+  screen.schedule = screen.draw = () => {};
+  screen.model = 'auto';
+  screen.canvas.visible = true;
+  screen.canvas.content = { path: 'report.html', ext: '.html', html: true, bytes: tallSvg, image: topSlice };
+  const view = frame(screen, 100, 20);
+  screen.canvasArea = view.canvasArea;
+  screen.canvasScrollArea = view.canvasScrollArea;
+  assert.ok(view.canvasScrollArea, 'expected scrollbar for tall HTML preview');
+  assert.equal(screen.canvas.zoom, 1);
+  assert.equal(screen.canvas.scrollY, 0);
+
+  // Mouse wheel down scrolls vertically without zooming
+  screen.wheel(65, view.canvasArea.x + 2, 6);
+  assert.equal(screen.canvas.zoom, 1);
+  assert.ok(screen.canvas.scrollY > 0 && screen.canvas.scrollY < 0.5, `unexpected scrollY=${screen.canvas.scrollY}`);
+  const afterOne = screen.canvas.scrollY;
+  screen.wheel(65, view.canvasArea.x + 2, 6);
+  assert.ok(screen.canvas.scrollY > afterOne);
+  screen.wheel(64, view.canvasArea.x + 2, 6);
+  assert.ok(Math.abs(screen.canvas.scrollY - afterOne) < 0.02);
+
+  // Clicking and dragging the scrollbar moves directly to the target region
+  const bar = view.canvasScrollArea;
+  screen.pointer(0, bar.x, bar.bottom, false);
+  assert.equal(screen.draggingScrollbar, true);
+  assert.equal(screen.canvas.scrollY, 1);
+  screen.pointer(32, bar.x, Math.round((bar.top + bar.bottom) / 2), false);
+  assert.ok(screen.canvas.scrollY > 0.35 && screen.canvas.scrollY < 0.65);
+  screen.pointer(0, bar.x, bar.top, true);
+  assert.equal(screen.draggingScrollbar, false);
+
+  // Text previews also expose a draggable scrollbar
+  screen.canvas.content = { path: 'notes.md', ext: '.md', text: Array.from({ length: 80 }, (_, i) => `line ${i + 1}`).join('\n') };
+  screen.canvas.offset = 0;
+  const textView = frame(screen, 100, 18);
+  screen.canvasScrollArea = textView.canvasScrollArea;
+  assert.ok(textView.canvasScrollArea);
+  screen.pointer(0, textView.canvasScrollArea.x, textView.canvasScrollArea.bottom, false);
+  assert.ok(screen.canvas.offset > 40);
+  screen.pointer(0, textView.canvasScrollArea.x, textView.canvasScrollArea.bottom, true);
+
+  // Sixel scrollbar updates repaint right column without erasing bitmap
+  const g1 = { first: 3, last: 5, col: 60, row: 4, geometry: 'same', data: 'bitmap', left: ['', '', '', 'l1', 'l2'], right: { col: 99, cells: ['┃', '│'] } };
+  const g2 = { ...g1, right: { col: 99, cells: ['│', '┃'] } };
+  const delta = paintFrame(['', '', '', 'old1', 'old2'], ['', '', '', 'new1', 'new2'], g1, g2);
+  assert.ok(delta.includes('\x1b[4;99H│') && delta.includes('\x1b[5;99H┃') && !delta.includes('bitmap') && !delta.includes('\x1b[2K'));
+});
+
 test('Chrome renders local CSS but not scripts, and HTML never becomes raw chat text',
   { skip: process.env.AGENTOS_TEST_BROWSER !== '1' }, async t => {
     const { root } = await workspace(t);

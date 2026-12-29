@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { stripVTControlCharacters as plain } from 'node:util';
-import { catalog, invoke, parseHelp, parseSlash } from '../tui/commands.js';
-import { frame, layoutInput, markdown } from '../tui/render.js';
+import { applySandboxState, catalog, invoke, isSandboxEnabled, parseHelp, parseSlash, refreshStatus } from '../tui/commands.js';
+import { formatCwd, frame, layoutInput, markdown } from '../tui/render.js';
 import { Terminal } from '../tui/terminal.js';
 
 test('command palette merges CLI help, session aliases and skill visibility without duplicates', () => {
@@ -23,6 +23,7 @@ test('command palette merges CLI help, session aliases and skill visibility with
   assert.equal(actions.filter(a => a.name === 'local-test').length, 1);
   assert.equal(find('/local-test first\nsecond').input, 'first\nsecond');
   assert.equal(find('/home/agent/workspace'), undefined);
+  assert.ok(catalog(undefined).length > 0);
 });
 
 test('runtime text is displayed locally; only SDK agent prompts become turns', async () => {
@@ -65,4 +66,45 @@ test('rendering strips terminal escapes and formats Markdown, keeping input on s
   assert.equal(view.lines.length, 14);
   assert.ok(view.lines.some(line => line.includes('/model')));
   assert.match(plain(view.lines[view.row - 1]), /❯ \/mo/);
+});
+
+test('header displays version, live working directory, and Sandbox (disabled) when disabled', async () => {
+  assert.equal(formatCwd('/home/agent/projects/demo', '/home/agent'), '~/projects/demo');
+  assert.equal(formatCwd('/home/agent', '/home/agent'), '~');
+  assert.equal(formatCwd('/tmp/outside', '/home/agent'), '/tmp/outside');
+
+  const screen = new Terminal();
+  screen.schedule = () => {};
+  screen.model = 'auto';
+  screen.version = 'v1.0.0-preview.12';
+  screen.cwd = '/tmp/agentos-custom-dir';
+  const normal = plain(frame(screen, 110, 14).lines[0]);
+  assert.match(normal, /AgentOS v1\.0\.0-preview\.12/);
+  assert.match(normal, /\/tmp\/agentos-custom-dir/);
+  assert.match(normal, /FreeHand/);
+  assert.match(normal, /Sandbox\s+YOLO/);
+
+  assert.equal(isSandboxEnabled({ config: { enabled: true }, disabledForSession: false, sessionOverride: null, configSource: 'session_flag' }), true);
+  assert.equal(isSandboxEnabled({ config: { enabled: true }, disabledForSession: true }), false);
+  assert.equal(isSandboxEnabled({ config: { enabled: true }, sessionOverride: false }), false);
+  assert.equal(isSandboxEnabled({ config: { enabled: true }, configSource: 'unsupported_host' }), false);
+  assert.equal(isSandboxEnabled({ config: { enabled: false } }), false);
+
+  const mockSession = {
+    rpc: {
+      mode: { get: async () => 'interactive' },
+      permissions: { getMode: async () => ({ mode: 'allow-all' }) },
+      sandbox: { getState: async () => ({ config: { enabled: true }, disabledForSession: true, sessionOverride: false, configSource: 'session_disabled' }) },
+    },
+  };
+  await refreshStatus(mockSession, screen);
+  assert.equal(screen.sandboxEnabled, false);
+  assert.equal(screen.sandbox, 'Sandbox (disabled)');
+  const disabledHeader = frame(screen, 120, 14).lines[0];
+  assert.match(plain(disabledHeader), /Sandbox \(disabled\)/);
+  assert.match(disabledHeader, /\x1b\[38;5;210mSandbox \(disabled\)/);
+
+  applySandboxState(screen, { config: { enabled: true }, disabledForSession: false, sessionOverride: null, configSource: 'session_flag' });
+  assert.equal(screen.sandboxEnabled, true);
+  assert.equal(screen.sandbox, 'Sandbox');
 });

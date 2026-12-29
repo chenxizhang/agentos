@@ -7,7 +7,7 @@
 | `tui/` | Zero-build Node.js ESM terminal UI backed by `@microsoft/copilot-sdk` |
 | `rootfs/` | Files overlaid onto the Ubuntu 26.04.1 LTS WSL rootfs (`/usr/local/bin/agentos`, `/etc/skel/.copilot/settings.json`, skills, OOBE) |
 | `build/` | Docker multi-stage build (`dockerfile`), SHA-256 pinned inputs (`artifacts`, `core-artifacts`), `build.sh`, and `pack-tui.sh` |
-| `tests/` | Node unit/Canvas tests (`*.test.js`), container launcher check (`launcher.sh`), and real WSL 2 end-to-end verification (`wsl.sh`) |
+| `tests/` | Node unit/Canvas tests (`*.test.js`), container launcher check (`launcher.sh`), and real WSL end-to-end verification (`wsl.sh`) |
 | `.github/workflows/` | Cloud CI (`ci.yml`), automated Core/Full/TUI release (`release.yml`), and Copilot Cloud Agent setup (`copilot-setup-steps.yml`) |
 
 ### Security & runtime design
@@ -45,7 +45,7 @@ bash build/build.sh full
 docker run --rm --network none -v "$PWD/tests:/tests:ro" agentos-core:local bash /tests/launcher.sh
 docker run --rm --network none -v "$PWD/tests:/tests:ro" agentos:local bash /tests/launcher.sh
 
-# Real WSL 2 end-to-end checks (run from WSL with Windows interop enabled)
+# Real WSL end-to-end checks (run from WSL with Windows interop enabled)
 bash tests/wsl.sh core --browser
 bash tests/wsl.sh --browser
 ```

@@ -21,7 +21,11 @@ export class Terminal {
   previous = [];
   status = 'Ready';
   permission = 'YOLO';
+  harness = 'freehand';
   sandbox = 'Sandbox';
+  sandboxEnabled = true;
+  cwd = process.cwd();
+  version = '';
   mode = 'interactive';
   expanded = false;
   closed = false;
@@ -112,6 +116,7 @@ export class Terminal {
     this.scroll = view.offset;
     this.anchor = view.anchor;
     this.canvasArea = view.canvasArea;
+    this.canvasScrollArea = view.canvasScrollArea;
     this.webArea = view.webArea;
     const hover = !!view.webArea && !this.asking;
     if (hover !== this.hover) {
@@ -250,6 +255,8 @@ export class Terminal {
     if (area && x >= area.x && y <= area.bottom) {
       if (this.canvas.web) {
         this.canvas.web.pointer('mouseWheel', this.webArea, x, y, direction * 110);
+      } else if (this.canvas.content?.html && this.canvas.content?.image) {
+        this.canvas.scrollHtml(direction);
       } else if (this.canvas.content?.image) {
         this.canvas.adjust(this.canvas.zoom * (direction < 0 ? 1.25 : 0.8), this.canvas.panX, this.canvas.panY);
       } else this.canvas.offset = Math.max(0, this.canvas.offset + direction * 3);
@@ -261,11 +268,19 @@ export class Terminal {
     this.schedule();
   }
 
+  scrollBarTo(y) {
+    const bar = this.canvasScrollArea;
+    if (!bar) return;
+    const ratio = bar.room > 1 ? Math.min(1, Math.max(0, (y - bar.top) / (bar.room - 1))) : 0;
+    this.canvas.scrollToRatio(ratio);
+  }
+
   pointer(button, x, y, release, cols = stdout.columns || 80) {
     const { web } = this.canvas;
     if (release) {
       if (web?.pressed) web.pointer('mouseReleased', this.webArea, x, y);
       this.dragging = false;
+      this.draggingScrollbar = false;
       return;
     }
     if (button & 64) return this.wheel(button, x, y);
@@ -274,9 +289,16 @@ export class Terminal {
       return;
     }
     if ((button & 3) !== 0) return;
-    if (!(button & 32)) this.dragging = this.canvasArea?.divider && Math.abs(x - this.canvasArea.divider) <= 1;
+    const bar = this.canvasScrollArea;
+    if (!(button & 32)) {
+      this.dragging = this.canvasArea?.divider && Math.abs(x - this.canvasArea.divider) <= 1;
+      this.draggingScrollbar = !this.dragging && Boolean(bar && x === bar.x && y >= bar.top && y <= bar.bottom);
+    }
     if (this.dragging) {
       this.canvas.ratio = Math.min(cols - 35, Math.max(26, cols - x - 1)) / cols;
+      this.schedule();
+    } else if (this.draggingScrollbar) {
+      this.scrollBarTo(y);
       this.schedule();
     } else if (web?.picture && !this.asking) {
       if (button & 32) web.pointer('mouseMoved', this.webArea, x, y);
@@ -364,7 +386,16 @@ export class Terminal {
     if (this.canvas.fullscreen && !(ctrl && ['c', 'd'].includes(name))) {
       const canvas = this.canvas;
       if (name === 'escape') canvas.fullscreen = false;
-      else if (canvas.content?.image) {
+      else if (canvas.content?.html && canvas.content?.image) {
+        const { zoom, panX, panY } = canvas;
+        if (value === '+' || value === '=') canvas.adjust(zoom * 1.25, panX, panY);
+        if (value === '-') canvas.adjust(zoom / 1.25, panX, panY);
+        if (value === '0') canvas.adjust();
+        if (name === 'left' || name === 'right') canvas.adjust(zoom, panX + (name === 'left' ? -0.2 : 0.2), panY);
+        if (name === 'up' || name === 'down') canvas.scrollHtml(name === 'up' ? -1 : 1);
+        if (name === 'pageup' || name === 'pagedown') canvas.scrollHtml(name === 'pageup' ? -5 : 5);
+        if (name === 'home' || name === 'end') canvas.scrollToRatio(name === 'home' ? 0 : 1);
+      } else if (canvas.content?.image) {
         const { zoom, panX, panY } = canvas;
         if (value === '+' || value === '=') canvas.adjust(zoom * 1.25, panX, panY);
         if (value === '-') canvas.adjust(zoom / 1.25, panX, panY);
@@ -384,7 +415,11 @@ export class Terminal {
       return this.draw();
     }
     if (this.canvas.visible && ctrl && (name === 'pageup' || name === 'pagedown')) {
-      this.canvas.offset = Math.max(0, this.canvas.offset + (name === 'pageup' ? -1 : 1) * Math.max(1, (stdout.rows || 24) - 5));
+      if (this.canvas.content?.html && this.canvas.content?.image && !this.canvas.web) {
+        this.canvas.scrollHtml(name === 'pageup' ? -5 : 5);
+      } else {
+        this.canvas.offset = Math.max(0, this.canvas.offset + (name === 'pageup' ? -1 : 1) * Math.max(1, (stdout.rows || 24) - 5));
+      }
       return this.draw();
     }
     const picker = this.picker;

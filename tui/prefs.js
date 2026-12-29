@@ -9,7 +9,7 @@ export const EFFORTS = ['auto', 'low', 'medium', 'high', 'xhigh'];
 export const THEMES = ['ocean', 'amber', 'mono'];
 
 export const DEFAULTS = {
-  permission: 'balanced',
+  permission: 'yolo',
   harness: 'freehand',
   effort: 'auto',
   theme: 'ocean',

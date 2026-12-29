@@ -36,6 +36,23 @@ export async function currentVersion(root = overlayRoot()) {
   }
 }
 
+export async function bundledVersion(pkgUrl = new URL('./package.json', import.meta.url)) {
+  try {
+    const pkg = JSON.parse(await readFile(pkgUrl, 'utf8'));
+    const raw = String(pkg.version || '').trim();
+    if (!raw) return 'dev';
+    return raw.startsWith('v') ? raw : `v${raw}`;
+  } catch {
+    return 'dev';
+  }
+}
+
+export async function appVersion(root = overlayRoot(), pkgUrl = new URL('./package.json', import.meta.url)) {
+  const active = await currentVersion(root);
+  if (active && active !== 'bundled' && active !== 'overlay') return active;
+  return bundledVersion(pkgUrl);
+}
+
 function normalizeRelease(raw) {
   return {
     tagName: raw.tagName || raw.tag_name,

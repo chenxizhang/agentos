@@ -94,7 +94,8 @@ export async function preview(root, path, signal) {
     const html = ext === '.html' || ext === '.htm';
     const assets = new Set();
     const bytes = html ? await renderHtml(data, assetReader(root, path, assets), signal) : data;
-    return { path, ext, mtimeMs, bytes, image: await decode(bytes, signal), html, assets };
+    const image = await decode(bytes, signal, html ? { fitWidth: true, scrollY: 0 } : {});
+    return { path, ext, mtimeMs, bytes, image, html, assets };
   }
   if (data.includes(0)) throw new Error('Binary file. Choose a supported image or text file.');
   return { path, ext, mtimeMs, text: data.toString('utf8'), truncated };
@@ -114,6 +115,7 @@ export class Canvas {
   zoom = 1;
   panX = 0;
   panY = 0;
+  scrollY = 0;
   frameIndex = 0;
   paused = false;
   sixel = false;
@@ -226,10 +228,50 @@ export class Canvas {
     this.picture = undefined;
   }
 
-  adjust(zoom = 1, x = 0, y = 0) {
+  adjust(zoom = 1, x = 0, y = 0, scrollY) {
     this.zoom = Math.max(0.25, Math.min(8, zoom));
     this.panX = this.zoom > 1 ? Math.min(1, Math.max(-1, x)) : 0;
     this.panY = this.zoom > 1 ? Math.min(1, Math.max(-1, y)) : 0;
+    if (scrollY !== undefined) this.scrollY = Math.min(1, Math.max(0, scrollY));
+    else if (arguments.length === 0) this.scrollY = 0;
+    this.redraw();
+  }
+
+  htmlMetrics(cols = this.contentCols || this.cols || 40, rows = this.rows || 20) {
+    const img = this.content?.image;
+    if (!this.content?.html || !img?.width || !img?.height) return null;
+    const boxWidth = Math.min(2048, Math.max(1, cols) * (this.sixel ? this.cell.width : 1));
+    const boxHeight = Math.min(1440, Math.max(1, rows) * (this.sixel ? this.cell.height : 2));
+    const scale = (boxWidth / img.width) * this.zoom;
+    const cropH = Math.max(1, Math.min(img.height, Math.round(boxHeight / scale)));
+    const maxTop = Math.max(0, img.height - cropH);
+    return { width: img.width, height: img.height, cropH, maxTop };
+  }
+
+  scrollHtml(steps, fraction = 0.15) {
+    const metrics = this.htmlMetrics();
+    if (!metrics || metrics.maxTop <= 0) {
+      this.scrollY = 0;
+      return false;
+    }
+    const stepPx = Math.max(1, Math.round(metrics.cropH * fraction));
+    const nextTop = Math.min(metrics.maxTop, Math.max(0, metrics.maxTop * this.scrollY + steps * stepPx));
+    this.scrollY = nextTop / metrics.maxTop;
+    this.redraw();
+    return true;
+  }
+
+  scrollToRatio(ratio) {
+    const clamped = Math.min(1, Math.max(0, ratio));
+    if (this.content?.html && this.content?.image && !this.web) {
+      const metrics = this.htmlMetrics();
+      this.scrollY = metrics && metrics.maxTop > 0 ? clamped : 0;
+      this.redraw();
+      return;
+    }
+    const total = this.content?.cache?.rows?.length ?? 0;
+    const maxOffset = Math.max(0, total - (this.rows || 1));
+    this.offset = Math.round(maxOffset * clamped);
     this.redraw();
   }
 
@@ -246,10 +288,11 @@ export class Canvas {
   }
 
   viewport(cols, rows) {
-    const { zoom, panX, panY, sixel, cell, content } = this;
+    const { zoom, panX, panY, scrollY, sixel, cell, content } = this;
+    const fitWidth = Boolean(content.html);
     const boxWidth = Math.min(2048, cols * (sixel ? cell.width : 1));
     const boxHeight = Math.min(1440, rows * (sixel ? cell.height : 2));
-    const options = { boxWidth, boxHeight, zoom, panX, panY, sixel };
+    const options = { boxWidth, boxHeight, zoom, panX, panY, scrollY: fitWidth ? scrollY : 0, fitWidth, sixel };
     const key = JSON.stringify(options);
     if (key !== this.pictureKey) {
       this.stopImage();
@@ -266,7 +309,7 @@ export class Canvas {
           this.warning = error.message;
         }
         this.redraw();
-      }, 90);
+      }, 50);
     }
     return this.picture ?? content.image;
   }

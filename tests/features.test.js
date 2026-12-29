@@ -12,7 +12,7 @@ import { normalizeWindowsPaths } from '../tui/paths.js';
 import { DEFAULTS, loadPrefs, savePrefs } from '../tui/prefs.js';
 import { listAllTasks, stopUserTimer } from '../tui/tasks.js';
 import { Terminal } from '../tui/terminal.js';
-import { applyUpdate, currentVersion, installOverlayFromTarball, parseChecksums, rollbackOverlay, verifySha256 } from '../tui/update.js';
+import { appVersion, applyUpdate, bundledVersion, currentVersion, installOverlayFromTarball, parseChecksums, rollbackOverlay, verifySha256 } from '../tui/update.js';
 
 const exec = promisify(execFile);
 
@@ -47,6 +47,8 @@ test('CheckpointStore snapshots and restores modified, deleted, and newly create
 });
 
 test('prefs persist valid values and fall back to defaults on invalid entries', async () => {
+  assert.equal(DEFAULTS.permission, 'yolo');
+  assert.equal(DEFAULTS.harness, 'freehand');
   const dir = await mkdtemp(join(tmpdir(), 'agentos-prefs-'));
   const file = join(dir, 'prefs.json');
   try {
@@ -142,8 +144,11 @@ test('update verifies SHA-256, installs user-scoped overlay, and rolls back clea
     const fakeModules = join(root, 'sys_node_modules');
     await exec('/bin/mkdir', ['-p', fakeModules]);
     assert.equal(await currentVersion(overlay), 'bundled');
+    assert.match(await bundledVersion(), /^v\d+\.\d+\.\d+/);
+    assert.equal(await appVersion(overlay), await bundledVersion());
     await installOverlayFromTarball('v1.0.0-preview.10', tarPath, sha, overlay, undefined, fakeModules);
     assert.equal(await currentVersion(overlay), 'v1.0.0-preview.10');
+    assert.equal(await appVersion(overlay), 'v1.0.0-preview.10');
 
     // End-to-end applyUpdate with fetch fallback when gh fails
     const tarBytes = await readFile(tarPath);

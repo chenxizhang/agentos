@@ -51,7 +51,7 @@ export async function installedCatalog() {
   return { commands: parseHelp(help.stdout), skills: JSON.parse(skills.stdout) };
 }
 
-export function catalog({ commands = [], skills = [] }, runtime = [], liveSkills) {
+export function catalog({ commands = [], skills = [] } = {}, runtime = [], liveSkills) {
   const all = new Map();
   const add = (name, description, type, aliases = []) => {
     const label = `/${name}`;
@@ -97,6 +97,24 @@ export async function refreshCommands(session, terminal) {
   terminal.schedule();
 }
 
+const DISABLED_SANDBOX_SOURCES = new Set(['user_disabled', 'session_disabled', 'unsupported_host']);
+
+export function isSandboxEnabled(sandbox) {
+  if (!sandbox) return false;
+  if (sandbox.disabledForSession) return false;
+  if (sandbox.sessionOverride === false) return false;
+  if (DISABLED_SANDBOX_SOURCES.has(sandbox.configSource)) return false;
+  return Boolean(sandbox.config?.enabled);
+}
+
+export function applySandboxState(terminal, sandbox) {
+  const enabled = isSandboxEnabled(sandbox);
+  terminal.sandboxEnabled = enabled;
+  terminal.sandbox = enabled ? 'Sandbox' : 'Sandbox (disabled)';
+  terminal.schedule?.();
+  return enabled;
+}
+
 export async function refreshStatus(session, terminal) {
   const [mode, permission, sandbox] = await Promise.all([
     session.rpc.mode.get(), session.rpc.permissions.getMode(), session.rpc.sandbox.getState(),
@@ -105,7 +123,7 @@ export async function refreshStatus(session, terminal) {
   if (!terminal.prefs?.permission) {
     terminal.permission = permission.mode === 'allow-all' ? 'YOLO' : permission.mode;
   }
-  terminal.sandbox = sandbox.config?.enabled && !sandbox.disabledForSession ? 'Sandbox' : 'No sandbox';
+  applySandboxState(terminal, sandbox);
 }
 
 // Only prompts explicitly returned by the runtime are model input.
