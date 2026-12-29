@@ -1,0 +1,163 @@
+name: Copilot Review Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: copilot-review-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  checks: read
+  pull-requests: read
+
+jobs:
+  copilot-review-gate:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OWNER: ${{ github.repository_owner }}
+      REPO: ${{ github.event.repository.name }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Wait for Copilot review and verify zero unresolved threads
+        run: |
+          node - <<'EOF'
+          const token = process.env.GH_TOKEN;
+          const owner = process.env.OWNER;
+          const repo = process.env.REPO;
+          const prNumber = Number(process.env.PR_NUMBER);
+          const headSha = process.env.HEAD_SHA;
+          const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
+          const graphqlUrl = process.env.GITHUB_GRAPHQL_URL || "https://api.github.com/graphql";
+
+          const headers = {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "copilot-review-gate",
+          };
+
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+          async function apiGet(path) {
+            const res = await fetch(`${apiBase}${path}`, { headers });
+            if (!res.ok) {
+              throw new Error(`GET ${path} failed: ${res.status} ${await res.text()}`);
+            }
+            return res.json();
+          }
+
+          async function getAllReviews() {
+            const reviews = [];
+            for (let page = 1; ; page++) {
+              const batch = await apiGet(`/repos/${owner}/${repo}/pulls/${prNumber}/reviews?per_page=100&page=${page}`);
+              reviews.push(...batch);
+              if (batch.length < 100) break;
+            }
+            return reviews;
+          }
+
+          async function getUnresolvedThreadCount() {
+            const query = `
+              query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) {
+                    reviewThreads(first: 100, after: $cursor) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes { isResolved }
+                    }
+                  }
+                }
+              }
+            `;
+            let cursor = null;
+            let unresolved = 0;
+            while (true) {
+              const res = await fetch(graphqlUrl, {
+                method: "POST",
+                headers: { ...headers, "Content-Type": "application/json" },
+                body: JSON.stringify({ query, variables: { owner, repo, number: prNumber, cursor } }),
+              });
+              if (!res.ok) {
+                throw new Error(`GraphQL failed: ${res.status} ${await res.text()}`);
+              }
+              const payload = await res.json();
+              if (payload.errors?.length) {
+                throw new Error(`GraphQL errors: ${JSON.stringify(payload.errors)}`);
+              }
+              const conn = payload.data.repository.pullRequest.reviewThreads;
+              for (const t of conn.nodes) {
+                if (!t.isResolved) unresolved++;
+              }
+              if (!conn.pageInfo.hasNextPage) break;
+              cursor = conn.pageInfo.endCursor;
+            }
+            return unresolved;
+          }
+
+          async function main() {
+            const deadline = Date.now() + 10 * 60 * 1000;
+            let checkSucceededAt = null;
+
+            while (Date.now() < deadline) {
+              const checks = await apiGet(
+                `/repos/${owner}/${repo}/commits/${headSha}/check-runs?check_name=copilot-pull-request-reviewer&per_page=100`
+              );
+              const runs = (checks.check_runs || [])
+                .filter((r) => r.name === "copilot-pull-request-reviewer")
+                .sort((a, b) => b.id - a.id);
+              const latest = runs[0];
+
+              if (!latest || latest.status !== "completed") {
+                console.log(`Waiting for copilot-pull-request-reviewer on ${headSha.slice(0, 7)} (status: ${latest?.status || "pending"})...`);
+                await sleep(15_000);
+                continue;
+              }
+
+              if (latest.conclusion !== "success") {
+                console.error(`copilot-pull-request-reviewer completed with conclusion=${latest.conclusion}`);
+                process.exit(1);
+              }
+
+              if (!checkSucceededAt) checkSucceededAt = Date.now();
+
+              const reviews = await getAllReviews();
+              const hasReviewForHead = reviews.some(
+                (r) => r.user?.login === "copilot-pull-request-reviewer[bot]" && r.commit_id === headSha
+              );
+
+              if (!hasReviewForHead && Date.now() - checkSucceededAt < 60_000) {
+                console.log(`Check run succeeded; waiting for Copilot review record on ${headSha.slice(0, 7)}...`);
+                await sleep(10_000);
+                continue;
+              }
+
+              if (!hasReviewForHead) {
+                console.error(`No copilot-pull-request-reviewer[bot] review recorded for ${headSha}.`);
+                process.exit(1);
+              }
+
+              const unresolved = await getUnresolvedThreadCount();
+              console.log(`Copilot review verified on ${headSha.slice(0, 7)}; unresolved review threads: ${unresolved}`);
+              if (unresolved > 0) {
+                console.error(`Blocking merge: ${unresolved} unresolved review thread(s) remain.`);
+                process.exit(1);
+              }
+              process.exit(0);
+            }
+
+            console.error(`Timed out waiting for Copilot review on ${headSha}.`);
+            process.exit(1);
+          }
+
+          main().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
