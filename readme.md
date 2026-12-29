@@ -16,7 +16,7 @@ Both editions include the same AgentOS terminal UI, Copilot CLI, GitHub CLI (`gh
 ## Quick start (brand-new Windows PC)
 
 **Requirements:** Windows 10/11 (x64) with WSL (2.4.4+) and Windows Edge.
-Optional for cloud mode only: a GitHub account with Copilot access.
+A GitHub account with Copilot access is used in the default `cloud` mode (optional when switching to `/provider local` or `/provider custom`).
 
 1. **Enable WSL (first-time setup):** On a brand-new Windows PC without WSL, open **PowerShell as Administrator** and run:
    ```powershell
@@ -36,7 +36,7 @@ Optional for cloud mode only: a GitHub account with Copilot access.
    ```powershell
    wsl --install --from-file .\agentos-core-amd64.wsl
    ```
-   AgentOS sets up the `agent` account automatically and launches directly into the AgentOS terminal UI. By default, AgentOS starts in **local model mode** (`ollama` + `qwen3:1.7b`) and does not require Copilot sign-in; run `/provider cloud` to use cloud Copilot models or `/provider custom` for any OpenAI-compatible endpoint. Then type any request in any language—for example:
+   AgentOS sets up the `agent` account automatically and launches directly into the AgentOS terminal UI. Sign in via Edge when prompted (or run `/provider local` for a local Ollama/llama.cpp server, or `/provider custom` for any OpenAI-compatible endpoint), then type any request in any language—for example:
    > *Create a sample expense CSV, summarize it by category, verify the totals, and preview the report.*
 
    To open AgentOS again later, launch **AgentOS-Core** (or **AgentOS**) from Windows Terminal or Start, or run `wsl -d AgentOS-Core`.
@@ -49,7 +49,7 @@ Press `/` or `F1` / `Ctrl+P` to open the command palette at any time.
 
 | Command / Shortcut | What it does |
 | --- | --- |
-| `/provider` | Switch model provider mode: `local` (default), `cloud`, or `custom` OpenAI-compatible endpoint |
+| `/provider` | Switch model provider mode: `cloud` (default), `local` (Ollama/llama.cpp), or `custom` OpenAI-compatible endpoint |
 | `/model` | Switch model id (cloud catalog in `cloud` mode, endpoint model id in `local/custom`) |
 | `/effort` | Set reasoning effort (`auto`, `low`, `medium`, `high`, `xhigh`) |
 | `/harness` | Switch between `freehand` (default minimal harness) and `standard` |

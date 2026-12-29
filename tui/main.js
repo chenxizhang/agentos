@@ -1,13 +1,12 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createClientWithProvider, openSession, providerSessionConfig, rememberSession, turn } from './agent.js';
+import { createClientWithProvider, openSession, providerSessionConfig, rememberSession, sandboxPolicy, turn } from './agent.js';
 import { CheckpointStore } from './checkpoint.js';
 import { applySandboxState, catalog, installedCatalog, invoke, parseSlash, refreshCommands, refreshStatus } from './commands.js';
 import { connectGitHub, execute, localCommand, login } from './local.js';
 import { addMemory, clearMemory, forgetMemory, loadEntries, memoryPrompt, searchMemory } from './memory.js';
 import { defaultModel, modelIntent, selectModel } from './models.js';
 import {
-  DEFAULTS,
   EFFORTS,
   HARNESSES,
   PERMISSIONS,
@@ -15,12 +14,13 @@ import {
   PROVIDER_TYPES,
   loadPrefs,
   maskApiKey,
-  normalizeProvider,
   parseProviderBaseUrl,
   parseProviderModel,
   providerSelectionId,
   redactProviderInput,
   savePrefs,
+  switchProviderMode,
+  updateProviderProfile,
 } from './prefs.js';
 import { listAllTasks, runUserTimerNow, stopUserTimer } from './tasks.js';
 import { Terminal } from './terminal.js';
@@ -126,7 +126,7 @@ async function updatePrefs(patch, reattach = false) {
   screen.permission = PERMISSION_LABELS[prefs.permission];
   if (reattach && session) {
     const id = session.sessionId;
-    await switchSession(id);
+    await switchSession(id, true);
   }
 }
 
@@ -182,20 +182,49 @@ async function restoreTimeline() {
   }
 }
 
-async function switchSession(id) {
+async function switchSession(id, force = false) {
   const previous = session;
-  if (id !== previous?.sessionId || !id) {
+  if (force || id !== previous?.sessionId || !id) {
     await attach(id);
-    await previous?.disconnect();
+    if (previous && previous !== session) await previous.disconnect();
   }
+  if (!session) return;
   if (id) {
     await restoreTimeline();
     await rememberSession(session);
     ui.activity('Session resumed.');
   } else {
     screen.entries = [];
+    await rememberSession(session);
     ui.activity('New conversation ready.');
   }
+}
+
+async function reconnectProvider(next, signal) {
+  await warming;
+  warming = undefined;
+  signal.throwIfAborted();
+  const previousId = session?.sessionId;
+  await updatePrefs({ provider: next });
+  screen.model = next.mode === 'cloud' ? await defaultModel() : providerSelectionId(next);
+  await disconnect();
+  if (next.mode === 'cloud') {
+    if (!await connect(false, signal)) return false;
+  } else {
+    await connect(false, signal);
+  }
+  if (previousId) {
+    try {
+      await switchSession(previousId, true);
+      return true;
+    } catch {
+      await switchSession(false, true);
+      return true;
+    }
+  }
+  await attach();
+  if (session) await rememberSession(session);
+  return true;
 }
 
 function chooseActions(skillsOnly = false) {
@@ -214,7 +243,7 @@ async function copyReply() {
   ui.activity('Copied Markdown to Windows.');
 }
 
-async function modelControl(intent) {
+async function modelControl(intent, signal) {
   if (prefs.provider.mode !== 'cloud') {
     if (intent.action === 'list') {
       return ui.text([
@@ -225,10 +254,9 @@ async function modelControl(intent) {
     }
     if (intent.action === 'set') {
       const model = parseProviderModel(intent.name);
-      const provider = normalizeProvider({ ...prefs.provider, model });
-      screen.model = providerSelectionId(provider);
-      await updatePrefs({ provider }, true);
-      return ui.text(`Provider model: ${provider.model}  ·  Saved for future sessions.`);
+      const next = updateProviderProfile(prefs.provider, { model });
+      await reconnectProvider(next, signal);
+      return ui.text(`Provider model: ${next.model}  ·  Saved for future sessions.`);
     }
     return ui.text(`Provider model: ${prefs.provider.model}`);
   }
@@ -283,7 +311,7 @@ async function sessionCommand(command) {
         model: screen.model,
         ...providerSessionConfig(prefs.provider),
         tools: { availableTools: [] },
-        permissions: { mode: 'manual', sandbox: { enabled: true }, onRequest: () => ({ kind: 'reject' }) },
+        permissions: { mode: 'manual', sandbox: sandboxPolicy(null), onRequest: () => ({ kind: 'reject' }) },
       });
       const stop = () => draft.abort().catch(error => screen.add('error', error.message));
       controller.signal.addEventListener('abort', stop, { once: true });
@@ -456,6 +484,10 @@ async function handle(input, signal) {
       await updatePrefs({ effort: arg }, true);
       return ui.text(`Reasoning effort: ${arg}  ·  Saved for future sessions.`);
     }
+    if (['model', 'models'].includes(name) && prefs.provider.mode !== 'cloud') {
+      if (!arg) return modelControl({ action: 'list' }, signal);
+      return modelControl({ action: 'set', name: arg }, signal);
+    }
     if (name === 'provider') {
       const [sub = '', ...rest] = arg.trim().split(/\s+/);
       const value = rest.join(' ').trim();
@@ -467,10 +499,10 @@ async function handle(input, signal) {
             detail: `${mode === prefs.provider.mode ? 'Current · ' : ''}${mode === 'local' ? 'Use local CPU/GPU model endpoint' : mode === 'cloud' ? 'Use GitHub Copilot cloud models' : 'Use custom OpenAI-compatible endpoint'}`,
             value: `/provider ${mode}`,
           })),
-          { label: 'endpoint', detail: 'Set endpoint: /provider endpoint <url>', value: '/provider endpoint ' },
-          { label: 'model', detail: 'Set model id: /provider model <id>', value: '/provider model ' },
-          { label: 'type', detail: `Set provider type (${PROVIDER_TYPES.join(', ')})`, value: '/provider type ' },
-          { label: 'key', detail: 'Set API key: /provider key <secret>', value: '/provider key ' },
+          { label: 'endpoint', detail: 'Set endpoint: /provider endpoint <url>', value: '/provider endpoint ', insert: true },
+          { label: 'model', detail: 'Set model id: /provider model <id>', value: '/provider model ', insert: true },
+          { label: 'type', detail: `Set provider type (${PROVIDER_TYPES.join(', ')})`, value: '/provider type ', insert: true },
+          { label: 'key', detail: 'Set API key: /provider key <secret>', value: '/provider key ', insert: true },
         ]);
       }
       if (sub === 'show') {
@@ -493,45 +525,32 @@ async function handle(input, signal) {
       }
       let next = prefs.provider;
       if (PROVIDER_MODES.includes(sub)) {
-        const patch = sub === 'local'
-          ? {
-            mode: 'local',
-            type: 'ollama',
-            baseUrl: DEFAULTS.provider.baseUrl,
-            ...(prefs.provider.mode !== 'local' ? { apiKey: '' } : {}),
-          }
-          : { mode: sub, type: sub === 'custom' ? 'openai' : prefs.provider.type };
-        next = normalizeProvider({ ...prefs.provider, ...patch });
+        next = switchProviderMode(prefs.provider, sub);
+        if (sub === prefs.provider.mode) {
+          return ui.text(next.mode === 'cloud'
+            ? `Provider already set to cloud  ·  Model: ${screen.model}`
+            : `Provider already set to ${next.mode}  ·  ${next.type}  ·  ${next.baseUrl}\nModel: ${next.model}`);
+        }
       } else if (sub === 'endpoint' || sub === 'url') {
-        next = normalizeProvider({ ...prefs.provider, baseUrl: parseProviderBaseUrl(value) });
+        next = updateProviderProfile(prefs.provider, { baseUrl: parseProviderBaseUrl(value) });
       } else if (sub === 'model') {
-        next = normalizeProvider({ ...prefs.provider, model: parseProviderModel(value) });
+        next = updateProviderProfile(prefs.provider, { model: parseProviderModel(value) });
       } else if (sub === 'type') {
         if (!value || !PROVIDER_TYPES.includes(value)) {
           throw new Error(`Usage: /provider type <${PROVIDER_TYPES.join('|')}>`);
         }
-        next = normalizeProvider({ ...prefs.provider, type: value });
+        next = updateProviderProfile(prefs.provider, { type: value });
       } else if (sub === 'key') {
         if (!value) throw new Error('Usage: /provider key <secret|clear>');
-        next = normalizeProvider({
-          ...prefs.provider,
+        next = updateProviderProfile(prefs.provider, {
           apiKey: /^(?:clear|none|unset)$/i.test(value) ? '' : value,
         });
       } else {
         throw new Error('Usage: /provider [show|local|cloud|custom|endpoint <url>|model <id>|type <name>|key <secret|clear>]');
       }
-      await warming;
-      warming = undefined;
-      signal.throwIfAborted();
-      await updatePrefs({ provider: next });
-      screen.model = next.mode === 'cloud' ? await defaultModel() : providerSelectionId(next);
-      await disconnect();
-      if (next.mode === 'cloud') {
-        if (!await connect(false, signal)) return ui.text('Provider switched to cloud. Sign-in cancelled.');
-      } else {
-        await connect(false, signal);
+      if (!await reconnectProvider(next, signal)) {
+        return ui.text('Provider switched to cloud. Sign-in cancelled.');
       }
-      await attach();
       return ui.text(next.mode === 'cloud'
         ? `Provider: cloud  ·  GitHub Copilot CAPI\nModel: ${screen.model}`
         : `Provider: ${next.mode}  ·  ${next.type}  ·  ${next.baseUrl}\nModel: ${next.model}`);
@@ -631,9 +650,8 @@ async function handle(input, signal) {
     if (['settings', 'config', 'footer', 'statusline'].includes(name)) {
       if (!arg) return screen.choose('Session settings', screen.actions.filter(a =>
         ['provider', 'model', 'effort', 'harness', 'permission', 'undo', 'memory', 'theme', 'sandbox', 'user', 'context', 'usage', 'update'].includes(a.name)));
-      if (arg.startsWith('provider ')) return handle(`/${arg}`, signal);
-      if (!arg.startsWith('model ')) throw new Error('Open /settings to see supported options.');
-      input = `/${arg}`;
+      if (/^(?:provider|model)(?:\s|$)/.test(arg)) return handle(`/${arg}`, signal);
+      throw new Error('Open /settings to see supported options.');
     }
     if (['skills', 'skill'].includes(name) && !arg) {
       await discovery;
@@ -692,7 +710,7 @@ async function handle(input, signal) {
   }
   if ((!session || signIn) && !await connect(signIn, signal)) return ui.text('Sign-in cancelled. Local checks still work.');
   if (signIn) { await attach(); return ui.text('Signed in.'); }
-  if (intent) return modelControl(intent);
+  if (intent) return modelControl(intent, signal);
   if (/^(resume last session|继续上次会话|继续上次的工作)$/i.test(input)) return switchSession(true);
   if (/^(new conversation|新对话|开始新对话|\/new|\/clear)$/i.test(input)) return switchSession(false);
   if (!session) await attach();
@@ -736,13 +754,9 @@ try {
   while (!screen.closed) {
     const input = await screen.read();
     if (screen.closed || /^(exit|quit|退出|关闭会话|\/exit|\/quit)$/i.test(input)) break;
-    const displayInput = redactProviderInput(input);
-    if (displayInput !== input && screen.history.at(-1) === input) {
-      screen.history[screen.history.length - 1] = displayInput;
-    }
     controller = new AbortController();
     firstReply = stream = undefined;
-    screen.begin(displayInput);
+    screen.begin(redactProviderInput(input));
     try {
       await handle(input, controller.signal);
     } catch (error) {

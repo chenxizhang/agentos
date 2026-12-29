@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { homedir } from 'node:os';
 import test from 'node:test';
-import { createClientWithProvider, providerProtocolType, sessionOptions, turn } from '../tui/agent.js';
+import { createClientWithProvider, providerProtocolType, sandboxPolicy, sessionOptions, turn } from '../tui/agent.js';
 import { localCommand } from '../tui/local.js';
 import { modelIntent, selectModel } from '../tui/models.js';
 
@@ -95,7 +96,9 @@ test('freehand harness uses replace prompt, minimal toolset, effort and memory i
   const std = sessionOptions(ui, 'auto', { harness: 'standard', effort: 'auto' });
   assert.equal(std.systemMessage.mode, 'append');
   assert.equal(std.tools, undefined);
-  assert.equal(std.inference.reasoningEffort, undefined);
+  assert.equal(std.inference, undefined);
+  assert.ok(std.permissions.sandbox.userPolicy.filesystem.platforms.linux.deniedPaths.includes(`${homedir()}/.config/agentos`));
+  assert.ok(sandboxPolicy(null).userPolicy.filesystem.platforms.linux.deniedPaths.includes(`${homedir()}/.config/agentos`));
 });
 
 test('provider mode toggles cloud CAPI vs BYOK local/custom inference wiring', () => {

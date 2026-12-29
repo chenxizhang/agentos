@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import width from 'string-width';
 import wrap from 'wrap-ansi';
+import { redactProviderInput } from './prefs.js';
 
 const tint = n => text => `\x1b[38;5;${n}m${text}\x1b[0m`;
 const cyan = tint(81), purple = tint(141), blue = tint(111), mint = tint(79);
@@ -179,7 +180,8 @@ function pickerRows(picker, cols, height) {
 function chatFrame(state, columns, height) {
   const cols = Math.max(20, columns - 1);
   const { entries, picker, busy, asking, scroll, expanded, model, context, status, draft, caret } = state;
-  const input = layoutInput(draft, caret, cols - 7);
+  const visibleDraft = redactProviderInput(draft, { preserveLength: true });
+  const input = layoutInput(visibleDraft, caret, cols - 7);
   const visible = Math.min(input.rows.length, Math.max(1, Math.min(7, Math.floor(height / 4))));
   const top = Math.max(0, input.cursorY - visible + 1);
   const modelLabel = state.effort && state.effort !== 'auto' ? `${blue(model)}${muted(`·${state.effort}`)}` : blue(model);

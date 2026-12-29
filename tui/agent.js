@@ -50,6 +50,22 @@ export function requiresConfirmation(request, permissionMode = DEFAULTS.permissi
   return false;
 }
 
+export function sandboxPolicy(auth = { gh: true, git: true }) {
+  return {
+    enabled: true,
+    ...(auth ? { auth } : {}),
+    userPolicy: {
+      filesystem: {
+        platforms: {
+          linux: {
+            deniedPaths: ['/mnt/c', '/mnt/d', '/mnt/e', `${homedir()}/.config/agentos`],
+          },
+        },
+      },
+    },
+  };
+}
+
 export function providerProtocolType(type) {
   if (type === 'anthropic') return 'anthropic';
   if (type === 'azure_openai') return 'azure';
@@ -137,9 +153,7 @@ export function sessionOptions(ui, model = 'auto', config = {}) {
     events: { streaming: true },
     permissions: {
       mode: permission === 'yolo' ? 'allow-all' : 'manual',
-      sandbox: { enabled: true, auth: { gh: true, git: true }, userPolicy: { filesystem: {
-        platforms: { linux: { deniedPaths: ['/mnt/c', '/mnt/d', '/mnt/e'] } },
-      } } },
+      sandbox: sandboxPolicy(),
       async onRequest(request) {
         if (request.requestSandboxBypass || request.requestSandboxPermissive) {
           ui.text('Sandbox bypass blocked.');

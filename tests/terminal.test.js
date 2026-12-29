@@ -66,6 +66,24 @@ test('rendering strips terminal escapes and formats Markdown, keeping input on s
   assert.equal(view.lines.length, 14);
   assert.ok(view.lines.some(line => line.includes('/model')));
   assert.match(plain(view.lines[view.row - 1]), /❯ \/mo/);
+
+  // Provider API key drafts render masked and never enter input history.
+  screen.draw = () => {};
+  screen.setDraft('/provider key sk-live-secret');
+  const secretView = frame(screen, 60, 14);
+  const rendered = secretView.lines.map(plain).join('\n');
+  assert.ok(!rendered.includes('sk-live-secret'));
+  assert.match(rendered, /\/provider key \*{14}/);
+  let submitted;
+  screen.receive = value => { submitted = value; };
+  screen.submit();
+  assert.equal(submitted, '/provider key sk-live-secret');
+  assert.deepEqual(screen.history, []);
+  screen.setDraft('/provider key clear');
+  screen.receive = value => { submitted = value; };
+  screen.submit();
+  assert.equal(submitted, '/provider key clear');
+  assert.deepEqual(screen.history, ['/provider key clear']);
 });
 
 test('header displays version, live working directory, and Sandbox (disabled) when disabled', async () => {

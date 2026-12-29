@@ -12,25 +12,51 @@ export const PROVIDER_TYPES = ['openai', 'anthropic', 'azure_openai', 'ollama', 
 export const PROVIDER_LOCAL_NAME = 'agentos-local';
 export const PROVIDER_CUSTOM_NAME = 'agentos-custom';
 
+export const DEFAULT_LOCAL_PROFILE = {
+  type: 'ollama',
+  baseUrl: 'http://127.0.0.1:11434/v1',
+  model: 'qwen3:1.7b',
+  apiKey: '',
+};
+
+export const DEFAULT_CUSTOM_PROFILE = {
+  type: 'openai',
+  baseUrl: 'https://api.openai.com/v1',
+  model: 'gpt-4o-mini',
+  apiKey: '',
+};
+
 export const DEFAULTS = {
   permission: 'yolo',
   harness: 'freehand',
   effort: 'auto',
   theme: 'ocean',
   provider: {
-    mode: 'local',
-    type: 'ollama',
-    baseUrl: 'http://127.0.0.1:11434/v1',
-    model: 'qwen3:1.7b',
-    apiKey: '',
+    mode: 'cloud',
+    ...DEFAULT_LOCAL_PROFILE,
+    profiles: {
+      local: { ...DEFAULT_LOCAL_PROFILE },
+      custom: { ...DEFAULT_CUSTOM_PROFILE },
+    },
   },
 };
 
 const defaultFile = () => `${homedir()}/.config/agentos/prefs.json`;
 
+function defaultProviderCopy() {
+  return {
+    mode: DEFAULTS.provider.mode,
+    ...DEFAULT_LOCAL_PROFILE,
+    profiles: {
+      local: { ...DEFAULT_LOCAL_PROFILE },
+      custom: { ...DEFAULT_CUSTOM_PROFILE },
+    },
+  };
+}
+
 export function normalizePrefs(raw = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { ...DEFAULTS, permission: 'safe', provider: { ...DEFAULTS.provider } };
+    return { ...DEFAULTS, permission: 'safe', provider: defaultProviderCopy() };
   }
   const hasPermission = Object.hasOwn(raw, 'permission') && raw.permission !== undefined;
   return {
@@ -72,26 +98,73 @@ export function parseProviderBaseUrl(value) {
   return url.toString().replace(/\/+$/, '');
 }
 
-export function normalizeProvider(raw = {}) {
+function normalizeProfile(raw, fallback) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { ...DEFAULTS.provider };
+    return { ...fallback };
   }
-  const mode = PROVIDER_MODES.includes(raw.mode) ? raw.mode : DEFAULTS.provider.mode;
-  const type = PROVIDER_TYPES.includes(raw.type) ? raw.type : (mode === 'local' ? 'ollama' : 'openai');
-  let model = DEFAULTS.provider.model;
+  const type = PROVIDER_TYPES.includes(raw.type) ? raw.type : fallback.type;
+  let model = fallback.model;
   try {
     if (raw.model !== undefined && raw.model !== '') model = parseProviderModel(raw.model);
   } catch {
-    model = DEFAULTS.provider.model;
+    model = fallback.model;
   }
-  const apiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : DEFAULTS.provider.apiKey;
-  let baseUrl = DEFAULTS.provider.baseUrl;
+  const apiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : fallback.apiKey;
+  let baseUrl = fallback.baseUrl;
   try {
     if (raw.baseUrl !== undefined && raw.baseUrl !== '') baseUrl = parseProviderBaseUrl(raw.baseUrl);
   } catch {
-    baseUrl = DEFAULTS.provider.baseUrl;
+    baseUrl = fallback.baseUrl;
   }
-  return { mode, type, baseUrl, model, apiKey };
+  return { type, baseUrl, model, apiKey };
+}
+
+export function normalizeProvider(raw = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return defaultProviderCopy();
+  }
+  const mode = PROVIDER_MODES.includes(raw.mode) ? raw.mode : DEFAULTS.provider.mode;
+  const rawProfiles = raw.profiles && typeof raw.profiles === 'object' && !Array.isArray(raw.profiles)
+    ? raw.profiles
+    : null;
+  const local = normalizeProfile(
+    rawProfiles?.local ?? (mode === 'local' ? raw : undefined),
+    DEFAULT_LOCAL_PROFILE,
+  );
+  const custom = normalizeProfile(
+    rawProfiles?.custom ?? (mode === 'custom' ? raw : undefined),
+    DEFAULT_CUSTOM_PROFILE,
+  );
+  const active = mode === 'custom' ? custom : local;
+  return {
+    mode,
+    ...active,
+    profiles: { local, custom },
+  };
+}
+
+export function switchProviderMode(current, targetMode) {
+  if (!PROVIDER_MODES.includes(targetMode)) {
+    throw new Error(`Choose one of: ${PROVIDER_MODES.join(', ')}`);
+  }
+  const clean = normalizeProvider(current);
+  if (clean.mode === targetMode) return clean;
+  return normalizeProvider({ ...clean, mode: targetMode });
+}
+
+export function updateProviderProfile(current, patch) {
+  const clean = normalizeProvider(current);
+  if (clean.mode === 'cloud') {
+    throw new Error('Switch to /provider local or /provider custom before changing endpoint settings.');
+  }
+  const key = clean.mode === 'custom' ? 'custom' : 'local';
+  return normalizeProvider({
+    ...clean,
+    profiles: {
+      ...clean.profiles,
+      [key]: { ...clean.profiles[key], ...patch },
+    },
+  });
 }
 
 export function providerSelectionId(provider = DEFAULTS.provider) {
@@ -108,20 +181,20 @@ export function maskApiKey(apiKey = '') {
   return `${'*'.repeat(key.length - 4)}${key.slice(-4)}`;
 }
 
-export function redactProviderInput(input = '') {
+export function redactProviderInput(input = '', { preserveLength = false } = {}) {
   if (typeof input !== 'string') return input;
-  const match = input.match(/^(\s*\/(?:settings\s+|config\s+|footer\s+|statusline\s+)?provider\s+key\s+)(\S[\s\S]*)$/i);
+  const match = input.match(/^(\s*\/(?:(?:settings|config|footer|statusline)\s+)?provider\s+key\s+)(\S[\s\S]*)$/i);
   if (!match) return input;
   if (/^(?:clear|none|unset)\s*$/i.test(match[2].trim())) return input;
-  return `${match[1]}********`;
+  return `${match[1]}${preserveLength ? match[2].replace(/[^\n]/g, '*') : '********'}`;
 }
 
 export async function loadPrefs(file = defaultFile()) {
   try {
     return normalizePrefs(JSON.parse(await readFile(file, 'utf8')));
   } catch (error) {
-    if (error.code === 'ENOENT') return { ...DEFAULTS, provider: { ...DEFAULTS.provider } };
-    return { ...DEFAULTS, permission: 'safe', provider: { ...DEFAULTS.provider } };
+    if (error.code === 'ENOENT') return { ...DEFAULTS, provider: defaultProviderCopy() };
+    return { ...DEFAULTS, permission: 'safe', provider: defaultProviderCopy() };
   }
 }
 

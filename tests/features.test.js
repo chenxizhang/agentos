@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CheckpointStore } from '../tui/checkpoint.js';
 import { addMemory, clearMemory, forgetMemory, loadEntries, memoryPrompt, searchMemory } from '../tui/memory.js';
 import { normalizeWindowsPaths } from '../tui/paths.js';
-import { DEFAULTS, loadPrefs, maskApiKey, normalizeProvider, parseProviderBaseUrl, parseProviderModel, redactProviderInput, savePrefs } from '../tui/prefs.js';
+import { DEFAULTS, loadPrefs, maskApiKey, normalizeProvider, parseProviderBaseUrl, parseProviderModel, redactProviderInput, savePrefs, switchProviderMode, updateProviderProfile } from '../tui/prefs.js';
 import { listAllTasks, stopUserTimer } from '../tui/tasks.js';
 import { Terminal } from '../tui/terminal.js';
 import { appVersion, applyUpdate, bundledVersion, checkSdkVersion, currentVersion, installOverlayFromTarball, loadedVersion, parseChecksums, rollbackOverlay, sdkVersion, selectedVersion, verifySha256 } from '../tui/update.js';
@@ -50,24 +50,42 @@ test('CheckpointStore snapshots and restores modified, deleted, and newly create
 test('prefs persist valid values and fall back to defaults on invalid entries', async () => {
   assert.equal(DEFAULTS.permission, 'yolo');
   assert.equal(DEFAULTS.harness, 'freehand');
+  assert.equal(DEFAULTS.provider.mode, 'cloud');
   const dir = await mkdtemp(join(tmpdir(), 'agentos-prefs-'));
   const file = join(dir, 'prefs.json');
   try {
     assert.deepEqual(await loadPrefs(file), DEFAULTS);
-    await savePrefs({
-      permission: 'safe',
-      harness: 'standard',
-      effort: 'xhigh',
-      theme: 'amber',
-      provider: { mode: 'custom', type: 'openai', baseUrl: 'https://api.example.com/v1', model: 'qwen3-8b', apiKey: 'secret' },
-    }, file);
-    assert.deepEqual(await loadPrefs(file), {
-      permission: 'safe',
-      harness: 'standard',
-      effort: 'xhigh',
-      theme: 'amber',
-      provider: { mode: 'custom', type: 'openai', baseUrl: 'https://api.example.com/v1', model: 'qwen3-8b', apiKey: 'secret' },
+    // Existing prefs files without provider stay on cloud mode when upgraded.
+    await writeFile(file, '{"permission":"balanced","effort":"high"}');
+    assert.equal((await loadPrefs(file)).provider.mode, 'cloud');
+
+    let provider = switchProviderMode(DEFAULTS.provider, 'custom');
+    provider = updateProviderProfile(provider, {
+      type: 'anthropic',
+      baseUrl: 'https://api.example.com/v1',
+      model: 'Qwen/Qwen3-8B',
+      apiKey: 'secret',
     });
+    // Switching modes preserves both custom and local profiles independently.
+    provider = switchProviderMode(provider, 'local');
+    provider = updateProviderProfile(provider, { baseUrl: 'http://127.0.0.1:8080/v1', model: 'qwen3:4b' });
+    assert.equal(switchProviderMode(provider, 'local').baseUrl, 'http://127.0.0.1:8080/v1');
+    provider = switchProviderMode(provider, 'custom');
+    assert.equal(provider.type, 'anthropic');
+    assert.equal(provider.baseUrl, 'https://api.example.com/v1');
+    assert.equal(provider.model, 'Qwen/Qwen3-8B');
+    assert.equal(provider.apiKey, 'secret');
+    assert.equal(provider.profiles.local.baseUrl, 'http://127.0.0.1:8080/v1');
+    assert.throws(() => updateProviderProfile(DEFAULTS.provider, { model: 'x' }), /Switch to \/provider local/);
+
+    const saved = await savePrefs({
+      permission: 'safe',
+      harness: 'standard',
+      effort: 'xhigh',
+      theme: 'amber',
+      provider,
+    }, file);
+    assert.deepEqual(await loadPrefs(file), saved);
     await writeFile(file, '{"permission":"bogus","effort":"high","provider":null}');
     assert.deepEqual(await loadPrefs(file), { ...DEFAULTS, permission: 'safe', effort: 'high' });
     await writeFile(file, '{corrupt json');
@@ -78,6 +96,7 @@ test('prefs persist valid values and fall back to defaults on invalid entries', 
     assert.equal(maskApiKey('123456'), '******');
     assert.equal(maskApiKey('sk-secret-1234'), '**********1234');
     assert.equal(redactProviderInput('/provider key sk-secret'), '/provider key ********');
+    assert.equal(redactProviderInput('/provider key sk-secret', { preserveLength: true }), '/provider key *********');
     assert.equal(redactProviderInput('/settings provider key sk-secret'), '/settings provider key ********');
     assert.equal(redactProviderInput('/provider key clear'), '/provider key clear');
     assert.equal(parseProviderBaseUrl('https://api.example.com/v1/'), 'https://api.example.com/v1');

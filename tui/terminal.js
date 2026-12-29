@@ -4,6 +4,7 @@ import { clean, frame } from './render.js';
 import { Canvas } from './canvas.js';
 import { Graphics, paintFrame, probe } from './graphics.js';
 import { normalizeWindowsPaths } from './paths.js';
+import { redactProviderInput } from './prefs.js';
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const spinner = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
@@ -233,7 +234,8 @@ export class Terminal {
       return this.setDraft(`${picker.items[picker.index].label} `);
     }
     if (!input) return;
-    if (this.history.at(-1) !== input) this.history.push(input);
+    const isSecret = redactProviderInput(input) !== input;
+    if (!isSecret && this.history.at(-1) !== input) this.history.push(input);
     if (this.history.length > 100) this.history.shift();
     this.historyIndex = undefined;
     this.setDraft('');
