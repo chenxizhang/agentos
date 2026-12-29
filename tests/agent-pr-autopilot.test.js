@@ -57,6 +57,7 @@ function makeCommit(overrides = {}) {
     sha: headSha,
     committer: { login: "web-flow" },
     commit: {
+      message: "Bundle pinned SDK\n\nCo-authored-by: copilot-swe-agent[bot] <198982749+Copilot@users.noreply.github.com>",
       committer: { date: "2026-12-29T10:16:21Z" },
       verification: { verified: true, reason: "valid" },
     },
@@ -280,13 +281,14 @@ test("requires trusted agent provenance covering the expected SHA and rejects la
   await directMatch.run();
   assert.equal(directMatch.readyCalls.length, 1);
 
-  // Rejects commits pushed after the agent run completed, unverified/non-web-flow commits, or unlinked PR heads.
+  // Rejects commits pushed after the agent run completed, human web-flow edits without Copilot co-author, unverified commits, or unlinked PR heads.
   for (const options of [
     { agentRuns: [makeAgentRun({ pull_requests: [{ number: 16, head: { sha: "b".repeat(40) } }] })] },
     { agentRuns: [makeAgentRun({ pull_requests: [{ number: 16 }] })] },
-    { commits: { [headSha]: makeCommit({ commit: { committer: { date: "2026-12-29T10:18:00Z" }, verification: { verified: true } } }) } },
+    { commits: { [headSha]: makeCommit({ commit: { ...makeCommit().commit, committer: { date: "2026-12-29T10:18:00Z" } } }) } },
+    { commits: { [headSha]: makeCommit({ commit: { ...makeCommit().commit, message: "Manual web UI edit" } }) } },
     { commits: { [headSha]: makeCommit({ committer: { login: "chenxizhang" } }) } },
-    { commits: { [headSha]: makeCommit({ commit: { committer: { date: "2026-12-29T10:16:21Z" }, verification: { verified: false } } }) } },
+    { commits: { [headSha]: makeCommit({ commit: { ...makeCommit().commit, verification: { verified: false } } }) } },
   ]) {
     const h = harness(options);
     await h.run();

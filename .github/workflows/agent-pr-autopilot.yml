@@ -146,6 +146,8 @@ jobs:
             return runs.sort((a, b) => b.id - a.id);
           }
 
+          const COPILOT_COAUTHOR_RE = /^Co-authored-by:\s*copilot-swe-agent\[bot\]\s*<198982749\+Copilot@users\.noreply\.github\.com>\s*$/im;
+
           async function agentRunCoversHead(run, prNumber, expectedSha) {
             if (run.head_sha === expectedSha) return true;
             const linked = (run.pull_requests || []).some(
@@ -160,6 +162,7 @@ jobs:
             return (
               commit.committer?.login === "web-flow" &&
               commit.commit?.verification?.verified === true &&
+              COPILOT_COAUTHOR_RE.test(commit.commit?.message || "") &&
               Number.isFinite(commitTime) &&
               commitTime >= runStart - 60_000 &&
               commitTime <= runEnd
