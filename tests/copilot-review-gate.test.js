@@ -113,11 +113,18 @@ test("sweeps leave delayed review records pending without polling", async () => 
   assert.deepEqual(gate.updates, []);
 });
 
-test("autopilot handoff polls pending reviews even without a target SHA", async () => {
+test("untargeted autopilot handoff leaves pending reviews without polling", async () => {
+  const gate = harness({ pollPending: "1", checks: [reviewerCheck(1, "in_progress", null)] });
+  await gate.run();
+  assert.equal(gate.sleeps(), 0);
+  assert.deepEqual(gate.updates, []);
+});
+
+test("targeted CI handoff polls pending reviews", async () => {
   const pulls = [{ number: 9, head: { sha: headSha }, draft: false }];
   const gate = harness({
     pulls,
-    pollPending: "1",
+    targetSha: headSha,
     allowSleep: true,
     checkSequence: [
       [reviewerCheck(1, "in_progress", null)],
@@ -189,7 +196,7 @@ test("workflow keeps the verifier trusted and grants read-only Actions access", 
   assert.doesNotMatch(workflow, /uses: actions\/checkout/);
 });
 
-test("CI workflow runs on ready_for_review so promoted draft PRs reconcile immediately", () => {
+test("CI workflow accepts ready_for_review events", () => {
   const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
   assert.match(ci, /ready_for_review/);
 });

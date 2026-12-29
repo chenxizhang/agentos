@@ -18,6 +18,10 @@
 - **User-scoped overlay updates:** `/usr/local/bin/agentos` runs `~/.local/share/agentos/current/main.js` when present, falling back to `/usr/lib/agentos/tui/main.js`. `tui/update.js` verifies SHA-256 against `checksums.txt` before atomically swapping symlinks.
 - **Canvas preview limits:** Bounded to 80 directories, 1,500 entries, and 100 recent files; text/code up to 64 KiB; images up to 12 MiB / 16 MP; interactive HTML runs in a sandboxed loopback iframe without network access.
 
+### PR automation limitations
+
+The autopilot uses `GITHUB_TOKEN`. Its promotion does not trigger the `ready_for_review` CI event, and its auto-merge may not trigger the push CI workflow on `main`. The review gate also reconciles on a schedule; an untargeted autopilot handoff does not poll pending reviews. PRs changing `.github/workflows/ci.yml` are not automatically promoted and require separate review.
+
 ## Local build and verification
 
 Requirements on Linux x86-64: Docker Engine/BuildKit, Node.js 22+, npm, Bash, GNU tar, gzip, xz, curl, and sha256sum.

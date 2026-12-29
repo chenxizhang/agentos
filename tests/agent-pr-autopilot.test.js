@@ -21,6 +21,7 @@ function makePull(overrides = {}) {
     user: { login: "chenxizhang" },
     base: {
       ref: "main",
+      sha: "b".repeat(40),
       repo: { full_name: "chenxizhang/agentos", default_branch: "main" },
     },
     head: {
@@ -69,6 +70,8 @@ function harness({
   workflowRuns = {},
   notFoundRuns = [],
   convertedToDraft = false,
+  ciDefinitionChanged = false,
+  ciDefinitionMissing = false,
   targetSha = "",
   allowSleep = false,
   autoMergeError = null,
@@ -106,7 +109,8 @@ function harness({
               repository: {
                 pullRequest: {
                   timelineItems: {
-                    nodes: convertedToDraft ? [{ __typename: "ConvertToDraftEvent" }] : [],
+                    nodes: (typeof convertedToDraft === "function" ? convertedToDraft(sleeps) : convertedToDraft)
+                      ? [{ __typename: "ConvertToDraftEvent" }] : [],
                   },
                 },
               },
@@ -133,6 +137,11 @@ function harness({
         }
       } else if (path.endsWith("/pulls")) {
         body = pulls;
+      } else if (path.endsWith("/contents/.github/workflows/ci.yml")) {
+        if (ciDefinitionMissing) {
+          return { ok: false, status: 404, async text() { return "Not Found"; } };
+        }
+        body = { type: "file", sha: ciDefinitionChanged && parsed.searchParams.get("ref") === headSha ? "changed" : "base" };
       } else if (/\/pulls\/\d+$/.test(path)) {
         const number = Number(path.split("/").at(-1));
         if (pullSequence) {
@@ -260,6 +269,15 @@ test("requires a trusted passing CI test check and skips missing 404 workflow ru
   assert.equal(with404.readyCalls.length, 1);
 });
 
+test("does not promote when the PR changes or removes the CI definition", async () => {
+  for (const options of [{ ciDefinitionChanged: true }, { ciDefinitionMissing: true }]) {
+    const h = harness(options);
+    await h.run();
+    assert.deepEqual(h.readyCalls, []);
+    assert.deepEqual(h.autoMergeCalls, []);
+  }
+});
+
 test("polls in-progress agent runs during workflow_run and exits cleanly on sweep or newer commit", async () => {
   const sweep = harness({
     agentRuns: [makeAgentRun({ status: "in_progress", conclusion: null })],
@@ -280,6 +298,19 @@ test("polls in-progress agent runs during workflow_run and exits cleanly on swee
   await waitsThenPromotes.run();
   assert.equal(waitsThenPromotes.sleeps(), 1);
   assert.equal(waitsThenPromotes.readyCalls.length, 1);
+
+  const convertedDuringWait = harness({
+    targetSha: headSha,
+    allowSleep: true,
+    agentRunSequence: [
+      [makeAgentRun({ status: "in_progress", conclusion: null })],
+      [makeAgentRun({ status: "completed", conclusion: "success" })],
+    ],
+    convertedToDraft: (sleeps) => sleeps > 0,
+  });
+  await convertedDuringWait.run();
+  assert.equal(convertedDuringWait.sleeps(), 1);
+  assert.deepEqual(convertedDuringWait.readyCalls, []);
 
   const superseded = harness({
     targetSha: headSha,

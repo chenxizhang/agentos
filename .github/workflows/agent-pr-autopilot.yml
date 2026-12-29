@@ -199,6 +199,22 @@ jobs:
             return latest?.status === "completed" && latest?.conclusion === "success";
           }
 
+          async function hasUnchangedCiDefinition(pull) {
+            if (!pull.base?.sha || !pull.head?.sha) return false;
+            const path = `/repos/${owner}/${repo}/contents/${CI_WORKFLOW_PATH}`;
+            try {
+              const [base, head] = await Promise.all([
+                apiGet(`${path}?ref=${encodeURIComponent(pull.base.sha)}`),
+                apiGet(`${path}?ref=${encodeURIComponent(pull.head.sha)}`),
+              ]);
+              return base.type === "file" && head.type === "file" &&
+                Boolean(base.sha) && base.sha === head.sha;
+            } catch (error) {
+              if (error.status === 404) return false;
+              throw error;
+            }
+          }
+
           async function hasTrustedReviewerActivity(headSha) {
             const [latest] = await getTrustedWorkflowChecks(
               headSha,
@@ -292,8 +308,6 @@ jobs:
           }
 
           async function reconcileDraftPull(prNumber, expectedSha, deadline = Date.now() + 10 * 60 * 1000) {
-            let checkedConvertToDraft = false;
-
             while (true) {
               const pull = await getPullRequest(prNumber);
               if (!isEligibleBaseCandidate(pull)) return false;
@@ -310,14 +324,6 @@ jobs:
               if (agentRuns.length === 0) {
                 console.log(`PR #${prNumber}: no trusted Copilot cloud agent run found; leaving draft untouched.`);
                 return false;
-              }
-
-              if (!checkedConvertToDraft) {
-                if (await hasConvertToDraftEvent(pull.number)) {
-                  console.log(`PR #${prNumber}: explicitly converted to draft; skipping promotion.`);
-                  return false;
-                }
-                checkedConvertToDraft = true;
               }
 
               if (agentRuns.some((run) => run.status !== "completed")) {
@@ -340,6 +346,22 @@ jobs:
 
               if (!(await hasTrustedPassingCiCheck(expectedSha))) {
                 console.log(`PR #${prNumber}: trusted CI test check has not succeeded on ${expectedSha}.`);
+                return false;
+              }
+
+              if (!(await hasUnchangedCiDefinition(pull))) {
+                console.log(`PR #${prNumber}: CI definition differs from the base; skipping promotion.`);
+                return false;
+              }
+
+              const latestPull = await getPullRequest(prNumber);
+              if (!isEligibleBaseCandidate(latestPull) || latestPull.head.sha !== expectedSha ||
+                  latestPull.base.sha !== pull.base.sha) {
+                console.log(`PR #${prNumber}: pull request changed before promotion; deferring.`);
+                return false;
+              }
+              if (await hasConvertToDraftEvent(pull.number)) {
+                console.log(`PR #${prNumber}: explicitly converted to draft; skipping promotion.`);
                 return false;
               }
 
