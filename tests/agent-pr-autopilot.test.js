@@ -85,6 +85,8 @@ function harness({
   commits = { [headSha]: makeCommit() },
   ciChecks = [makeCheck(10, "test")],
   reviewerChecks = [makeCheck(20, "copilot-pull-request-reviewer")],
+  reviewerCheckSequence = null,
+  reviews = [{ user: { login: "copilot-pull-request-reviewer[bot]" }, commit_id: headSha }],
   workflowRuns = {},
   workflowJobs = {},
   notFoundRuns = [],
@@ -104,6 +106,7 @@ function harness({
   let sleeps = 0;
   let pullFetches = 0;
   let agentFetches = 0;
+  let reviewerFetches = 0;
 
   const context = vm.createContext({
     URL,
@@ -184,6 +187,8 @@ function harness({
       } else if (/\/pulls\/\d+\/requested_reviewers$/.test(path) && options.method === "POST") {
         reviewRequests.push(JSON.parse(options.body));
         body = {};
+      } else if (/\/pulls\/\d+\/reviews$/.test(path)) {
+        body = reviews;
       } else if (path.endsWith("/actions/runs")) {
         const runs = agentRunSequence
           ? agentRunSequence[Math.min(agentFetches++, agentRunSequence.length - 1)]
@@ -224,7 +229,14 @@ function harness({
         }
       } else if (path.includes("/commits/") && path.endsWith("/check-runs")) {
         const name = parsed.searchParams.get("check_name");
-        body = { check_runs: name === "test" ? ciChecks : reviewerChecks };
+        if (name === "test") {
+          body = { check_runs: ciChecks };
+        } else {
+          const current = reviewerCheckSequence
+            ? reviewerCheckSequence[Math.min(reviewerFetches++, reviewerCheckSequence.length - 1)]
+            : reviewerChecks;
+          body = { check_runs: current };
+        }
       } else if (/\/commits\/[0-9a-f]+$/.test(path)) {
         const sha = path.split("/").at(-1);
         body = commits[sha] || makeCommit({ sha });
@@ -466,6 +478,35 @@ test("rolls back to draft when auto-merge setup fails and allows retrying rollba
   const humanOptOut = harness({ convertToDraftActors: ["github-actions", "chenxizhang"] });
   await humanOptOut.run();
   assert.deepEqual(humanOptOut.readyCalls, []);
+});
+
+test("waits for an in-progress Copilot review on the promoted head before handing off to the gate", async () => {
+  const promoted = harness({
+    targetSha: headSha,
+    allowSleep: true,
+    pullSequence: [
+      makePull(),
+      makePull(),
+      makePull({ draft: false }),
+    ],
+    reviewerCheckSequence: [
+      [makeCheck(20, "copilot-pull-request-reviewer", "in_progress", null)],
+      [makeCheck(20, "copilot-pull-request-reviewer", "in_progress", null)],
+      [makeCheck(20, "copilot-pull-request-reviewer", "completed", "success")],
+    ],
+  });
+  await promoted.run();
+  assert.equal(promoted.readyCalls.length, 1);
+  assert.equal(promoted.sleeps(), 1);
+
+  // Scheduled sweeps never poll for pending reviews.
+  const sweep = harness({
+    targetSha: "",
+    reviewerChecks: [makeCheck(20, "copilot-pull-request-reviewer", "in_progress", null)],
+  });
+  await sweep.run();
+  assert.equal(sweep.readyCalls.length, 1);
+  assert.equal(sweep.sleeps(), 0);
 });
 
 test("workflow stays trusted, avoids checkout, and enforces squash auto-merge with expectedHeadOid", () => {

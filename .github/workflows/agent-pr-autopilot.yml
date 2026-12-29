@@ -242,8 +242,8 @@ jobs:
             }
           }
 
-          async function hasTrustedReviewerActivity(headSha) {
-            const [latest] = await getTrustedWorkflowChecks(
+          async function getTrustedReviewerChecks(headSha) {
+            return getTrustedWorkflowChecks(
               headSha,
               "copilot-pull-request-reviewer",
               (workflow) =>
@@ -252,7 +252,50 @@ jobs:
                 workflow.actor?.id === COPILOT_REVIEWER_ACTOR_ID &&
                 workflow.actor?.login === "Copilot"
             );
+          }
+
+          async function hasTrustedReviewerActivity(headSha) {
+            const [latest] = await getTrustedReviewerChecks(headSha);
             return Boolean(latest && (latest.status !== "completed" || latest.conclusion === "success"));
+          }
+
+          async function hasCopilotReviewRecord(prNumber, headSha) {
+            for (let page = 1; ; page++) {
+              const reviews = await apiGet(`/repos/${owner}/${repo}/pulls/${prNumber}/reviews?per_page=100&page=${page}`);
+              if (reviews.some(
+                (review) =>
+                  review.user?.login === "copilot-pull-request-reviewer[bot]" &&
+                  review.commit_id === headSha
+              )) {
+                return true;
+              }
+              if (reviews.length < 100) break;
+            }
+            return false;
+          }
+
+          async function waitForTrustedReviewerCompletion(prNumber, expectedSha, deadline) {
+            try {
+              while (true) {
+                const [latest] = await getTrustedReviewerChecks(expectedSha);
+                if (latest?.status === "completed") {
+                  if (latest.conclusion !== "success") return;
+                  if (await hasCopilotReviewRecord(prNumber, expectedSha)) return;
+                }
+                if (Date.now() >= deadline) {
+                  console.log(`PR #${prNumber}: Copilot review still pending at handoff deadline; scheduled gate will reconcile.`);
+                  return;
+                }
+                console.log(`PR #${prNumber}: waiting for Copilot code review on ${expectedSha} before gate handoff.`);
+                await sleep(15_000);
+                const current = await getPullRequest(prNumber);
+                if (current.state !== "open" || current.draft || current.head.sha !== expectedSha) {
+                  return;
+                }
+              }
+            } catch (error) {
+              console.log(`PR #${prNumber}: review wait ended early (${error.status || error.message}); handing off to gate.`);
+            }
           }
 
           async function hasConvertToDraftEvent(prNumber) {
@@ -441,6 +484,9 @@ jobs:
                 throw error;
               }
               await ensureCopilotReviewRequested(pull.number, expectedSha);
+              if (targetSha) {
+                await waitForTrustedReviewerCompletion(pull.number, expectedSha, deadline);
+              }
               console.log(`PR #${prNumber}: promoted to ready for review with squash auto-merge enabled.`);
               return true;
             }
