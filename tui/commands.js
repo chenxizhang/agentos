@@ -51,7 +51,7 @@ export async function installedCatalog() {
   return { commands: parseHelp(help.stdout), skills: JSON.parse(skills.stdout) };
 }
 
-export function catalog({ commands = [], skills = [] }, runtime = [], liveSkills) {
+export function catalog({ commands = [], skills = [] } = {}, runtime = [], liveSkills) {
   const all = new Map();
   const add = (name, description, type, aliases = []) => {
     const label = `/${name}`;
@@ -97,15 +97,52 @@ export async function refreshCommands(session, terminal) {
   terminal.schedule();
 }
 
+const DISABLED_SANDBOX_SOURCES = new Set(['user_disabled', 'session_disabled', 'unsupported_host']);
+
+export function isSandboxEnabled(sandbox) {
+  if (!sandbox) return false;
+  if (sandbox.disabledForSession) return false;
+  if (sandbox.sessionOverride === false) return false;
+  if (DISABLED_SANDBOX_SOURCES.has(sandbox.configSource)) return false;
+  return Boolean(sandbox.config?.enabled);
+}
+
+export function applySandboxState(terminal, sandbox, { minSeq } = {}) {
+  const currentSeq = terminal.sandboxSeq ?? 0;
+  const hasVersion = typeof sandbox?.incarnation === 'number' && typeof sandbox?.revision === 'number';
+  const hasCurrentVersion = typeof terminal.sandboxIncarnation === 'number' &&
+    typeof terminal.sandboxRevision === 'number';
+  const sameIncarnation = hasVersion && hasCurrentVersion &&
+    sandbox.incarnation === terminal.sandboxIncarnation;
+  if (sameIncarnation && sandbox.revision < terminal.sandboxRevision) {
+    return terminal.sandboxEnabled;
+  }
+  if (minSeq !== undefined && currentSeq > minSeq &&
+    (!sameIncarnation || sandbox.revision === terminal.sandboxRevision)) {
+    return terminal.sandboxEnabled;
+  }
+  const enabled = isSandboxEnabled(sandbox);
+  terminal.sandboxSeq = currentSeq + 1;
+  terminal.sandboxIncarnation = hasVersion ? sandbox.incarnation : undefined;
+  terminal.sandboxRevision = hasVersion ? sandbox.revision : undefined;
+  terminal.sandboxEnabled = enabled;
+  terminal.sandbox = enabled ? 'Sandbox' : 'Sandbox (disabled)';
+  terminal.schedule?.();
+  return enabled;
+}
+
 export async function refreshStatus(session, terminal) {
+  const seq = terminal.sandboxSeq ?? 0;
+  const attachment = terminal.sandboxAttachment;
   const [mode, permission, sandbox] = await Promise.all([
     session.rpc.mode.get(), session.rpc.permissions.getMode(), session.rpc.sandbox.getState(),
   ]);
+  if (terminal.sandboxAttachment !== attachment) return;
   terminal.mode = mode;
   if (!terminal.prefs?.permission) {
     terminal.permission = permission.mode === 'allow-all' ? 'YOLO' : permission.mode;
   }
-  terminal.sandbox = sandbox.config?.enabled && !sandbox.disabledForSession ? 'Sandbox' : 'No sandbox';
+  applySandboxState(terminal, sandbox, { minSeq: seq });
 }
 
 // Only prompts explicitly returned by the runtime are model input.

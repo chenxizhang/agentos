@@ -10,7 +10,7 @@ const workspace = process.cwd();
 const DESTRUCTIVE_SHELL = /\b(?:rm\s+-[^\s]*r[^\s]*f|rm\s+-[^\s]*f[^\s]*r|mkfs\b|dd\s+if=|shutdown|reboot|chmod\s+-R\s+777|git\s+reset\s+--hard|git\s+clean\s+-[^\s]*f|git\s+push\s+(?:[^\n]*--force|[^\n]*-f\b))\b/i;
 const EXTERNAL_PUBLISH = /\b(?:git\s+push\b|gh\s+(?:pr\s+(?:create|merge)|release\s+create|issue\s+create)|npm\s+publish\b|twine\s+upload\b|curl\s+[^\n]*(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--data|-d\s))\b/i;
 
-export const FREEHAND_PROMPT = `You operate AgentOS on Ubuntu 26.04.1 LTS (WSL2) inside a Linux bubblewrap sandbox.
+export const FREEHAND_PROMPT = `You operate AgentOS on Ubuntu 26.04.1 LTS (WSL) inside a Linux bubblewrap sandbox.
 Workspace: ~/workspace (current working directory). Windows drives /mnt/c, /mnt/d, /mnt/e are denied by sandbox policy.
 Tools available in bash: git, gh (sandbox-authenticated), rg, fd, jq, python3 (with venv), uv, node, curl, agent-browser.
 Reusable skills live in /usr/share/agentos/skills; load them with the skill tool when relevant.
@@ -61,6 +61,14 @@ export function createClient() {
   });
 }
 
+function displayWorkspace(root) {
+  const home = homedir();
+  const abs = resolve(root);
+  const display = abs === home ? '~' : abs.startsWith(`${home}/`) ? `~${abs.slice(home.length)}` : abs;
+  return JSON.stringify(display).replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ch =>
+    `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
 export function sessionOptions(ui, model = 'auto', config = {}) {
   const permission = config.permission ?? DEFAULTS.permission;
   const harness = config.harness ?? DEFAULTS.harness;
@@ -68,7 +76,9 @@ export function sessionOptions(ui, model = 'auto', config = {}) {
   const memory = config.memory ?? '';
   const root = config.workspace ?? workspace;
 
-  const basePrompt = harness === 'freehand' ? FREEHAND_PROMPT : STANDARD_PROMPT;
+  const basePrompt = harness === 'freehand'
+    ? FREEHAND_PROMPT.replace('Workspace: ~/workspace', () => `Workspace: ${displayWorkspace(root)}`)
+    : STANDARD_PROMPT;
   const content = memory ? `${basePrompt}\n\n${memory}` : basePrompt;
 
   const options = {

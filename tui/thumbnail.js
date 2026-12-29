@@ -28,18 +28,22 @@ async function encode(resized, sixel) {
   return { sixel: introducer() + sixelEncode(data, info.width, info.height, palette) + FINALIZER };
 }
 
-async function thumbnail(bytes, { boxWidth = 160, boxHeight = 160, zoom = 1, panX = 0, panY = 0, sixel = false }) {
+async function thumbnail(bytes, { boxWidth = 160, boxHeight = 160, zoom = 1, panX = 0, panY = 0, scrollY = 0, fitWidth = false, sixel = false }) {
   const meta = await sharp(bytes, limits).metadata();
   if (!['png', 'jpeg', 'gif', 'webp', 'svg'].includes(meta.format)) throw new Error('Unsupported image type');
   const width = meta.autoOrient.width;
   const height = meta.pageHeight || meta.autoOrient.height;
-  const scale = Math.min(boxWidth / width, boxHeight / height) * zoom;
+  const baseScale = fitWidth ? (boxWidth / width) : Math.min(boxWidth / width, boxHeight / height);
+  const scale = baseScale * zoom;
   const cropW = Math.max(1, Math.min(width, Math.round(boxWidth / scale)));
   const cropH = Math.max(1, Math.min(height, Math.round(boxHeight / scale)));
   const w = Math.max(1, Math.min(boxWidth, Math.round(cropW * scale)));
   const h = Math.max(1, Math.min(boxHeight, Math.round(cropH * scale)));
-  const left = Math.round((width - cropW) * (panX + 1) / 2);
-  const top = Math.round((height - cropH) * (panY + 1) / 2);
+  const left = Math.max(0, Math.min(width - cropW, Math.round((width - cropW) * (panX + 1) / 2)));
+  const clampedScrollY = Math.min(1, Math.max(0, scrollY));
+  const top = fitWidth
+    ? Math.max(0, Math.min(height - cropH, Math.round((height - cropH) * clampedScrollY)))
+    : Math.max(0, Math.min(height - cropH, Math.round((height - cropH) * (panY + 1) / 2)));
   const pages = meta.pages ?? 1;
   const animate = pages <= 60 && pages * width * height <= 16000000 && pages * w * h <= 3000000;
   const frames = [];
@@ -58,5 +62,5 @@ async function thumbnail(bytes, { boxWidth = 160, boxHeight = 160, zoom = 1, pan
     }
     frames.push(frame);
   }
-  return { width, height, w, h, frames, pages };
+  return { width, height, w, h, cropW, cropH, top, frames, pages };
 }
