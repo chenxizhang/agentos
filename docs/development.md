@@ -22,6 +22,8 @@
 
 The autopilot uses `GITHUB_TOKEN`. Its promotion does not trigger the `ready_for_review` CI event, and its auto-merge may not trigger the push CI workflow on `main`. The review gate also reconciles on a schedule; an untargeted autopilot handoff does not poll pending reviews. PRs changing `.github/workflows/ci.yml` are not automatically promoted and require separate review.
 
+Manually converting a Copilot PR back to draft permanently opts it out of autopilot promotion, while a `github-actions` rollback after a transient auto-merge setup failure can still be retried.
+
 ## Local build and verification
 
 Requirements on Linux x86-64: Docker Engine/BuildKit, Node.js 22+, npm, Bash, GNU tar, gzip, xz, curl, and sha256sum.
