@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CheckpointStore } from '../tui/checkpoint.js';
 import { addMemory, clearMemory, forgetMemory, loadEntries, memoryPrompt, searchMemory } from '../tui/memory.js';
 import { normalizeWindowsPaths } from '../tui/paths.js';
@@ -259,7 +259,33 @@ test('packed update includes its pinned SDK and rollback restores the previous S
     await installOverlayFromTarball('v2', tarball, sha, overlay, undefined, previousModules);
     assert.equal((await lstat(join(overlay, 'current', 'node_modules'))).isSymbolicLink(), false);
     assert.equal(await sdkVersion(join(overlay, 'current', 'node_modules')), await sdkVersion());
-    await exec(process.execPath, ['--input-type=module', '-e', "import('@microsoft/copilot-sdk').then(m => { if (!m.CopilotClient) process.exit(1); })"], { cwd: join(overlay, 'current') });
+    const installed = join(overlay, 'current');
+    await rm(join(installed, 'node_modules', '@koromix'), { recursive: true, force: true });
+    const fakeCli = join(installed, 'test-cli.js');
+    await writeFile(fakeCli, `
+      import { createMessageConnection, StreamMessageReader, StreamMessageWriter } from 'vscode-jsonrpc/node';
+      const connection = createMessageConnection(new StreamMessageReader(process.stdin), new StreamMessageWriter(process.stdout));
+      connection.onRequest('connect', () => ({ protocolVersion: 4 }));
+      connection.onRequest('ping', ({ message }) => ({ message, args: process.argv.slice(2) }));
+      connection.onRequest('runtime.shutdown', () => ({}));
+      connection.listen();
+    `);
+    const { createClient } = await import(pathToFileURL(join(installed, 'agent.js')).href);
+    const client = createClient();
+    assert.equal(client.connectionConfig.kind, 'spawned-stdio');
+    assert.equal(client.connectionConfig.path, '/usr/local/bin/copilot');
+    client.resolvedCliPath = fakeCli;
+    try {
+      await client.start();
+      const response = await client.ping('overlay');
+      assert.equal(response.message, 'overlay');
+      assert.ok(response.args.includes('--sandbox'));
+      assert.ok(response.args.includes('--stdio'));
+      assert.ok(response.args.includes('--no-auto-update'));
+      assert.ok(!response.args.includes('--yolo'));
+    } finally {
+      await client.stop();
+    }
     await rollbackOverlay(overlay);
     assert.equal(await sdkVersion(join(overlay, 'current', 'node_modules')), '1.0.0');
   } finally {
