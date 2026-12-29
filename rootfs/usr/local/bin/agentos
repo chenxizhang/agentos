@@ -12,4 +12,9 @@ if [[ ! -e $HOME/.copilot/settings.json ]]; then
     cp -n /etc/skel/.copilot/settings.json "$HOME/.copilot/"
 fi
 cd "$HOME/workspace"
-exec /usr/local/bin/node /usr/lib/agentos/tui/main.js
+entry=/usr/lib/agentos/tui/main.js
+overlay="$HOME/.local/share/agentos/current/main.js"
+if [[ -r $overlay ]]; then
+    entry=$overlay
+fi
+exec /usr/local/bin/node "$entry"

@@ -1,0 +1,152 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { promisify } from 'node:util';
+import { CheckpointStore } from '../tui/checkpoint.js';
+import { addMemory, clearMemory, forgetMemory, loadEntries, memoryPrompt, searchMemory } from '../tui/memory.js';
+import { normalizeWindowsPaths } from '../tui/paths.js';
+import { DEFAULTS, loadPrefs, savePrefs } from '../tui/prefs.js';
+import { listAllTasks, stopUserTimer } from '../tui/tasks.js';
+import { Terminal } from '../tui/terminal.js';
+import { currentVersion, installOverlayFromTarball, parseChecksums, rollbackOverlay, verifySha256 } from '../tui/update.js';
+
+const exec = promisify(execFile);
+
+test('CheckpointStore snapshots and restores modified, deleted, and newly created files', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentos-cp-'));
+  const work = join(root, 'work');
+  const store = join(root, 'store');
+  try {
+    await exec('/bin/mkdir', ['-p', work]);
+    await writeFile(join(work, 'keep.txt'), 'v1\n');
+    await writeFile(join(work, 'del.txt'), 'original\n');
+    const cp = new CheckpointStore(work, store);
+    const snap = await cp.snapshot('Initial turn');
+    assert.equal(snap.label, 'Initial turn');
+
+    await writeFile(join(work, 'keep.txt'), 'v2\n');
+    await rm(join(work, 'del.txt'));
+    await writeFile(join(work, 'extra.txt'), 'new file\n');
+
+    const plan = await cp.previewRestore(snap.id);
+    assert.deepEqual(plan.modified, ['keep.txt']);
+    assert.deepEqual(plan.restore, ['del.txt']);
+    assert.deepEqual(plan.remove, ['extra.txt']);
+
+    await cp.restore(snap.id);
+    assert.equal(await readFile(join(work, 'keep.txt'), 'utf8'), 'v1\n');
+    assert.equal(await readFile(join(work, 'del.txt'), 'utf8'), 'original\n');
+    await assert.rejects(readFile(join(work, 'extra.txt'), 'utf8'));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('prefs persist valid values and fall back to defaults on invalid entries', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agentos-prefs-'));
+  const file = join(dir, 'prefs.json');
+  try {
+    assert.deepEqual(await loadPrefs(file), DEFAULTS);
+    await savePrefs({ permission: 'safe', harness: 'standard', effort: 'xhigh', theme: 'amber' }, file);
+    assert.deepEqual(await loadPrefs(file), { permission: 'safe', harness: 'standard', effort: 'xhigh', theme: 'amber' });
+    await writeFile(file, '{"permission":"bogus","effort":"high"}');
+    assert.deepEqual(await loadPrefs(file), { ...DEFAULTS, effort: 'high' });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('memory supports add, deduplication, search, forget, clear and prompt formatting', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agentos-mem-'));
+  const file = join(dir, 'memory.md');
+  try {
+    assert.equal(await memoryPrompt(file), '');
+    assert.equal((await addMemory('Prefer pytest over unittest', file)).added, true);
+    assert.equal((await addMemory('prefer pytest over unittest', file)).added, false);
+    await addMemory('Use English in code comments', file);
+    assert.equal((await searchMemory('pytest', file)).length, 1);
+    assert.match(await memoryPrompt(file), /<agentos_memory>[\s\S]*Prefer pytest/);
+    await forgetMemory('1', file);
+    assert.deepEqual(await loadEntries(file), ['Use English in code comments']);
+    await clearMemory(file);
+    assert.deepEqual(await loadEntries(file), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Windows UNC and drive paths normalize to workspace-relative or /mnt paths', () => {
+  const unc = normalizeWindowsPaths('check \\\\wsl.localhost\\AgentOS\\home\\agent\\workspace\\src\\app.js', '/home/agent/workspace', 'AgentOS');
+  assert.equal(unc.text, 'check src/app.js');
+  assert.equal(unc.converted, true);
+  assert.equal(unc.windowsDrive, false);
+
+  const drive = normalizeWindowsPaths('read C:\\Users\\arechen\\report.csv', '/home/agent/workspace', 'AgentOS');
+  assert.equal(drive.text, 'read /mnt/c/Users/arechen/report.csv');
+  assert.equal(drive.windowsDrive, true);
+});
+
+test('Terminal @file autocomplete replaces only the @token and paste normalizes Windows paths', () => {
+  const screen = new Terminal();
+  screen.draw = () => {};
+  screen.canvas.files = ['report.md', 'src/app.js'];
+  screen.setDraft('review @app');
+  const picker = screen.picker;
+  assert.equal(picker.isAt, true);
+  assert.equal(picker.items[0].label, '@src/app.js');
+  screen.key(undefined, { name: 'tab' });
+  assert.equal(screen.draft, 'review @src/app.js ');
+
+  screen.setDraft('');
+  screen.key(undefined, { name: 'paste-start' });
+  screen.key('text', { sequence: 'D:\\data\\sales.csv' });
+  screen.key(undefined, { name: 'paste-end' });
+  assert.equal(screen.draft, '/mnt/d/data/sales.csv');
+  assert.ok(screen.entries.some(e => e.kind === 'meta' && e.text.includes('/mnt/')));
+
+  screen.canvas.showVirtual('git diff', '+added\n-removed', '.diff');
+  assert.equal(screen.canvas.visible, true);
+  assert.equal(screen.canvas.content.path, 'git diff');
+});
+
+test('tasks merges SDK tasks with systemd user timers and validates unit names', async () => {
+  const mockSession = { rpc: { tasks: { list: async () => ({ tasks: [{ id: 't1', status: 'running', description: 'Build' }] }) } } };
+  const mockExec = async () => ({ stdout: JSON.stringify([{ unit: 'daily.timer', activates: 'daily.service', next: 1700000000000000 }]) });
+  const result = await listAllTasks(mockSession, mockExec);
+  assert.equal(result.sdkTasks.length, 1);
+  assert.equal(result.timerTasks.length, 1);
+  assert.equal(result.all.length, 2);
+  await assert.rejects(stopUserTimer('bad;rm -rf /', mockExec), /Invalid timer unit/);
+});
+
+test('update verifies SHA-256, installs user-scoped overlay, and rolls back cleanly', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentos-upd-'));
+  try {
+    const src = join(root, 'src');
+    await exec('/bin/mkdir', ['-p', src]);
+    await writeFile(join(src, 'main.js'), 'console.log("v1");\n');
+    const tarPath = join(root, 'tui.tar.gz');
+    await exec('/usr/bin/tar', ['-czf', tarPath, '-C', src, 'main.js']);
+    const sha = createHash('sha256').update(await readFile(tarPath)).digest('hex');
+
+    const map = parseChecksums(`${sha}  tui.tar.gz\n`);
+    assert.equal(map.get('tui.tar.gz'), sha);
+    await verifySha256(tarPath, sha);
+    await assert.rejects(verifySha256(tarPath, '0'.repeat(64)), /SHA-256 mismatch/);
+
+    const overlay = join(root, 'overlay');
+    assert.equal(await currentVersion(overlay), 'bundled');
+    await installOverlayFromTarball('v1.0.0-preview.10', tarPath, sha, overlay);
+    assert.equal(await currentVersion(overlay), 'v1.0.0-preview.10');
+
+    const msg = await rollbackOverlay(overlay);
+    assert.match(msg, /bundled/);
+    assert.equal(await currentVersion(overlay), 'bundled');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

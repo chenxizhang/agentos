@@ -38,18 +38,53 @@ test('model preference changes only after catalog validation and live SDK readba
   assert.deepEqual(saved, ['gemini-4-neon']);
 });
 
-test('remaining mandatory prompts show the command and deny sandbox bypass', async () => {
+test('permission modes enforce safe/balanced/yolo rules and always deny sandbox bypass', async () => {
   const prompts = [];
-  const { permissions } = sessionOptions({
+  const ui = {
     confirm: async message => { prompts.push(message); return prompts.length === 1; },
     text() {},
-  });
-  const request = { kind: 'shell', fullCommandText: 'uname -s' };
-  assert.deepEqual(await permissions.onRequest(request), { kind: 'approve-once' });
+  };
+  // Safe mode prompts for every command
+  const safe = sessionOptions(ui, 'auto', { permission: 'safe' }).permissions;
+  const readReq = { kind: 'shell', fullCommandText: 'uname -s' };
+  assert.deepEqual(await safe.onRequest(readReq), { kind: 'approve-once' });
   assert.match(prompts[0], /uname -s/);
-  assert.deepEqual(await permissions.onRequest(request), { kind: 'reject' });
-  assert.deepEqual(await permissions.onRequest({ ...request, requestSandboxBypass: true }), { kind: 'reject' });
+  assert.deepEqual(await safe.onRequest(readReq), { kind: 'reject' });
+  assert.deepEqual(await safe.onRequest({ ...readReq, requestSandboxBypass: true }), { kind: 'reject' });
   assert.equal(prompts.length, 2);
+
+  // Balanced mode auto-approves safe commands, confirms destructive/external/out-of-workspace
+  const balancedPrompts = [];
+  const balanced = sessionOptions({
+    confirm: async msg => { balancedPrompts.push(msg); return false; },
+    text() {},
+  }, 'auto', { permission: 'balanced', workspace: '/home/agent/workspace' }).permissions;
+  assert.deepEqual(await balanced.onRequest(readReq), { kind: 'approve-once' });
+  assert.equal(balancedPrompts.length, 0);
+  assert.deepEqual(await balanced.onRequest({ kind: 'shell', fullCommandText: 'git push origin main' }), { kind: 'reject' });
+  assert.deepEqual(await balanced.onRequest({ kind: 'shell', fullCommandText: 'rm -rf ./tmp' }), { kind: 'reject' });
+  assert.deepEqual(await balanced.onRequest({ kind: 'write', path: '/etc/hosts' }), { kind: 'reject' });
+  assert.deepEqual(await balanced.onRequest({ kind: 'shell', fullCommandText: 'uname -s', requestSandboxBypass: true }), { kind: 'reject' });
+  assert.equal(balancedPrompts.length, 3);
+});
+
+test('freehand harness uses replace prompt, minimal toolset, effort and memory injection', () => {
+  const ui = { confirm: async () => false, text() {} };
+  const fh = sessionOptions(ui, 'gemini-4-neon', {
+    harness: 'freehand',
+    effort: 'high',
+    memory: '<agentos_memory>\n- Prefer pytest\n</agentos_memory>',
+  });
+  assert.equal(fh.systemMessage.mode, 'replace');
+  assert.match(fh.systemMessage.content, /bubblewrap sandbox/);
+  assert.match(fh.systemMessage.content, /Prefer pytest/);
+  assert.deepEqual(fh.tools.availableTools.toArray(), ['builtin:bash', 'builtin:ask_user', 'builtin:skill']);
+  assert.equal(fh.inference.reasoningEffort, 'high');
+
+  const std = sessionOptions(ui, 'auto', { harness: 'standard', effort: 'auto' });
+  assert.equal(std.systemMessage.mode, 'append');
+  assert.equal(std.tools, undefined);
+  assert.equal(std.inference, undefined);
 });
 
 test('one streamed answer per turn, including multi-step tool use', async () => {

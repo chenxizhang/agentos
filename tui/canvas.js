@@ -124,6 +124,41 @@ export class Canvas {
     this.root = root;
   }
 
+  showVirtual(title, text, ext = '.diff') {
+    this.stopWeb();
+    this.stopImage();
+    this.visible = true;
+    this.follow = false;
+    this.warning = undefined;
+    this.offset = 0;
+    this.content = { path: title, ext, mtimeMs: Date.now(), text: String(text), truncated: false };
+    this.redraw();
+  }
+
+  async discoverFiles() {
+    const dirs = [this.root], files = [];
+    let remaining = 1500;
+    for (let i = 0; i < dirs.length && i < 80 && remaining > 0; i++) {
+      try {
+        const dir = await opendir(dirs[i]);
+        for await (const entry of dir) {
+          if (--remaining < 0) break;
+          const full = resolve(dirs[i], entry.name);
+          const rel = relative(this.root, full);
+          if (!allowed(rel) || entry.isSymbolicLink()) continue;
+          if (entry.isDirectory()) dirs.push(full);
+          else if (entry.isFile()) {
+            const info = await stat(full).catch(() => null);
+            if (info) files.push({ rel, mtimeMs: info.mtimeMs });
+          }
+        }
+      } catch {}
+    }
+    this.files = files.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 100).map(f => f.rel);
+    this.redraw();
+    return this.files;
+  }
+
   close() {
     this.stopWeb();
     this.visible = false;

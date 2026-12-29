@@ -5,10 +5,17 @@ const run = promisify(execFile);
 const local = new Set(`help new clear exit quit search model models resume login logout user
   settings config footer statusline theme version copy diff pr ask tasks agent lsp instructions
   fork rewind terminal-setup diagnose subagents skills skill limits environments restart refine feedback
-  collect-debug-logs ide`.split(/\s+/));
+  collect-debug-logs ide undo permission harness effort memory update`.split(/\s+/));
 const extras = {
   help: 'Browse commands and skills',
   model: 'Choose the model for this workspace',
+  effort: 'Set model reasoning effort (auto, low, medium, high, xhigh)',
+  harness: 'Switch between FreeHand minimal and Standard agent harness',
+  permission: 'Choose Safe, Balanced, or YOLO permission mode',
+  undo: 'Restore workspace files from an automatic checkpoint',
+  memory: 'View, add, search, or forget persistent AgentOS memory',
+  tasks: 'View and manage SDK background tasks and systemd user timers',
+  update: 'Check, apply, or roll back user-scoped AgentOS runtime updates',
   new: 'Start a fresh conversation',
   resume: 'Pick a previous workspace session',
   skills: 'Browse installed skills',
@@ -95,7 +102,9 @@ export async function refreshStatus(session, terminal) {
     session.rpc.mode.get(), session.rpc.permissions.getMode(), session.rpc.sandbox.getState(),
   ]);
   terminal.mode = mode;
-  terminal.permission = permission.mode === 'allow-all' ? 'YOLO' : permission.mode;
+  if (!terminal.prefs?.permission) {
+    terminal.permission = permission.mode === 'allow-all' ? 'YOLO' : permission.mode;
+  }
   terminal.sandbox = sandbox.config?.enabled && !sandbox.disabledForSession ? 'Sandbox' : 'No sandbox';
 }
 

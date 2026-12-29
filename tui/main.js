@@ -1,12 +1,27 @@
 import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createClient, openSession, rememberSession, turn } from './agent.js';
+import { CheckpointStore } from './checkpoint.js';
 import { catalog, installedCatalog, invoke, parseSlash, refreshCommands, refreshStatus } from './commands.js';
 import { connectGitHub, execute, localCommand, login } from './local.js';
+import { addMemory, clearMemory, forgetMemory, loadEntries, memoryPrompt, searchMemory } from './memory.js';
 import { defaultModel, modelIntent, selectModel } from './models.js';
+import { EFFORTS, HARNESSES, PERMISSIONS, loadPrefs, savePrefs } from './prefs.js';
+import { listAllTasks, runUserTimerNow, stopUserTimer } from './tasks.js';
 import { Terminal } from './terminal.js';
 import { clean } from './render.js';
+import { checkRelease, currentVersion, rollbackOverlay } from './update.js';
 
+const exec = promisify(execFile);
+const PERMISSION_LABELS = { safe: 'Safe', balanced: 'Balanced', yolo: 'YOLO' };
 const screen = new Terminal();
+const checkpoints = new CheckpointStore(process.cwd());
+let prefs = await loadPrefs();
+screen.prefs = prefs;
+screen.theme = prefs.theme;
+screen.harness = prefs.harness;
+screen.effort = prefs.effort;
+screen.permission = PERMISSION_LABELS[prefs.permission];
 screen.model = await defaultModel();
 screen.actions = catalog({});
 let client, session, controller, firstReply, stream, runningTurn;
@@ -59,11 +74,30 @@ async function disconnect() {
 
 async function attach(resume = false) {
   const current = client;
-  const ready = await openSession(current, ui, resume, screen.model);
+  const memory = await memoryPrompt().catch(() => '');
+  const ready = await openSession(current, ui, resume, screen.model, {
+    permission: prefs.permission,
+    harness: prefs.harness,
+    effort: prefs.effort,
+    memory,
+  });
   if (current !== client || screen.closed) return;
   session = ready;
   screen.context = screen.lastUsed = undefined;
   await Promise.all([refreshStatus(ready, screen), refreshCommands(ready, screen)]);
+}
+
+async function updatePrefs(patch, reattach = false) {
+  prefs = await savePrefs({ ...prefs, ...patch });
+  screen.prefs = prefs;
+  screen.theme = prefs.theme;
+  screen.harness = prefs.harness;
+  screen.effort = prefs.effort;
+  screen.permission = PERMISSION_LABELS[prefs.permission];
+  if (reattach && session) {
+    const id = session.sessionId;
+    await switchSession(id);
+  }
 }
 
 async function warmup() {
@@ -244,8 +278,13 @@ async function sessionCommand(command) {
       return items.length ? screen.choose('Agents', items) : ui.text('No selectable agents.');
     }
     case 'tasks': {
-      const { tasks } = await rpc.tasks.list();
-      return ui.text(tasks.map(t => `${t.status}  ${t.description}`).join('\n') || 'No running tasks.');
+      const { all } = await listAllTasks(session);
+      if (!all.length) return ui.text('No running background tasks or systemd user timers.');
+      return screen.choose('Tasks & timers', all.map(t => ({
+        label: `[${t.status}] ${t.description}`,
+        detail: t.kind === 'timer' ? 'Enter to run now · /tasks stop <unit>' : 'SDK task',
+        value: t.kind === 'timer' ? `/tasks run ${t.id}` : '/tasks',
+      })));
     }
     case 'instructions':
       return ui.text((await rpc.instructions.getSources()).sources.map(s => s.sourcePath).join('\n') || 'No instruction files.');
@@ -311,12 +350,121 @@ async function handle(input, signal) {
     if (name === 'theme') {
       if (!arg) return screen.choose('Theme', ['ocean', 'amber', 'mono'].map(label => ({ label, value: `/theme ${label}` })));
       if (!['ocean', 'amber', 'mono'].includes(arg)) throw new Error('Choose a theme from /theme.');
-      screen.theme = arg;
-      return;
+      await updatePrefs({ theme: arg });
+      return ui.text(`Theme: ${arg}`);
+    }
+    if (name === 'permission') {
+      const descriptions = {
+        safe: 'Ask before every tool or shell action (inside sandbox)',
+        balanced: 'Auto-approve safe workspace actions; confirm destructive/external ones',
+        yolo: 'Auto-approve ordinary actions inside sandbox',
+      };
+      if (!arg) {
+        return screen.choose('Permission mode', PERMISSIONS.map(mode => ({
+          label: mode, detail: `${mode === prefs.permission ? 'Current · ' : ''}${descriptions[mode]}`, value: `/permission ${mode}`,
+        })));
+      }
+      if (!PERMISSIONS.includes(arg)) throw new Error(`Choose one of: ${PERMISSIONS.join(', ')}`);
+      await updatePrefs({ permission: arg }, true);
+      return ui.text(`Permission mode: ${PERMISSION_LABELS[arg]}  ·  Saved for future sessions.`);
+    }
+    if (name === 'harness') {
+      const descriptions = {
+        freehand: 'Minimal ~180-word prompt + bash/ask_user/skill (best for frontier models)',
+        standard: 'Full Copilot coding-agent system prompt and built-in tools',
+      };
+      if (!arg) {
+        return screen.choose('Agent harness', HARNESSES.map(mode => ({
+          label: mode, detail: `${mode === prefs.harness ? 'Current · ' : ''}${descriptions[mode]}`, value: `/harness ${mode}`,
+        })));
+      }
+      if (!HARNESSES.includes(arg)) throw new Error(`Choose one of: ${HARNESSES.join(', ')}`);
+      await updatePrefs({ harness: arg }, true);
+      return ui.text(`Harness: ${arg}  ·  Saved for future sessions.`);
+    }
+    if (name === 'effort') {
+      if (!arg) {
+        return screen.choose('Reasoning effort', EFFORTS.map(level => ({
+          label: level, detail: level === prefs.effort ? 'Current' : 'Model reasoning depth', value: `/effort ${level}`,
+        })));
+      }
+      if (!EFFORTS.includes(arg)) throw new Error(`Choose one of: ${EFFORTS.join(', ')}`);
+      await updatePrefs({ effort: arg }, true);
+      return ui.text(`Reasoning effort: ${arg}  ·  Saved for future sessions.`);
+    }
+    if (name === 'undo') {
+      const list = await checkpoints.list(20);
+      if (!list.length) return ui.text('No workspace checkpoints yet. Checkpoints are created automatically before each turn.');
+      if (!arg) {
+        return screen.choose('Restore workspace checkpoint', list.map(cp => ({
+          label: `${cp.shortId}  ${cp.label}`, detail: cp.time.toLocaleString(), value: `/undo ${cp.shortId}`,
+        })));
+      }
+      const match = list.find(cp => cp.id.startsWith(arg) || cp.shortId === arg);
+      if (!match) throw new Error(`Checkpoint not found: ${arg}`);
+      const plan = await checkpoints.previewRestore(match.id);
+      if (!plan.total) return ui.text(`Workspace already matches checkpoint ${match.shortId}.`);
+      const summary = [
+        plan.modified.length && `Revert: ${plan.modified.slice(0, 8).join(', ')}`,
+        plan.restore.length && `Restore deleted: ${plan.restore.slice(0, 8).join(', ')}`,
+        plan.remove.length && `Remove created: ${plan.remove.slice(0, 8).join(', ')}`,
+      ].filter(Boolean).join('\n');
+      if (!await ui.confirm(`Restore workspace to ${match.shortId} (${match.label})?\n${summary}`)) return;
+      await checkpoints.restore(match.id);
+      return ui.text(`Restored workspace to ${match.shortId} (${plan.total} file change${plan.total === 1 ? '' : 's'} reverted).`);
+    }
+    if (name === 'memory') {
+      const [sub = '', ...rest] = arg.trim().split(/\s+/);
+      const value = rest.join(' ').trim();
+      if (!sub || sub === 'list') {
+        const entries = await loadEntries();
+        if (!entries.length) return ui.text('No saved memories yet. Use /memory add <fact> to store a preference.');
+        return ui.text(entries.map((item, i) => `${i + 1}. ${item}`).join('\n'));
+      }
+      if (sub === 'canvas') {
+        const entries = await loadEntries();
+        screen.canvas.showVirtual('memory.md', entries.length ? entries.map((e, i) => `${i + 1}. ${e}`).join('\n') : 'No memories saved.', '.md');
+        return;
+      }
+      if (sub === 'add') {
+        const res = await addMemory(value);
+        if (session) await switchSession(session.sessionId);
+        return ui.text(res.added ? `Remembered (${res.entries.length} total).` : 'Already in memory.');
+      }
+      if (sub === 'search') {
+        const hits = await searchMemory(value);
+        return ui.text(hits.length ? hits.map(h => `${h.index}. ${h.text}`).join('\n') : 'No matching memories.');
+      }
+      if (sub === 'forget') {
+        const res = await forgetMemory(value);
+        if (session) await switchSession(session.sessionId);
+        return ui.text(`Removed ${res.removed.length} memory item(s). ${res.remaining} remaining.`);
+      }
+      if (sub === 'clear') {
+        if (!await ui.confirm('Clear all saved AgentOS memories?')) return;
+        await clearMemory();
+        if (session) await switchSession(session.sessionId);
+        return ui.text('All AgentOS memories cleared.');
+      }
+      throw new Error('Usage: /memory [list|canvas|add <fact>|search <query>|forget <#|query>|clear]');
+    }
+    if (name === 'update') {
+      const sub = arg.trim().toLowerCase();
+      if (sub === 'rollback') return ui.text(await rollbackOverlay());
+      const current = await currentVersion();
+      ui.status('Checking latest AgentOS release');
+      const latest = await checkRelease();
+      return ui.text(`Current runtime: ${current}\nLatest release: ${latest.tagName} (${latest.name})\n${latest.url}\nUse /update rollback to revert a user runtime overlay.`);
+    }
+    if (name === 'tasks' && arg) {
+      const [sub, unit] = arg.trim().split(/\s+/);
+      if (sub === 'stop' && unit) { await stopUserTimer(unit); return ui.text(`Stopped timer: ${unit}`); }
+      if (sub === 'run' && unit) { await runUserTimerNow(unit); return ui.text(`Started service for timer: ${unit}`); }
+      throw new Error('Usage: /tasks [run <unit.timer>|stop <unit.timer>]');
     }
     if (['settings', 'config', 'footer', 'statusline'].includes(name)) {
       if (!arg) return screen.choose('Session settings', screen.actions.filter(a =>
-        ['model', 'permissions', 'theme', 'sandbox', 'user', 'context', 'usage'].includes(a.name)));
+        ['model', 'effort', 'harness', 'permission', 'undo', 'memory', 'theme', 'sandbox', 'user', 'context', 'usage', 'update'].includes(a.name)));
       if (!arg.startsWith('model ')) throw new Error('Open /settings to see supported options.');
       input = `/${arg}`;
     }
@@ -325,10 +473,19 @@ async function handle(input, signal) {
       if (session) await refreshCommands(session, screen);
       return chooseActions(true);
     }
-    if (name === 'diff' || name === 'pr') {
-      if (arg) throw new Error(`Use /${name} without arguments, or describe the task.`);
-      return execute(name === 'diff' ? ['/usr/bin/git', '--no-pager', 'diff', '--no-ext-diff', '--no-textconv']
-        : ['/usr/local/bin/gh', 'pr', 'status'], ui, signal);
+    if (name === 'diff') {
+      if (arg && arg !== 'canvas') throw new Error('Use /diff or /diff canvas.');
+      const { stdout } = await exec('/usr/bin/git', ['--no-pager', 'diff', '--no-ext-diff', '--no-textconv'], { signal, maxBuffer: 4 * 1024 * 1024 });
+      if (!stdout.trim()) return ui.text('No unstaged changes.');
+      if (arg === 'canvas' || (screen.canvas.visible && stdout.split('\n').length > 35)) {
+        screen.canvas.showVirtual('git diff', stdout, '.diff');
+        return ui.activity('Opened git diff in Canvas.');
+      }
+      return screen.add('agent', `\`\`\`diff\n${stdout.trimEnd()}\n\`\`\``);
+    }
+    if (name === 'pr') {
+      if (arg) throw new Error('Use /pr without arguments, or describe the task.');
+      return execute(['/usr/local/bin/gh', 'pr', 'status'], ui, signal);
     }
     if (['doctor', 'diagnose'].includes(name)) input = 'check my environment';
     if (name === 'workspace') input = 'open workspace';
@@ -377,6 +534,7 @@ async function handle(input, signal) {
     if (!prompt) return;
   }
   await rememberSession(session);
+  await checkpoints.snapshot(typeof prompt === 'string' ? prompt : prompt.displayPrompt || 'Before turn').catch(() => {});
   runningTurn = true;
   try {
     screen.lastUsed = await turn(session, prompt, ui);

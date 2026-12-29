@@ -3,6 +3,7 @@ import { stdin, stdout } from 'node:process';
 import { clean, frame } from './render.js';
 import { Canvas } from './canvas.js';
 import { Graphics, paintFrame, probe } from './graphics.js';
+import { normalizeWindowsPaths } from './paths.js';
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const spinner = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
@@ -61,8 +62,29 @@ export class Terminal {
     this.restore();
   }
 
+  get atQuery() {
+    if (this.asking || this.busy || this.menu) return;
+    const before = this.draft.slice(0, this.caret);
+    const match = before.match(/(?:^|\s)@([^\s]*)$/);
+    if (!match) return;
+    return { start: this.caret - match[1].length - 1, query: match[1] };
+  }
+
   get picker() {
     if (this.asking || this.busy) return;
+    const at = this.atQuery;
+    if (at) {
+      if (!this.canvas.files.length && !this.discovering) {
+        this.discovering = true;
+        this.canvas.discoverFiles().finally(() => { this.discovering = false; });
+      }
+      const q = at.query.toLowerCase();
+      const items = this.canvas.files
+        .filter(file => !q || file.toLowerCase().includes(q))
+        .map(file => ({ label: `@${file}`, detail: 'Workspace file', value: `@${file}`, atRange: [at.start, this.caret] }));
+      const index = Math.min(this.index, Math.max(0, items.length - 1));
+      return { items, title: `Workspace files  ${items.length ? index + 1 : 0}/${items.length}`, index, isAt: true };
+    }
     const slash = !this.menu && /^\/[^\s/]*$/.test(this.draft);
     if (!slash && !this.menu) return;
     const search = this.draft.toLowerCase();
@@ -190,6 +212,12 @@ export class Terminal {
     if (this.busy || !this.receive) return;
     let input = this.draft.trim();
     const picker = this.picker;
+    if (picker?.isAt && picker.items.length) {
+      const item = picker.items[picker.index];
+      const [start, end] = item.atRange;
+      this.edit(`${item.value} `, start, end);
+      return;
+    }
     if (picker && (this.menu || this.index || input === '/')) {
       const item = picker.items[picker.index];
       if (!item) return;
@@ -271,8 +299,15 @@ export class Terminal {
     if (name === 'paste-start') { this.paste = ''; return; }
     if (this.paste !== undefined) {
       if (name !== 'paste-end') { this.paste += sequence; return; }
-      if (this.canvas.web?.focused) this.canvas.web.send({ type: 'input_insert_text', text: clean(this.paste) });
-      else if (!this.canvas.fullscreen) this.edit(clean(this.paste));
+      const raw = clean(this.paste);
+      if (this.canvas.web?.focused) this.canvas.web.send({ type: 'input_insert_text', text: raw });
+      else if (!this.canvas.fullscreen) {
+        const normalized = normalizeWindowsPaths(raw, this.canvas.root);
+        this.edit(normalized.text);
+        if (normalized.windowsDrive) {
+          this.add('meta', 'Converted Windows path to /mnt/... (sandbox denies /mnt/c,d,e; copy files into ~/workspace via "open workspace").');
+        }
+      }
       this.paste = undefined;
       return this.draw();
     }
@@ -380,8 +415,12 @@ export class Terminal {
       }
     } else if (name === 'tab' && picker?.items.length) {
       const item = picker.items[picker.index];
-      this.menu = undefined;
-      this.setDraft((item.value ?? item.label) + (item.insert ? '' : ' '));
+      if (picker.isAt && item.atRange) {
+        this.edit(`${item.value} `, item.atRange[0], item.atRange[1]);
+      } else {
+        this.menu = undefined;
+        this.setDraft((item.value ?? item.label) + (item.insert ? '' : ' '));
+      }
     } else if (name === 'enter' || (meta && name === 'return') || sequence === '\x1b[13;2u') this.edit('\n');
     else if (name === 'return') this.submit();
     else if (name === 'home' || ctrl && name === 'a') this.caret = row.lastIndexOf('\n') + 1;

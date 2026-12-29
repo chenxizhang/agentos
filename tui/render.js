@@ -143,8 +143,10 @@ function chatFrame(state, columns, height) {
   const input = layoutInput(draft, caret, cols - 7);
   const visible = Math.min(input.rows.length, Math.max(1, Math.min(7, Math.floor(height / 4))));
   const top = Math.max(0, input.cursorY - visible + 1);
+  const modelLabel = state.effort && state.effort !== 'auto' ? `${blue(model)}${muted(`·${state.effort}`)}` : blue(model);
+  const harnessLabel = state.harness ? `${purple(state.harness === 'freehand' ? 'FreeHand' : 'Standard')}  ` : '';
   const header = between(` ${cyan('◆')} ${bold('AgentOS')}  ${muted(cols >= 60 ? '~/workspace' : '')}`,
-    `${blue(model)}   ${mint(state.sandbox)}  ${gold(state.permission)} `, cols);
+    `${modelLabel}   ${harnessLabel}${mint(state.sandbox)}  ${gold(state.permission)} `, cols);
   const lines = [header, edge('─'.repeat(cols))];
   const room = Math.max(1, height - visible - 6);
   const options = picker && room >= 4 ? pickerRows(picker, cols, Math.min(room, 9)) : [];

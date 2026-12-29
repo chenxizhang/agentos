@@ -101,6 +101,15 @@ opens the palette without needing to remember a command.
 | Input | Result |
 | --- | --- |
 | `/model` | Search the live model catalog and select a model |
+| `/effort` | Set model reasoning effort (`auto`, `low`, `medium`, `high`, `xhigh`) |
+| `/harness` | Switch between `freehand` (minimal prompt + `bash`/`ask_user`/`skill`) and `standard` |
+| `/permission` | Switch between `safe`, `balanced` (default), and `yolo` inside the bubblewrap sandbox |
+| `/undo` | Restore workspace files from an automatic pre-turn checkpoint |
+| `/memory` | View, add, search, or forget persistent AgentOS memory (`~/.config/agentos/memory.md`) |
+| `/tasks` | View and manage SDK background tasks and `systemd --user` timers |
+| `/diff`, `/diff canvas` | Show colorized unstaged git diff inline or in Canvas |
+| `/update` | Check latest release or roll back a user-scoped runtime overlay |
+| `@file` | Fuzzy-autocomplete workspace files inline in the prompt |
 | `/skills` | Discover skills; `/agentos-workspace <task>` invokes one |
 | `/resume` | Pick a local session from the workspace and restore its timeline |
 | `/usage`, `/context`, `/tasks` | View usage, context or background work |
