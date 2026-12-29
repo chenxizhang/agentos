@@ -1,6 +1,6 @@
 # AgentOS for WSL
 
-An agent-first **Ubuntu 26.04.1 LTS** workspace for Windows 11 (WSL 2 x64), powered by the GitHub Copilot SDK. Open it and describe what you want—with built-in `bubblewrap` sandboxing, automatic `/undo` checkpoints, live Canvas preview, and one-command self-updates.
+An agent-first **Ubuntu 26.04.1 LTS** workspace for Windows (WSL x64), powered by the GitHub Copilot SDK. Open it and describe what you want—with built-in `bubblewrap` sandboxing, automatic `/undo` checkpoints, live Canvas preview, and one-command self-updates.
 
 > **Preview notice:** AgentOS is a personal preview, not an official Ubuntu, Microsoft, or GitHub product.
 
@@ -13,20 +13,32 @@ An agent-first **Ubuntu 26.04.1 LTS** workspace for Windows 11 (WSL 2 x64), powe
 
 Both editions include the same AgentOS terminal UI, Copilot CLI, GitHub CLI (`gh`), `bubblewrap` sandbox, Node.js, Git, Python `venv`, `systemd` user timers, and `agent-browser`.
 
-## Quick start (3 steps)
+## Quick start (brand-new Windows PC)
 
-**Requirements:** Windows 11 with WSL 2 (2.4.4+), Windows Edge, and a GitHub account with Copilot access.
+**Requirements:** Windows 10/11 (x64) with WSL (2.4.4+), Windows Edge, and a GitHub account with Copilot access.
 
-1. **Download & verify:** Get `agentos-core-amd64.wsl` (or `agentos-amd64.wsl`) and `checksums.txt` from [Releases](https://github.com/chenxizhang/agentos/releases). Verify the SHA-256 in PowerShell, compare it against the matching filename in `checksums.txt`, and do not install if the hashes differ:
+1. **Enable WSL (first-time setup):** On a brand-new Windows PC without WSL, open **PowerShell as Administrator** and run:
+   ```powershell
+   wsl --install --no-distribution
+   ```
+   **Restart your computer** after this finishes—Windows requires a reboot the first time WSL is enabled.
+
+   If WSL is already installed, make sure it is updated to 2.4.4+ (required for `.wsl` packages):
+   ```powershell
+   wsl --update
+   ```
+2. **Download & verify:** Get `agentos-core-amd64.wsl` (or `agentos-amd64.wsl`) and `checksums.txt` from [Releases](https://github.com/chenxizhang/agentos/releases). Verify the SHA-256 in PowerShell, compare it against the matching filename in `checksums.txt`, and do not install if the hashes differ:
    ```powershell
    Get-FileHash .\agentos-core-amd64.wsl
    ```
-2. **Install:** Double-click the `.wsl` file, or run:
+3. **Install & launch:** Double-click the `.wsl` file, or run in PowerShell:
    ```powershell
    wsl --install --from-file .\agentos-core-amd64.wsl
    ```
-3. **Launch & chat:** Open **AgentOS-Core** (or **AgentOS**) from Windows Terminal or Start. Sign in via Edge when prompted, then type any request in any language—for example:
+   AgentOS sets up the `agent` account automatically and launches directly into the AgentOS terminal UI. Sign in via Edge when prompted, then type any request in any language—for example:
    > *Create a sample expense CSV, summarize it by category, verify the totals, and preview the report.*
+
+   To open AgentOS again later, launch **AgentOS-Core** (or **AgentOS**) from Windows Terminal or Start, or run `wsl -d AgentOS-Core`.
 
 Your files persist in `\\wsl.localhost\AgentOS-Core\home\agent\workspace` (or `AgentOS` for Full).
 
@@ -39,14 +51,14 @@ Press `/` or `F1` / `Ctrl+P` to open the command palette at any time.
 | `/model` | Search and switch the active Copilot model |
 | `/effort` | Set reasoning effort (`auto`, `low`, `medium`, `high`, `xhigh`) |
 | `/harness` | Switch between `freehand` (default minimal harness) and `standard` |
-| `/permission` | Switch sandbox permission mode: `safe`, `balanced` (default), or `yolo` |
+| `/permission` | Switch sandbox permission mode: `safe`, `balanced`, or `yolo` (default) |
 | `/undo` | Preview and restore workspace files from automatic pre-turn checkpoints |
 | `/memory` | View, add, search, or forget persistent preferences (`~/.config/agentos/memory.md`) |
 | `/tasks` | View and manage SDK background tasks and `systemd --user` timers |
 | `/diff`, `/diff canvas` | View colorized unstaged `git diff` inline or in Canvas |
 | `/update` | Check the latest release and Copilot SDK version, `/update apply` the verified runtime (including its tested SDK), or `/update rollback` |
 | `@file` | Fuzzy-autocomplete workspace files directly in the prompt |
-| `/canvas`, `F8` | Toggle live split-pane preview (Markdown, code, images, HTML) |
+| `/canvas`, `F8` | Toggle live split-pane preview (Markdown, code, images, scrollable HTML) |
 | `/interact`, `F4` | Run interactive local HTML preview in Canvas (`F5` reload, `F10` fullscreen) |
 | `/resume`, `/copy` | Restore a previous session / copy the last answer as Markdown |
 | `Ctrl+C` / `Ctrl+D` | Cancel active turn or clear input / exit on empty prompt |

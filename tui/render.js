@@ -1,3 +1,5 @@
+import { homedir } from 'node:os';
+import { resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import width from 'string-width';
 import wrap from 'wrap-ansi';
@@ -22,6 +24,43 @@ function fit(line, columns) {
 function between(left, right, cols) {
   const gap = cols - width(left) - width(right);
   return gap > 0 ? left + ' '.repeat(gap) + right : fit(left, cols);
+}
+
+export function formatCwd(dir = process.cwd(), home = homedir()) {
+  const abs = resolve(dir || process.cwd());
+  const normalizedHome = resolve(home);
+  if (abs === normalizedHome) return '~';
+  return abs.startsWith(`${normalizedHome}/`) ? `~${abs.slice(normalizedHome.length)}` : abs;
+}
+
+function fitPath(label, maxCols) {
+  if (width(label) <= maxCols) return label;
+  if (maxCols <= 1) return '…'.slice(0, Math.max(0, maxCols));
+  const parts = [...segments.segment(label)].map(part => part.segment);
+  let tail = '';
+  let used = 1;
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const size = width(parts[i]);
+    if (used + size > maxCols) break;
+    tail = parts[i] + tail;
+    used += size;
+  }
+  return `…${tail}`;
+}
+
+export function scrollbarLayout(room, total, visible, position) {
+  if (room < 2 || total <= visible) return null;
+  const maxPos = total - visible;
+  const thumbSize = Math.max(1, Math.min(room - 1, Math.round(room * visible / total)));
+  const ratio = Math.min(1, Math.max(0, position / maxPos));
+  const thumbTop = Math.round((room - thumbSize) * ratio);
+  const cells = Array.from({ length: room }, (_, row) =>
+    row >= thumbTop && row < thumbTop + thumbSize ? cyan('┃') : edge('│'));
+  return { thumbTop, thumbSize, cells };
+}
+
+export function scrollbarTrack(room, total, visible, position) {
+  return scrollbarLayout(room, total, visible, position)?.cells ?? null;
 }
 
 function inline(line) {
@@ -145,8 +184,36 @@ function chatFrame(state, columns, height) {
   const top = Math.max(0, input.cursorY - visible + 1);
   const modelLabel = state.effort && state.effort !== 'auto' ? `${blue(model)}${muted(`·${state.effort}`)}` : blue(model);
   const harnessLabel = state.harness ? `${purple(state.harness === 'freehand' ? 'FreeHand' : 'Standard')}  ` : '';
-  const header = between(` ${cyan('◆')} ${bold('AgentOS')}  ${muted(cols >= 60 ? '~/workspace' : '')}`,
-    `${modelLabel}   ${harnessLabel}${mint(state.sandbox)}  ${gold(state.permission)} `, cols);
+  const sandboxDisabled = state.sandboxEnabled === false || /disabled|no sandbox/i.test(state.sandbox || '');
+  const sandboxText = state.sandbox || (sandboxDisabled ? 'Sandbox (disabled)' : 'Sandbox');
+  const sandboxLabel = sandboxDisabled ? red(sandboxText) : mint(sandboxText);
+  const essentialRight = `${sandboxLabel}  ${gold(state.permission)} `;
+  const rightCandidates = [
+    `${modelLabel}   ${harnessLabel}${essentialRight}`,
+    `${modelLabel}  ${essentialRight}`,
+    essentialRight,
+  ];
+  const brand = ` ${cyan('◆')} ${bold('AgentOS')}`;
+  const versionText = state.version ? ` ${muted(clean(state.version))}` : '';
+  const rightHeader = rightCandidates.find(candidate => width(brand) + 2 + width(candidate) <= cols) ?? essentialRight;
+  const leftBudget = cols - width(rightHeader) - 2;
+  let leftHeader = brand;
+  if (versionText && width(brand + versionText) <= leftBudget) {
+    leftHeader += versionText;
+  }
+  const cwdText = clean(formatCwd(state.cwd)).replaceAll('\n', ' ');
+  const cwdBudget = leftBudget - width(leftHeader) - 2;
+  if (cwdBudget >= 6) {
+    leftHeader += `  ${muted(fitPath(cwdText, cwdBudget))}`;
+  }
+  const brandRoom = cols - width(essentialRight) - 1;
+  const header = width(leftHeader) + width(rightHeader) < cols
+    ? between(leftHeader, rightHeader, cols)
+    : (width(essentialRight) <= cols
+      ? (brandRoom >= 3
+        ? between(fit(brand, brandRoom), essentialRight, cols)
+        : ' '.repeat(cols - width(essentialRight)) + essentialRight)
+      : fit(essentialRight, cols));
   const lines = [header, edge('─'.repeat(cols))];
   const room = Math.max(1, height - visible - 6);
   const options = picker && room >= 4 ? pickerRows(picker, cols, Math.min(room, 9)) : [];
@@ -205,10 +272,28 @@ function raster({ w, h }, rgba, cols, rows, ready) {
   });
 }
 
+function padRow(line, cols) {
+  const fitted = fit(line, cols);
+  return fitted + ' '.repeat(Math.max(0, cols - width(fitted)));
+}
+
+function layoutTextRows(content, cols) {
+  let body;
+  if (['.md', '.markdown'].includes(content.ext)) {
+    body = markdown(content.text, cols);
+  } else {
+    body = clean(content.text).split('\n').flatMap((line, i) =>
+      split(codeLine(line), Math.max(4, cols - 6)).map((part, j) => muted(j ? '      ' : `${String(i + 1).padStart(5)} `) + part));
+  }
+  if (content.truncated) body.push(gold('Preview limited to 64 KiB'));
+  return body;
+}
+
 function canvasRows(canvas, cols, height, view, start = 1) {
   const { content, files, follow } = canvas;
   const room = height - 4;
   canvas.cols = cols;
+  canvas.contentCols = cols;
   canvas.rows = room;
   const { web } = canvas;
   if (web) web.resize(canvas.webSize(cols, room));
@@ -220,62 +305,101 @@ function canvasRows(canvas, cols, height, view, start = 1) {
     between(fit(name, Math.max(5, cols - width(label) - 1)), muted(label), cols),
     edge('─'.repeat(cols)),
   ];
-  let body, picture;
+  let body, picture, scrollbar = null, contentCols = cols, htmlScrollPct = null;
   if (web && !web.picture) {
     body = split(clean(web.status), cols, true);
     lines[2] = gold('Local HTML · JavaScript');
   } else if (!content || content.message) {
     body = split(clean(content?.message || 'Waiting for workspace files. Use /preview path to select one.'), cols, true);
   } else if (content.image) {
-    picture = web ? web.picture : canvas.viewport(cols, room);
+    const initialMetrics = !web && content.html ? canvas.htmlMetrics(cols, room) : null;
+    const htmlScrollable = Boolean(initialMetrics && initialMetrics.maxTop > 0 && cols >= 8 && room >= 2);
+    contentCols = htmlScrollable ? cols - 1 : cols;
+    canvas.contentCols = contentCols;
+    const metrics = !web && content.html ? canvas.htmlMetrics(contentCols, room) : null;
+    if (htmlScrollable && metrics?.maxTop > 0) {
+      scrollbar = scrollbarLayout(room, metrics.height, metrics.cropH, Math.round(metrics.maxTop * canvas.scrollY));
+      htmlScrollPct = `${Math.round(canvas.scrollY * 100)}%`;
+    }
+    const track = scrollbar?.cells ?? null;
+    picture = web ? web.picture : canvas.viewport(contentCols, room);
     const imageFrame = picture.frames[canvas.frameIndex];
     if (imageFrame.sixel) {
       const w = Math.ceil(picture.w / canvas.cell.width);
       const h = Math.ceil(picture.h / canvas.cell.height);
-      if (web && (w > cols || h > room)) return [...lines, muted('Resizing…'), ...Array(room).fill('')];
-      const col = start + Math.floor((cols - w) / 2);
-      const row = 4 + Math.floor((room - h) / 2);
+      if (web && (w > contentCols || h > room)) return [...lines, muted('Resizing…'), ...Array(room).fill('')];
+      const col = start + Math.floor((contentCols - w) / 2);
+      const row = !web && content.html ? 4 : 4 + Math.floor((room - h) / 2);
       if (web) view.webArea = { x: col, y: row, width: w, height: h };
       view.graphic = {
         col, row, first: 3, last: 3 + room, data: imageFrame.sixel,
-        geometry: [row, col, start, height, cols, picture.w, picture.h].join(':'),
+        geometry: [row, col, start, height, contentCols, picture.w, picture.h].join(':'),
+        ...(track ? { right: { col: start + cols - 1, cells: track } } : {}),
       };
-      body = [];
+      body = track ? track.map(cell => ' '.repeat(contentCols) + cell) : [];
     } else {
-      if (imageFrame.cols !== cols || imageFrame.room !== room) {
-        imageFrame.rows = raster(picture, imageFrame.rgba, cols, room, web ? picture.w <= cols && picture.h <= room * 2 : canvas.picture);
-        imageFrame.cols = cols;
+      if (imageFrame.cols !== contentCols || imageFrame.room !== room) {
+        imageFrame.rows = raster(picture, imageFrame.rgba, contentCols, room, web ? picture.w <= contentCols && picture.h <= room * 2 : canvas.picture);
+        imageFrame.cols = contentCols;
         imageFrame.room = room;
       }
-      const top = Math.floor((room - imageFrame.rows.length) / 2);
-      body = Array(top).fill('').concat(imageFrame.rows);
+      const top = !web && content.html ? 0 : Math.floor((room - imageFrame.rows.length) / 2);
+      const rawRows = Array(top).fill('').concat(imageFrame.rows);
+      body = track
+        ? Array.from({ length: room }, (_, i) => padRow(rawRows[i] || '', contentCols) + track[i])
+        : rawRows;
       if (web) {
-        const w = Math.min(cols, picture.w);
-        view.webArea = { x: start + Math.floor((cols - w) / 2), y: 4 + top, width: w, height: imageFrame.rows.length };
+        const w = Math.min(contentCols, picture.w);
+        view.webArea = { x: start + Math.floor((contentCols - w) / 2), y: 4 + top, width: w, height: imageFrame.rows.length };
       }
     }
     const info = [content.html && 'HTML', imageFrame.sixel ? 'Sixel' : 'ANSI',
-      canvas.zoom === 1 ? 'Fit' : `${Math.round(canvas.zoom * 100)}%`,
+      canvas.zoom === 1 ? (content.html ? 'Fit width' : 'Fit') : `${Math.round(canvas.zoom * 100)}%`,
+      htmlScrollPct,
       picture.pages > 1 && (picture.frames.length === 1 ? 'Still' : canvas.paused ? 'Paused' : 'Playing')].filter(Boolean);
     lines[2] = web ? gold(canvas.webDirty ? 'Page changed · F5 reload' :
       web.focused ? 'JS on · Esc to chat' : 'JS on · Click to focus') : blue(info.join(' · '));
-  } else if (content.cache?.cols === cols && content.cache.room === room) {
-    body = content.cache.rows;
   } else {
-    if (['.md', '.markdown'].includes(content.ext)) {
-      body = markdown(content.text, cols);
-    } else {
-      body = clean(content.text).split('\n').flatMap((line, i) =>
-        split(codeLine(line), cols - 6).map((part, j) => muted(j ? '      ' : `${String(i + 1).padStart(5)} `) + part));
+    if (content.cache?.cols !== cols || content.cache.room !== room) {
+      let rows = layoutTextRows(content, cols);
+      let textCols = cols;
+      const scrollable = rows.length > room && cols >= 8 && room >= 2;
+      if (scrollable) {
+        textCols = cols - 1;
+        rows = layoutTextRows(content, textCols);
+      }
+      content.cache = { cols, contentCols: textCols, room, rows, scrollable };
     }
-    if (content.truncated) body.push(gold('Preview limited to 64 KiB'));
-    content.cache = { cols, room, rows: body };
+    body = content.cache.rows;
+    contentCols = content.cache.contentCols;
+    canvas.contentCols = contentCols;
+    canvas.offset = Math.min(canvas.offset, Math.max(0, body.length - room));
+    if (content.cache.scrollable) {
+      scrollbar = scrollbarLayout(room, body.length, room, canvas.offset);
+    }
   }
-  canvas.offset = Math.min(canvas.offset, Math.max(0, body.length - room));
-  lines.push(...body.slice(canvas.offset, canvas.offset + room));
+  const track = scrollbar?.cells ?? null;
+  if (scrollbar) {
+    view.canvasScrollArea = {
+      x: start + cols - 1, top: 4, bottom: 3 + room, room,
+      thumbTop: scrollbar.thumbTop, thumbSize: scrollbar.thumbSize,
+    };
+  }
+  if (!content?.image) {
+    canvas.offset = Math.min(canvas.offset, Math.max(0, body.length - room));
+    const slice = body.slice(canvas.offset, canvas.offset + room);
+    if (track) {
+      lines.push(...Array.from({ length: room }, (_, i) => padRow(slice[i] || '', contentCols) + track[i]));
+    } else {
+      lines.push(...slice);
+    }
+  } else {
+    lines.push(...body.slice(0, room));
+  }
   while (lines.length < height - 1) lines.push('');
-  const size = content?.image && `${content.image.width}×${content.image.height}`;
-  const hint = web ? 'F4 stop  F5 reload  F10 size' : content?.html ? 'F4 run JS  F10 size' :
+  const size = content?.image && (htmlScrollPct ? `${htmlScrollPct} · ${content.image.width}×${content.image.height}` : `${content.image.width}×${content.image.height}`);
+  const hint = web ? 'F4 stop  F5 reload  F10 size' :
+    content?.html ? (canvas.fullscreen ? 'Esc back  ↑↓/PgUp/Dn scroll  +/- zoom  0 fit' : 'Scroll move  F4 run JS  F10 size') :
     canvas.fullscreen ? (picture ? 'Esc back  +/- zoom  0 fit  Arrows pan  Space pause' : 'Esc back  ↑↓ scroll')
       : 'F10 expand  F7/9 files';
   lines.push(between(muted(hint), muted(canvas.warning || size || `${canvas.offset + 1}/${body.length}`), cols));

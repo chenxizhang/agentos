@@ -11,7 +11,12 @@ mkdir -p "$HOME/workspace" "$HOME/.config/agentos" "$HOME/.local/bin" "$HOME/.co
 if [[ ! -e $HOME/.copilot/settings.json ]]; then
     cp -n /etc/skel/.copilot/settings.json "$HOME/.copilot/"
 fi
-cd "$HOME/workspace"
+real_home=$(cd "$HOME" && pwd -P)
+real_pwd=$(pwd -P 2>/dev/null || printf '/')
+case "$real_pwd" in
+    "$real_home"|/|/mnt/[a-z]|/mnt/[a-z]/*) cd "$HOME/workspace" ;;
+    *) [[ -d $real_pwd && -w $real_pwd ]] || cd "$HOME/workspace" ;;
+esac
 entry=/usr/lib/agentos/tui/main.js
 overlay="$HOME/.local/share/agentos/current/main.js"
 if [[ -r $overlay ]]; then

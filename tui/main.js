@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createClient, openSession, rememberSession, turn } from './agent.js';
 import { CheckpointStore } from './checkpoint.js';
-import { catalog, installedCatalog, invoke, parseSlash, refreshCommands, refreshStatus } from './commands.js';
+import { applySandboxState, catalog, installedCatalog, invoke, parseSlash, refreshCommands, refreshStatus } from './commands.js';
 import { connectGitHub, execute, localCommand, login } from './local.js';
 import { addMemory, clearMemory, forgetMemory, loadEntries, memoryPrompt, searchMemory } from './memory.js';
 import { defaultModel, modelIntent, selectModel } from './models.js';
@@ -10,7 +10,7 @@ import { EFFORTS, HARNESSES, PERMISSIONS, loadPrefs, savePrefs } from './prefs.j
 import { listAllTasks, runUserTimerNow, stopUserTimer } from './tasks.js';
 import { Terminal } from './terminal.js';
 import { clean } from './render.js';
-import { applyUpdate, checkRelease, checkSdkVersion, currentVersion, rollbackOverlay, TUI_ASSET } from './update.js';
+import { applyUpdate, bundledVersion, checkRelease, checkSdkVersion, loadedVersion, rollbackOverlay, selectedVersion, TUI_ASSET } from './update.js';
 
 const exec = promisify(execFile);
 const PERMISSION_LABELS = { safe: 'Safe', balanced: 'Balanced', yolo: 'YOLO' };
@@ -18,13 +18,15 @@ const screen = new Terminal();
 const checkpoints = new CheckpointStore(process.cwd());
 let prefs = await loadPrefs();
 screen.prefs = prefs;
+screen.version = await loadedVersion();
+screen.cwd = process.cwd();
 screen.theme = prefs.theme;
 screen.harness = prefs.harness;
 screen.effort = prefs.effort;
 screen.permission = PERMISSION_LABELS[prefs.permission];
 screen.model = await defaultModel();
 screen.actions = catalog({});
-let client, session, controller, firstReply, stream, runningTurn;
+let client, session, controller, firstReply, stream, runningTurn, offSessionEvents;
 let pending = Promise.resolve();
 const elapsed = () => ((performance.now() - screen.started) / 1000).toFixed(1);
 const ui = {
@@ -66,7 +68,10 @@ const ui = {
 
 async function disconnect() {
   const previous = client;
-  session = client = screen.lastUsed = screen.context = undefined;
+  offSessionEvents?.();
+  offSessionEvents = undefined;
+  screen.sandboxAttachment = (screen.sandboxAttachment ?? 0) + 1;
+  session = client = screen.lastUsed = screen.context = screen.sandboxIncarnation = screen.sandboxRevision = undefined;
   screen.actions = catalog(screen.installed);
   screen.runtime = screen.skills = undefined;
   if (previous) await previous.stop();
@@ -82,7 +87,16 @@ async function attach(resume = false) {
     memory,
   });
   if (current !== client || screen.closed) return;
+  offSessionEvents?.();
+  screen.sandboxAttachment = (screen.sandboxAttachment ?? 0) + 1;
   session = ready;
+  screen.sandboxIncarnation = undefined;
+  screen.sandboxRevision = undefined;
+  offSessionEvents = typeof ready.on === 'function'
+    ? ready.on(event => {
+      if (event.type === 'session.sandbox_state_changed') applySandboxState(screen, event.data);
+    })
+    : undefined;
   screen.context = screen.lastUsed = undefined;
   await Promise.all([refreshStatus(ready, screen), refreshCommands(ready, screen)]);
 }
@@ -346,7 +360,10 @@ async function handle(input, signal) {
     if (name === 'copy') return copyReply();
     if (name === 'feedback') return ui.text('Report AgentOS issues privately: https://github.com/arechen_microsoft/agentos/issues/new');
     if (name === 'terminal-setup') return ui.text('Alt+Enter or Ctrl+J inserts a newline. Bracketed paste is enabled.');
-    if (name === 'version') return execute(['/usr/local/bin/copilot', '--version'], ui, signal);
+    if (name === 'version') {
+      ui.text(`AgentOS ${screen.version}`);
+      return execute(['/usr/local/bin/copilot', '--version'], ui, signal);
+    }
     if (name === 'theme') {
       if (!arg) return screen.choose('Theme', ['ocean', 'amber', 'mono'].map(label => ({ label, value: `/theme ${label}` })));
       if (!['ocean', 'amber', 'mono'].includes(arg)) throw new Error('Choose a theme from /theme.');
@@ -458,12 +475,17 @@ async function handle(input, signal) {
         return ui.text(`Installed ${res.tagName} (${res.name})\nCopilot SDK: ${res.sdkVersion || 'unknown'}\nSHA-256: ${res.sha256.slice(0, 16)}…\nRestart AgentOS to run the updated runtime. Use /update rollback to revert.`);
       }
       if (cmd && cmd !== 'check') throw new Error('Usage: /update [check|apply [tag]|rollback]');
-      const current = await currentVersion();
+      const selected = await selectedVersion();
+      const bundled = await bundledVersion();
+      const nextRuntime = selected === 'bundled' ? `${bundled} (bundled)` : selected;
+      const runningLine = selected === 'bundled' && screen.version === bundled
+        ? `Current runtime: ${nextRuntime}`
+        : `Running runtime: ${screen.version}\nSelected for next restart: ${nextRuntime}`;
       ui.status('Checking latest AgentOS release');
       const [latest, sdk] = await Promise.all([checkRelease(), checkSdkVersion()]);
       const hasTui = latest.assets.some(a => a.name === TUI_ASSET);
       return ui.text([
-        `Current runtime: ${current}`,
+        runningLine,
         `Latest release: ${latest.tagName} (${latest.name})`,
         `Copilot SDK: ${sdk.current || 'unknown'} (latest on npm: ${sdk.latest || 'unavailable'})`,
         'SDK updates are included with tested AgentOS releases.',
@@ -521,7 +543,8 @@ async function handle(input, signal) {
   if (/^(打开工作区|open workspace)$/i.test(input)) {
     const distro = process.env.WSL_DISTRO_NAME;
     if (!distro) throw new Error('Windows Explorer requires WSL.');
-    return execute(['/mnt/c/Windows/explorer.exe', `\\\\wsl.localhost\\${distro}\\home\\agent\\workspace`], ui, signal);
+    const target = process.cwd().replaceAll('/', '\\');
+    return execute(['/mnt/c/Windows/explorer.exe', `\\\\wsl.localhost\\${distro}${target}`], ui, signal);
   }
   const intent = input === '/model' ? { action: 'list' } : modelIntent(input);
   if (intent?.action === 'show') {

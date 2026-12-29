@@ -9,7 +9,7 @@ export const EFFORTS = ['auto', 'low', 'medium', 'high', 'xhigh'];
 export const THEMES = ['ocean', 'amber', 'mono'];
 
 export const DEFAULTS = {
-  permission: 'balanced',
+  permission: 'yolo',
   harness: 'freehand',
   effort: 'auto',
   theme: 'ocean',
@@ -18,8 +18,14 @@ export const DEFAULTS = {
 const defaultFile = () => `${homedir()}/.config/agentos/prefs.json`;
 
 export function normalizePrefs(raw = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULTS, permission: 'safe' };
+  }
+  const hasPermission = Object.hasOwn(raw, 'permission') && raw.permission !== undefined;
   return {
-    permission: PERMISSIONS.includes(raw.permission) ? raw.permission : DEFAULTS.permission,
+    permission: hasPermission
+      ? (PERMISSIONS.includes(raw.permission) ? raw.permission : 'safe')
+      : DEFAULTS.permission,
     harness: HARNESSES.includes(raw.harness) ? raw.harness : DEFAULTS.harness,
     effort: EFFORTS.includes(raw.effort) ? raw.effort : DEFAULTS.effort,
     theme: THEMES.includes(raw.theme) ? raw.theme : DEFAULTS.theme,
@@ -31,7 +37,7 @@ export async function loadPrefs(file = defaultFile()) {
     return normalizePrefs(JSON.parse(await readFile(file, 'utf8')));
   } catch (error) {
     if (error.code === 'ENOENT') return { ...DEFAULTS };
-    return { ...DEFAULTS };
+    return { ...DEFAULTS, permission: 'safe' };
   }
 }
 

@@ -7,8 +7,8 @@
 | `tui/` | Zero-build Node.js ESM terminal UI backed by `@microsoft/copilot-sdk` |
 | `rootfs/` | Files overlaid onto the Ubuntu 26.04.1 LTS WSL rootfs (`/usr/local/bin/agentos`, `/etc/skel/.copilot/settings.json`, skills, OOBE) |
 | `build/` | Docker multi-stage build (`dockerfile`), SHA-256 pinned inputs (`artifacts`, `core-artifacts`), `build.sh`, and `pack-tui.sh` |
-| `tests/` | Node unit/Canvas tests (`*.test.js`), container launcher check (`launcher.sh`), and real WSL 2 end-to-end verification (`wsl.sh`) |
-| `.github/workflows/` | Cloud CI (`ci.yml`), automated Core/Full/TUI release (`release.yml`), and Copilot Cloud Agent setup (`copilot-setup-steps.yml`) |
+| `tests/` | Node unit/Canvas tests (`*.test.js`), container launcher check (`launcher.sh`), and real WSL end-to-end verification (`wsl.sh`) |
+| `.github/workflows/` | Cloud CI (`ci.yml`), Copilot draft PR promotion (`agent-pr-autopilot.yml`), trusted review gate (`copilot-review-gate.yml`), automated Core/Full/TUI release (`release.yml`), and Copilot Cloud Agent setup (`copilot-setup-steps.yml`) |
 
 ### Security & runtime design
 
@@ -17,6 +17,12 @@
 - **No sudo in guest:** WSL OOBE creates UID 1000 (`agent`) with no sudo grant.
 - **User-scoped overlay updates:** `/usr/local/bin/agentos` runs `~/.local/share/agentos/current/main.js` when present, falling back to `/usr/lib/agentos/tui/main.js`. `tui/update.js` verifies SHA-256 against `checksums.txt` before atomically swapping symlinks. Release overlays include the lockfile-pinned dependencies, including the Copilot SDK; update and test the SDK pin when preparing releases.
 - **Canvas preview limits:** Bounded to 80 directories, 1,500 entries, and 100 recent files; text/code up to 64 KiB; images up to 12 MiB / 16 MP; interactive HTML runs in a sandboxed loopback iframe without network access.
+
+### PR automation limitations
+
+The autopilot uses `GITHUB_TOKEN`. Its promotion does not trigger the `ready_for_review` CI event, and its auto-merge may not trigger the push CI workflow on `main`. The review gate also reconciles on a schedule; an untargeted autopilot handoff does not poll pending reviews. PRs changing `.github/workflows/ci.yml` are not automatically promoted and require separate review.
+
+Manually converting a Copilot PR back to draft permanently opts it out of autopilot promotion, while a `github-actions` rollback after a transient auto-merge setup failure can still be retried.
 
 ## Local build and verification
 
@@ -45,7 +51,7 @@ bash build/build.sh full
 docker run --rm --network none -v "$PWD/tests:/tests:ro" agentos-core:local bash /tests/launcher.sh
 docker run --rm --network none -v "$PWD/tests:/tests:ro" agentos:local bash /tests/launcher.sh
 
-# Real WSL 2 end-to-end checks (run from WSL with Windows interop enabled)
+# Real WSL end-to-end checks (run from WSL with Windows interop enabled)
 bash tests/wsl.sh core --browser
 bash tests/wsl.sh --browser
 ```

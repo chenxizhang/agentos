@@ -1,5 +1,6 @@
 {
   "name": "agentos-tui",
+  "version": "1.0.0-preview.12",
   "private": true,
   "type": "module",
   "dependencies": {
