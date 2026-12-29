@@ -121,7 +121,7 @@ jobs:
             );
           }
 
-          async function getTrustedAgentRuns(prNumber, headBranch) {
+          async function getTrustedAgentRuns(prNumber, headBranch, expectedSha) {
             const runs = [];
             for (let page = 1; page <= 10; page++) {
               const payload = await apiGet(
@@ -135,6 +135,7 @@ jobs:
                   run.actor?.id === COPILOT_AGENT_ACTOR_ID &&
                   run.actor?.login === "Copilot" &&
                   run.head_branch === headBranch &&
+                  run.head_sha === expectedSha &&
                   run.head_repository?.full_name?.toLowerCase() === repoFullName &&
                   (run.pull_requests || []).some((pr) => pr.number === prNumber)
                 ) {
@@ -165,17 +166,21 @@ jobs:
                 );
                 if (
                   details.origin !== "https://github.com" ||
-                  !match || match[1] !== owner || match[2] !== repo ||
-                  match[4] !== String(check.id)
+                  !match || match[1] !== owner || match[2] !== repo
                 ) continue;
                 let workflow;
+                let job;
                 try {
                   workflow = await apiGet(`/repos/${owner}/${repo}/actions/runs/${match[3]}`);
+                  job = await apiGet(`/repos/${owner}/${repo}/actions/jobs/${match[4]}`);
                 } catch (error) {
                   if (error.status === 404) continue;
                   throw error;
                 }
                 if (
+                  String(job.run_id) === match[3] &&
+                  job.head_sha === headSha &&
+                  job.check_run_url === `${apiBase}/repos/${owner}/${repo}/check-runs/${check.id}` &&
                   workflow.head_sha === headSha &&
                   workflow.check_suite_id === check.check_suite?.id &&
                   validateWorkflow(workflow)
@@ -320,7 +325,7 @@ jobs:
                 return false;
               }
 
-              const agentRuns = await getTrustedAgentRuns(pull.number, pull.head.ref);
+              const agentRuns = await getTrustedAgentRuns(pull.number, pull.head.ref, expectedSha);
               if (agentRuns.length === 0) {
                 console.log(`PR #${prNumber}: no trusted Copilot cloud agent run found; leaving draft untouched.`);
                 return false;

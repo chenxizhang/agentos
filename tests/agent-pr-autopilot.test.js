@@ -40,6 +40,7 @@ function makeAgentRun(overrides = {}) {
     path: "dynamic/copilot-swe-agent/copilot",
     actor: { id: 198982749, login: "Copilot" },
     head_branch: "copilot/update-copilot-sdk-checks",
+    head_sha: headSha,
     head_repository: { full_name: "chenxizhang/agentos" },
     status: "completed",
     conclusion: "success",
@@ -54,7 +55,7 @@ function makeCheck(id, name, status = "completed", conclusion = "success", overr
     name,
     status,
     conclusion,
-    details_url: `https://github.com/chenxizhang/agentos/actions/runs/${id}/job/${id}`,
+    details_url: `https://github.com/chenxizhang/agentos/actions/runs/${id}/job/${id + 1000}`,
     check_suite: { id },
     ...overrides,
   };
@@ -68,7 +69,9 @@ function harness({
   ciChecks = [makeCheck(10, "test")],
   reviewerChecks = [makeCheck(20, "copilot-pull-request-reviewer")],
   workflowRuns = {},
+  workflowJobs = {},
   notFoundRuns = [],
+  notFoundJobs = [],
   convertedToDraft = false,
   ciDefinitionChanged = false,
   ciDefinitionMissing = false,
@@ -157,6 +160,16 @@ function harness({
           ? agentRunSequence[Math.min(agentFetches++, agentRunSequence.length - 1)]
           : agentRuns;
         body = { workflow_runs: runs };
+      } else if (/\/actions\/jobs\/\d+$/.test(path)) {
+        const id = Number(path.split("/").at(-1));
+        if (notFoundJobs.includes(id)) {
+          return { ok: false, status: 404, async text() { return "Not Found"; } };
+        }
+        body = workflowJobs[id] || {
+          run_id: id - 1000,
+          head_sha: headSha,
+          check_run_url: `https://api.github.com/repos/chenxizhang/agentos/check-runs/${id - 1000}`,
+        };
       } else if (/\/actions\/runs\/\d+$/.test(path)) {
         const id = Number(path.split("/").at(-1));
         if (notFoundRuns.includes(id)) {
@@ -222,6 +235,56 @@ test("ignores manual human draft PRs without a trusted Copilot cloud agent run",
   await h.run();
   assert.deepEqual(h.readyCalls, []);
   assert.deepEqual(h.autoMergeCalls, []);
+});
+
+test("requires trusted agent provenance on the expected SHA, not an older branch commit", async () => {
+  for (const head_sha of ["b".repeat(40), undefined]) {
+    const h = harness({ agentRuns: [makeAgentRun({ head_sha })] });
+    await h.run();
+    assert.deepEqual(h.readyCalls, []);
+    assert.deepEqual(h.autoMergeCalls, []);
+  }
+
+  const h = harness({
+    agentRuns: [
+      makeAgentRun({ id: 501, head_sha: "b".repeat(40), status: "in_progress", conclusion: null }),
+      makeAgentRun(),
+    ],
+  });
+  await h.run();
+  assert.equal(h.readyCalls.length, 1);
+  assert.equal(h.sleeps(), 0);
+});
+
+test("validates the job/check association without equating their identifiers", async () => {
+  const h = harness();
+  await h.run();
+  assert.equal(h.readyCalls.length, 1);
+
+  for (const overrides of [
+    { run_id: 99 },
+    { head_sha: "b".repeat(40) },
+    { check_run_url: "https://api.github.com/repos/chenxizhang/agentos/check-runs/99" },
+    { check_run_url: "https://api.github.com/repos/other/agentos/check-runs/10" },
+    { check_run_url: "https://example.com/repos/chenxizhang/agentos/check-runs/10" },
+  ]) {
+    const rejected = harness({
+      workflowJobs: {
+        1010: {
+          run_id: 10,
+          head_sha: headSha,
+          check_run_url: "https://api.github.com/repos/chenxizhang/agentos/check-runs/10",
+          ...overrides,
+        },
+      },
+    });
+    await rejected.run();
+    assert.deepEqual(rejected.readyCalls, []);
+  }
+
+  const missing = harness({ notFoundJobs: [1010] });
+  await missing.run();
+  assert.deepEqual(missing.readyCalls, []);
 });
 
 test("rejects spoofed agent runs, failed agent runs, fork PRs, bot authors, WIP titles, empty PRs, and converted drafts", async () => {
