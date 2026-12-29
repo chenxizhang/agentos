@@ -271,7 +271,7 @@ jobs:
               await graphqlRequest(mutation, { pullRequestId, expectedHeadOid });
             } catch (error) {
               const msg = error.message || "";
-              if (/already enabled|clean status/i.test(msg)) {
+              if (/already enabled/i.test(msg)) {
                 console.log(`Auto-merge skipped for ${pullRequestId}: ${msg}`);
                 return;
               }

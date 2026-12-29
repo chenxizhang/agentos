@@ -336,6 +336,13 @@ test("handles idempotent auto-merge already enabled response", async () => {
   assert.equal(h.autoMergeCalls.length, 1);
 });
 
+test("reports clean status as an auto-merge setup failure", async () => {
+  const h = harness({ autoMergeError: "Pull request is in clean status" });
+  await assert.rejects(h.run(), /exit 1/);
+  assert.equal(h.readyCalls.length, 1);
+  assert.equal(h.autoMergeCalls.length, 1);
+});
+
 test("workflow stays trusted, avoids checkout, and enforces squash auto-merge with expectedHeadOid", () => {
   assert.match(workflow, /workflow_run:/);
   assert.match(workflow, /schedule:\n\s+- cron: "\*\/15 \* \* \* \*"/);
