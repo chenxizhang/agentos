@@ -12,7 +12,7 @@ import { normalizeWindowsPaths } from '../tui/paths.js';
 import { DEFAULTS, loadPrefs, savePrefs } from '../tui/prefs.js';
 import { listAllTasks, stopUserTimer } from '../tui/tasks.js';
 import { Terminal } from '../tui/terminal.js';
-import { currentVersion, installOverlayFromTarball, parseChecksums, rollbackOverlay, verifySha256 } from '../tui/update.js';
+import { applyUpdate, currentVersion, installOverlayFromTarball, parseChecksums, rollbackOverlay, verifySha256 } from '../tui/update.js';
 
 const exec = promisify(execFile);
 
@@ -139,12 +139,54 @@ test('update verifies SHA-256, installs user-scoped overlay, and rolls back clea
     await assert.rejects(verifySha256(tarPath, '0'.repeat(64)), /SHA-256 mismatch/);
 
     const overlay = join(root, 'overlay');
+    const fakeModules = join(root, 'sys_node_modules');
+    await exec('/bin/mkdir', ['-p', fakeModules]);
     assert.equal(await currentVersion(overlay), 'bundled');
-    await installOverlayFromTarball('v1.0.0-preview.10', tarPath, sha, overlay);
+    await installOverlayFromTarball('v1.0.0-preview.10', tarPath, sha, overlay, undefined, fakeModules);
     assert.equal(await currentVersion(overlay), 'v1.0.0-preview.10');
 
-    const msg = await rollbackOverlay(overlay);
-    assert.match(msg, /bundled/);
+    // End-to-end applyUpdate with fetch fallback when gh fails
+    const tarBytes = await readFile(tarPath);
+    const mockFetch = async url => {
+      if (url.includes('/releases/latest')) {
+        return {
+          ok: true,
+          json: async () => ({
+            tag_name: 'v1.0.0-preview.11',
+            name: 'AgentOS Preview 11',
+            html_url: 'https://github.com/chenxizhang/agentos/releases/tag/v1.0.0-preview.11',
+            assets: [
+              { name: 'agentos-tui.tar.gz', browser_download_url: 'https://example.invalid/agentos-tui.tar.gz' },
+              { name: 'checksums.txt', browser_download_url: 'https://example.invalid/checksums.txt' },
+            ],
+          }),
+        };
+      }
+      if (url.endsWith('checksums.txt')) {
+        return { ok: true, arrayBuffer: async () => Buffer.from(`${sha}  agentos-tui.tar.gz\n`) };
+      }
+      return { ok: true, arrayBuffer: async () => tarBytes };
+    };
+    const mockExec = async (bin, args, opts) => {
+      if (bin.endsWith('gh')) throw new Error('gh not logged in');
+      return exec(bin, args, opts);
+    };
+    const applied = await applyUpdate({
+      repo: 'chenxizhang/agentos',
+      root: overlay,
+      exec: mockExec,
+      fetchFn: mockFetch,
+      systemNodeModules: fakeModules,
+    });
+    assert.equal(applied.tagName, 'v1.0.0-preview.11');
+    assert.equal(await currentVersion(overlay), 'v1.0.0-preview.11');
+
+    // First rollback returns to previous overlay (v1.0.0-preview.10), second returns to bundled
+    const msg1 = await rollbackOverlay(overlay);
+    assert.match(msg1, /v1\.0\.0-preview\.10/);
+    assert.equal(await currentVersion(overlay), 'v1.0.0-preview.10');
+    const msg2 = await rollbackOverlay(overlay);
+    assert.match(msg2, /bundled/);
     assert.equal(await currentVersion(overlay), 'bundled');
   } finally {
     await rm(root, { recursive: true, force: true });
