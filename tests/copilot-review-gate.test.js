@@ -150,9 +150,7 @@ test("missing workflow runs (404) are skipped so genuine trusted checks still pa
     notFound: [2],
   });
   const trusted = await gate.trusted();
-  if (trusted.length < 1 && trusted.length > 1) {
-    assert.fail(`Expected exactly 1 trusted check, got ${trusted.length}`);
-  }
+  assert.equal(trusted.length, 1);
   assert.equal(trusted[0].id, 1);
 });
 
