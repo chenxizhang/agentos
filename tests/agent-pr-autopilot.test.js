@@ -1,0 +1,316 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+
+const workflow = readFileSync(new URL("../.github/workflows/agent-pr-autopilot.yml", import.meta.url), "utf8");
+const script = workflow.split("node - <<'EOF'\n")[1].split("\n          EOF")[0]
+  .split("\n").map((line) => line.slice(10)).join("\n");
+const definitions = script.slice(0, script.lastIndexOf("main().catch"));
+const headSha = "a".repeat(40);
+
+function makePull(overrides = {}) {
+  return {
+    number: 16,
+    node_id: "PR_node_16",
+    state: "open",
+    draft: true,
+    title: "Include the Copilot SDK in runtime updates",
+    changed_files: 6,
+    auto_merge: null,
+    user: { login: "chenxizhang" },
+    base: {
+      ref: "main",
+      repo: { full_name: "chenxizhang/agentos", default_branch: "main" },
+    },
+    head: {
+      ref: "copilot/update-copilot-sdk-checks",
+      sha: headSha,
+      repo: { full_name: "chenxizhang/agentos" },
+    },
+    ...overrides,
+  };
+}
+
+function makeAgentRun(overrides = {}) {
+  return {
+    id: 500,
+    event: "dynamic",
+    path: "dynamic/copilot-swe-agent/copilot",
+    actor: { id: 198982749, login: "Copilot" },
+    head_branch: "copilot/update-copilot-sdk-checks",
+    head_repository: { full_name: "chenxizhang/agentos" },
+    status: "completed",
+    conclusion: "success",
+    pull_requests: [{ number: 16 }],
+    ...overrides,
+  };
+}
+
+function makeCheck(id, name, status = "completed", conclusion = "success", overrides = {}) {
+  return {
+    id,
+    name,
+    status,
+    conclusion,
+    details_url: `https://github.com/chenxizhang/agentos/actions/runs/${id}/job/${id}`,
+    check_suite: { id },
+    ...overrides,
+  };
+}
+
+function harness({
+  pulls = [makePull()],
+  pullSequence = null,
+  agentRuns = [makeAgentRun()],
+  agentRunSequence = null,
+  ciChecks = [makeCheck(10, "test")],
+  reviewerChecks = [makeCheck(20, "copilot-pull-request-reviewer")],
+  workflowRuns = {},
+  notFoundRuns = [],
+  convertedToDraft = false,
+  targetSha = "",
+  allowSleep = false,
+  autoMergeError = null,
+} = {}) {
+  const readyCalls = [];
+  const autoMergeCalls = [];
+  const reviewRequests = [];
+  let sleeps = 0;
+  let pullFetches = 0;
+  let agentFetches = 0;
+
+  const context = vm.createContext({
+    URL,
+    Date,
+    console: { log() {}, error() {} },
+    process: {
+      env: { OWNER: "chenxizhang", REPO: "agentos", TARGET_SHA: targetSha },
+      exit(code) { throw new Error(`exit ${code}`); },
+    },
+    setTimeout(fn) {
+      if (!allowSleep) throw new Error("Unexpected sleep");
+      sleeps++;
+      fn();
+    },
+    async fetch(url, options = {}) {
+      const parsed = new URL(url);
+      const path = parsed.pathname;
+      let body;
+
+      if (path.endsWith("/graphql")) {
+        const { query, variables } = JSON.parse(options.body);
+        if (query.includes("CONVERT_TO_DRAFT_EVENT")) {
+          body = {
+            data: {
+              repository: {
+                pullRequest: {
+                  timelineItems: {
+                    nodes: convertedToDraft ? [{ __typename: "ConvertToDraftEvent" }] : [],
+                  },
+                },
+              },
+            },
+          };
+        } else if (query.includes("markPullRequestReadyForReview")) {
+          readyCalls.push(variables);
+          body = { data: { markPullRequestReadyForReview: { pullRequest: { id: variables.pullRequestId, isDraft: false } } } };
+        } else if (query.includes("enablePullRequestAutoMerge")) {
+          autoMergeCalls.push(variables);
+          if (autoMergeError) {
+            body = { errors: [{ message: autoMergeError }] };
+          } else {
+            body = {
+              data: {
+                enablePullRequestAutoMerge: {
+                  pullRequest: { id: variables.pullRequestId, autoMergeRequest: { enabledAt: "2026-12-29T10:20:00Z", mergeMethod: "SQUASH" } },
+                },
+              },
+            };
+          }
+        } else {
+          throw new Error(`Unexpected GraphQL query: ${query}`);
+        }
+      } else if (path.endsWith("/pulls")) {
+        body = pulls;
+      } else if (/\/pulls\/\d+$/.test(path)) {
+        const number = Number(path.split("/").at(-1));
+        if (pullSequence) {
+          body = pullSequence[Math.min(pullFetches++, pullSequence.length - 1)];
+        } else {
+          body = pulls.find((pull) => pull.number === number);
+        }
+      } else if (/\/pulls\/\d+\/requested_reviewers$/.test(path) && options.method === "POST") {
+        reviewRequests.push(JSON.parse(options.body));
+        body = {};
+      } else if (path.endsWith("/actions/runs")) {
+        const runs = agentRunSequence
+          ? agentRunSequence[Math.min(agentFetches++, agentRunSequence.length - 1)]
+          : agentRuns;
+        body = { workflow_runs: runs };
+      } else if (/\/actions\/runs\/\d+$/.test(path)) {
+        const id = Number(path.split("/").at(-1));
+        if (notFoundRuns.includes(id)) {
+          return { ok: false, status: 404, async text() { return "Not Found"; } };
+        }
+        if (workflowRuns[id]) {
+          body = workflowRuns[id];
+        } else if (ciChecks.some((c) => c.id === id)) {
+          body = {
+            event: "pull_request",
+            path: ".github/workflows/ci.yml",
+            head_sha: headSha,
+            check_suite_id: id,
+          };
+        } else {
+          body = {
+            event: "dynamic",
+            path: "dynamic/agents/copilot-pull-request-reviewer",
+            actor: { id: 175728472, login: "Copilot" },
+            head_sha: headSha,
+            check_suite_id: id,
+          };
+        }
+      } else if (path.includes("/commits/") && path.endsWith("/check-runs")) {
+        const name = parsed.searchParams.get("check_name");
+        body = { check_runs: name === "test" ? ciChecks : reviewerChecks };
+      } else {
+        throw new Error(`Unexpected request: ${options.method || "GET"} ${url}`);
+      }
+
+      return { ok: true, status: 200, async json() { return body; } };
+    },
+  });
+
+  vm.runInContext(definitions, context);
+  return {
+    run: () => vm.runInContext("main()", context),
+    readyCalls,
+    autoMergeCalls,
+    reviewRequests,
+    sleeps: () => sleeps,
+  };
+}
+
+test("promotes a verified completed Copilot cloud agent draft PR and enables squash auto-merge", async () => {
+  const h = harness();
+  await h.run();
+  assert.deepEqual(h.readyCalls, [{ pullRequestId: "PR_node_16" }]);
+  assert.deepEqual(h.autoMergeCalls, [{ pullRequestId: "PR_node_16", expectedHeadOid: headSha }]);
+  assert.deepEqual(h.reviewRequests, []);
+});
+
+test("requests Copilot code review when no trusted reviewer activity exists on head", async () => {
+  const h = harness({ reviewerChecks: [] });
+  await h.run();
+  assert.equal(h.readyCalls.length, 1);
+  assert.equal(h.autoMergeCalls.length, 1);
+  assert.deepEqual(h.reviewRequests, [{ reviewers: ["copilot-pull-request-reviewer[bot]"] }]);
+});
+
+test("ignores manual human draft PRs without a trusted Copilot cloud agent run", async () => {
+  const h = harness({ agentRuns: [] });
+  await h.run();
+  assert.deepEqual(h.readyCalls, []);
+  assert.deepEqual(h.autoMergeCalls, []);
+});
+
+test("rejects spoofed agent runs, failed agent runs, fork PRs, bot authors, WIP titles, empty PRs, and converted drafts", async () => {
+  const cases = [
+    { agentRuns: [makeAgentRun({ path: ".github/workflows/spoof.yml" })] },
+    { agentRuns: [makeAgentRun({ actor: { id: 123, login: "Copilot" } })] },
+    { agentRuns: [makeAgentRun({ head_repository: { full_name: "attacker/agentos" } })] },
+    { agentRuns: [makeAgentRun({ pull_requests: [{ number: 99 }] })] },
+    { agentRuns: [makeAgentRun({ conclusion: "failure" })] },
+    { pulls: [makePull({ head: { ref: "copilot/x", sha: headSha, repo: { full_name: "attacker/agentos" } } })] },
+    { pulls: [makePull({ user: { login: "openai-code-agent[bot]" } })] },
+    { pulls: [makePull({ base: { ref: "release", repo: { full_name: "chenxizhang/agentos", default_branch: "main" } } })] },
+    { pulls: [makePull({ title: "[WIP] Draft work in progress" })] },
+    { pulls: [makePull({ changed_files: 0 })] },
+    { convertedToDraft: true },
+  ];
+
+  for (const options of cases) {
+    const h = harness(options);
+    await h.run();
+    assert.deepEqual(h.readyCalls, []);
+    assert.deepEqual(h.autoMergeCalls, []);
+  }
+});
+
+test("requires a trusted passing CI test check and skips missing 404 workflow runs", async () => {
+  const spoofed = harness({
+    ciChecks: [makeCheck(11, "test")],
+    workflowRuns: {
+      11: { event: "pull_request", path: ".github/workflows/fake.yml", head_sha: headSha, check_suite_id: 11 },
+    },
+  });
+  await spoofed.run();
+  assert.deepEqual(spoofed.readyCalls, []);
+
+  const failedCi = harness({ ciChecks: [makeCheck(11, "test", "completed", "failure")] });
+  await failedCi.run();
+  assert.deepEqual(failedCi.readyCalls, []);
+
+  const with404 = harness({
+    ciChecks: [makeCheck(12, "test"), makeCheck(10, "test")],
+    notFoundRuns: [12],
+  });
+  await with404.run();
+  assert.equal(with404.readyCalls.length, 1);
+});
+
+test("polls in-progress agent runs during workflow_run and exits cleanly on sweep or newer commit", async () => {
+  const sweep = harness({
+    agentRuns: [makeAgentRun({ status: "in_progress", conclusion: null })],
+    targetSha: "",
+  });
+  await sweep.run();
+  assert.deepEqual(sweep.readyCalls, []);
+  assert.equal(sweep.sleeps(), 0);
+
+  const waitsThenPromotes = harness({
+    targetSha: headSha,
+    allowSleep: true,
+    agentRunSequence: [
+      [makeAgentRun({ status: "in_progress", conclusion: null })],
+      [makeAgentRun({ status: "completed", conclusion: "success" })],
+    ],
+  });
+  await waitsThenPromotes.run();
+  assert.equal(waitsThenPromotes.sleeps(), 1);
+  assert.equal(waitsThenPromotes.readyCalls.length, 1);
+
+  const superseded = harness({
+    targetSha: headSha,
+    allowSleep: true,
+    agentRunSequence: [
+      [makeAgentRun({ status: "in_progress", conclusion: null })],
+      [makeAgentRun({ status: "completed", conclusion: "success" })],
+    ],
+    pullSequence: [
+      makePull(),
+      makePull({ head: { ref: "copilot/update-copilot-sdk-checks", sha: "b".repeat(40), repo: { full_name: "chenxizhang/agentos" } } }),
+    ],
+  });
+  await superseded.run();
+  assert.equal(superseded.sleeps(), 1);
+  assert.deepEqual(superseded.readyCalls, []);
+});
+
+test("handles idempotent auto-merge already enabled response", async () => {
+  const h = harness({ autoMergeError: "Pull request auto merge is already enabled" });
+  await h.run();
+  assert.equal(h.readyCalls.length, 1);
+  assert.equal(h.autoMergeCalls.length, 1);
+});
+
+test("workflow stays trusted, avoids checkout, and enforces squash auto-merge with expectedHeadOid", () => {
+  assert.match(workflow, /workflow_run:/);
+  assert.match(workflow, /schedule:\n\s+- cron: "\*\/15 \* \* \* \*"/);
+  assert.match(workflow, /actions: read/);
+  assert.match(workflow, /contents: write/);
+  assert.match(workflow, /pull-requests: write/);
+  assert.match(workflow, /expectedHeadOid/);
+  assert.doesNotMatch(workflow, /uses: actions\/checkout/);
+});

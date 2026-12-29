@@ -17,16 +17,22 @@ function reviewerCheck(id, status = "completed", conclusion = "success") {
   };
 }
 
-function harness({ pulls, checks = [reviewerCheck(1)], missingReviews = [], unresolved = [],
-  untrusted = [], notFound = [], targetSha = "", provenance = {} } = {}) {
+function harness({ pulls, checks = [reviewerCheck(1)], checkSequence = null, missingReviews = [], unresolved = [],
+  untrusted = [], notFound = [], targetSha = "", pollPending = "", provenance = {}, allowSleep = false } = {}) {
   const updates = [];
   let creates = 0;
+  let sleeps = 0;
+  let checkFetches = 0;
   const context = vm.createContext({
     URL, Map, Date,
     console: { log() {}, error() {} },
-    process: { env: { OWNER: "chenxizhang", REPO: "agentos", TARGET_SHA: targetSha },
+    process: { env: { OWNER: "chenxizhang", REPO: "agentos", TARGET_SHA: targetSha, POLL_PENDING: pollPending },
       exit(code) { throw new Error(`exit ${code}`); } },
-    setTimeout() { throw new Error("A sweep must not poll"); },
+    setTimeout(fn) {
+      if (!allowSleep) throw new Error("A sweep must not poll");
+      sleeps++;
+      fn();
+    },
     async fetch(url, options = {}) {
       const parsed = new URL(url);
       const path = parsed.pathname;
@@ -58,8 +64,11 @@ function harness({ pulls, checks = [reviewerCheck(1)], missingReviews = [], unre
           head_sha: headSha, check_suite_id: id, ...provenance,
         };
       } else if (path.includes("/commits/")) {
-        body = { check_runs: parsed.searchParams.get("check_name") ===
-          "copilot-pull-request-reviewer" ? checks : [] };
+        const isReviewer = parsed.searchParams.get("check_name") === "copilot-pull-request-reviewer";
+        const currentChecks = isReviewer && checkSequence
+          ? checkSequence[Math.min(checkFetches++, checkSequence.length - 1)]
+          : checks;
+        body = { check_runs: isReviewer ? currentChecks : [] };
       } else if (options.method === "POST" && path.endsWith("/check-runs")) {
         creates++;
         body = { id: 100 };
@@ -76,7 +85,7 @@ function harness({ pulls, checks = [reviewerCheck(1)], missingReviews = [], unre
   return {
     run: () => vm.runInContext("main()", context),
     trusted: () => vm.runInContext(`getTrustedReviewerChecks("${headSha}")`, context),
-    updates, creates: () => creates,
+    updates, creates: () => creates, sleeps: () => sleeps,
   };
 }
 
@@ -102,6 +111,22 @@ test("sweeps leave delayed review records pending without polling", async () => 
   await gate.run();
   assert.equal(gate.creates(), 1);
   assert.deepEqual(gate.updates, []);
+});
+
+test("autopilot handoff polls pending reviews even without a target SHA", async () => {
+  const pulls = [{ number: 9, head: { sha: headSha }, draft: false }];
+  const gate = harness({
+    pulls,
+    pollPending: "1",
+    allowSleep: true,
+    checkSequence: [
+      [reviewerCheck(1, "in_progress", null)],
+      [reviewerCheck(1, "completed", "success")],
+    ],
+  });
+  await gate.run();
+  assert.equal(gate.sleeps(), 1);
+  assert.equal(gate.updates.at(-1).conclusion, "success");
 });
 
 test("a lookalike success cannot override a trusted pending or failed check", async () => {
@@ -156,7 +181,15 @@ test("missing workflow runs (404) are skipped so genuine trusted checks still pa
 
 test("workflow keeps the verifier trusted and grants read-only Actions access", () => {
   assert.match(workflow, /workflow_run:/);
+  assert.match(workflow, /workflows: \["CI", "Agent PR Autopilot"\]/);
   assert.match(workflow, /schedule:\n\s+- cron: "\*\/15 \* \* \* \*"/);
   assert.match(workflow, /actions: read/);
+  assert.match(workflow, /contents: read/);
+  assert.match(workflow, /pull-requests: read/);
   assert.doesNotMatch(workflow, /uses: actions\/checkout/);
+});
+
+test("CI workflow runs on ready_for_review so promoted draft PRs reconcile immediately", () => {
+  const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+  assert.match(ci, /ready_for_review/);
 });

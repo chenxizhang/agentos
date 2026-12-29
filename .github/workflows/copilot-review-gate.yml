@@ -2,7 +2,7 @@ name: Copilot Review Gate
 
 on:
   workflow_run:
-    workflows: ["CI"]
+    workflows: ["CI", "Agent PR Autopilot"]
     types: [completed]
   schedule:
     - cron: "*/15 * * * *"
@@ -19,14 +19,20 @@ permissions:
 
 jobs:
   reconcile-copilot-review-gate:
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request' }}
+    if: >-
+      ${{
+        github.event_name != 'workflow_run' ||
+        (github.event.workflow_run.path == '.github/workflows/ci.yml' && github.event.workflow_run.event == 'pull_request') ||
+        (github.event.workflow_run.path == '.github/workflows/agent-pr-autopilot.yml' && github.event.workflow_run.conclusion == 'success')
+      }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OWNER: ${{ github.repository_owner }}
       REPO: ${{ github.event.repository.name }}
-      TARGET_SHA: ${{ github.event.workflow_run.head_sha || '' }}
+      TARGET_SHA: ${{ github.event.workflow_run.path == '.github/workflows/ci.yml' && github.event.workflow_run.head_sha || '' }}
+      POLL_PENDING: ${{ github.event_name == 'workflow_run' && '1' || '' }}
     steps:
       - name: Reconcile Copilot review status
         run: |
@@ -35,6 +41,7 @@ jobs:
           const owner = process.env.OWNER;
           const repo = process.env.REPO;
           const targetSha = process.env.TARGET_SHA || null;
+          const pollPending = Boolean(targetSha || process.env.POLL_PENDING);
           const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
           const graphqlUrl = process.env.GITHUB_GRAPHQL_URL || "https://api.github.com/graphql";
 
@@ -236,9 +243,8 @@ jobs:
             };
           }
 
-          async function reconcileHead(headSha) {
+          async function reconcileHead(headSha, deadline = Date.now() + 10 * 60 * 1000) {
             const gateCheck = await createGateCheck(headSha);
-            const deadline = Date.now() + 10 * 60 * 1000;
 
             do {
               const pulls = (await getOpenPullRequests()).filter(
@@ -268,7 +274,7 @@ jobs:
                 }
               }
               console.log(`Waiting for trusted Copilot checks and reviews on ${headSha}.`);
-              if (!targetSha) return true;
+              if (!pollPending) return true;
               await sleep(15_000);
             } while (Date.now() < deadline);
 
@@ -284,15 +290,16 @@ jobs:
               if (pull.draft || (targetSha && pull.head.sha !== targetSha)) continue;
               headShas.add(pull.head.sha);
             }
+            const deadline = Date.now() + 10 * 60 * 1000;
             let failed = false;
-            for (const headSha of headShas) {
+            await Promise.all([...headShas].map(async (headSha) => {
               try {
-                if (!(await reconcileHead(headSha))) failed = true;
+                if (!(await reconcileHead(headSha, deadline))) failed = true;
               } catch (error) {
                 console.error(`${headSha}: ${error.stack || error.message}`);
                 failed = true;
               }
-            }
+            }));
             if (failed) process.exit(1);
           }
 
