@@ -8,6 +8,7 @@ const script = workflow.split("node - <<'EOF'\n")[1].split("\n          EOF")[0]
   .split("\n").map((line) => line.slice(10)).join("\n");
 const definitions = script.slice(0, script.lastIndexOf("main().catch"));
 const headSha = "a".repeat(40);
+const initialSha = "0".repeat(40);
 
 function makePull(overrides = {}) {
   return {
@@ -40,11 +41,25 @@ function makeAgentRun(overrides = {}) {
     path: "dynamic/copilot-swe-agent/copilot",
     actor: { id: 198982749, login: "Copilot" },
     head_branch: "copilot/update-copilot-sdk-checks",
-    head_sha: headSha,
+    head_sha: initialSha,
     head_repository: { full_name: "chenxizhang/agentos" },
     status: "completed",
     conclusion: "success",
-    pull_requests: [{ number: 16 }],
+    created_at: "2026-12-29T10:12:46Z",
+    updated_at: "2026-12-29T10:17:45Z",
+    pull_requests: [{ number: 16, head: { sha: headSha } }],
+    ...overrides,
+  };
+}
+
+function makeCommit(overrides = {}) {
+  return {
+    sha: headSha,
+    committer: { login: "web-flow" },
+    commit: {
+      committer: { date: "2026-12-29T10:16:21Z" },
+      verification: { verified: true, reason: "valid" },
+    },
     ...overrides,
   };
 }
@@ -66,6 +81,7 @@ function harness({
   pullSequence = null,
   agentRuns = [makeAgentRun()],
   agentRunSequence = null,
+  commits = { [headSha]: makeCommit() },
   ciChecks = [makeCheck(10, "test")],
   reviewerChecks = [makeCheck(20, "copilot-pull-request-reviewer")],
   workflowRuns = {},
@@ -73,6 +89,7 @@ function harness({
   notFoundRuns = [],
   notFoundJobs = [],
   convertedToDraft = false,
+  convertToDraftActors = null,
   ciDefinitionChanged = false,
   ciDefinitionMissing = false,
   targetSha = "",
@@ -80,6 +97,7 @@ function harness({
   autoMergeError = null,
 } = {}) {
   const readyCalls = [];
+  const draftRollbackCalls = [];
   const autoMergeCalls = [];
   const reviewRequests = [];
   let sleeps = 0;
@@ -107,13 +125,20 @@ function harness({
       if (path.endsWith("/graphql")) {
         const { query, variables } = JSON.parse(options.body);
         if (query.includes("CONVERT_TO_DRAFT_EVENT")) {
+          let nodes;
+          if (convertToDraftActors) {
+            nodes = convertToDraftActors.map((login) => ({ __typename: "ConvertToDraftEvent", actor: { login } }));
+          } else {
+            nodes = (typeof convertedToDraft === "function" ? convertedToDraft(sleeps) : convertedToDraft)
+              ? [{ __typename: "ConvertToDraftEvent", actor: { login: "chenxizhang" } }] : [];
+          }
           body = {
             data: {
               repository: {
                 pullRequest: {
                   timelineItems: {
-                    nodes: (typeof convertedToDraft === "function" ? convertedToDraft(sleeps) : convertedToDraft)
-                      ? [{ __typename: "ConvertToDraftEvent" }] : [],
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes,
                   },
                 },
               },
@@ -122,6 +147,9 @@ function harness({
         } else if (query.includes("markPullRequestReadyForReview")) {
           readyCalls.push(variables);
           body = { data: { markPullRequestReadyForReview: { pullRequest: { id: variables.pullRequestId, isDraft: false } } } };
+        } else if (query.includes("convertPullRequestToDraft")) {
+          draftRollbackCalls.push(variables);
+          body = { data: { convertPullRequestToDraft: { pullRequest: { id: variables.pullRequestId, isDraft: true } } } };
         } else if (query.includes("enablePullRequestAutoMerge")) {
           autoMergeCalls.push(variables);
           if (autoMergeError) {
@@ -196,6 +224,9 @@ function harness({
       } else if (path.includes("/commits/") && path.endsWith("/check-runs")) {
         const name = parsed.searchParams.get("check_name");
         body = { check_runs: name === "test" ? ciChecks : reviewerChecks };
+      } else if (/\/commits\/[0-9a-f]+$/.test(path)) {
+        const sha = path.split("/").at(-1);
+        body = commits[sha] || makeCommit({ sha });
       } else {
         throw new Error(`Unexpected request: ${options.method || "GET"} ${url}`);
       }
@@ -208,6 +239,7 @@ function harness({
   return {
     run: () => vm.runInContext("main()", context),
     readyCalls,
+    draftRollbackCalls,
     autoMergeCalls,
     reviewRequests,
     sleeps: () => sleeps,
@@ -237,23 +269,40 @@ test("ignores manual human draft PRs without a trusted Copilot cloud agent run",
   assert.deepEqual(h.autoMergeCalls, []);
 });
 
-test("requires trusted agent provenance on the expected SHA, not an older branch commit", async () => {
-  for (const head_sha of ["b".repeat(40), undefined]) {
-    const h = harness({ agentRuns: [makeAgentRun({ head_sha })] });
+test("requires trusted agent provenance covering the expected SHA and rejects later or unverified commits", async () => {
+  // Real Copilot runs start on the initial plan commit and produce web-flow verified commits within the run window.
+  const validInitialPlanRun = harness();
+  await validInitialPlanRun.run();
+  assert.equal(validInitialPlanRun.readyCalls.length, 1);
+
+  // Also accepts a direct head_sha match without extra commit lookup.
+  const directMatch = harness({ agentRuns: [makeAgentRun({ head_sha: headSha, pull_requests: [{ number: 16 }] })] });
+  await directMatch.run();
+  assert.equal(directMatch.readyCalls.length, 1);
+
+  // Rejects commits pushed after the agent run completed, unverified/non-web-flow commits, or unlinked PR heads.
+  for (const options of [
+    { agentRuns: [makeAgentRun({ pull_requests: [{ number: 16, head: { sha: "b".repeat(40) } }] })] },
+    { agentRuns: [makeAgentRun({ pull_requests: [{ number: 16 }] })] },
+    { commits: { [headSha]: makeCommit({ commit: { committer: { date: "2026-12-29T10:18:00Z" }, verification: { verified: true } } }) } },
+    { commits: { [headSha]: makeCommit({ committer: { login: "chenxizhang" } }) } },
+    { commits: { [headSha]: makeCommit({ commit: { committer: { date: "2026-12-29T10:16:21Z" }, verification: { verified: false } } }) } },
+  ]) {
+    const h = harness(options);
     await h.run();
     assert.deepEqual(h.readyCalls, []);
     assert.deepEqual(h.autoMergeCalls, []);
   }
 
-  const h = harness({
+  // Still waits when any trusted agent run on the PR is in progress.
+  const stillRunning = harness({
     agentRuns: [
       makeAgentRun({ id: 501, head_sha: "b".repeat(40), status: "in_progress", conclusion: null }),
       makeAgentRun(),
     ],
   });
-  await h.run();
-  assert.equal(h.readyCalls.length, 1);
-  assert.equal(h.sleeps(), 0);
+  await stillRunning.run();
+  assert.deepEqual(stillRunning.readyCalls, []);
 });
 
 test("validates the job/check association without equating their identifiers", async () => {
@@ -399,11 +448,22 @@ test("handles idempotent auto-merge already enabled response", async () => {
   assert.equal(h.autoMergeCalls.length, 1);
 });
 
-test("reports clean status as an auto-merge setup failure", async () => {
+test("rolls back to draft when auto-merge setup fails and allows retrying rollback-only drafts", async () => {
   const h = harness({ autoMergeError: "Pull request is in clean status" });
   await assert.rejects(h.run(), /exit 1/);
   assert.equal(h.readyCalls.length, 1);
   assert.equal(h.autoMergeCalls.length, 1);
+  assert.deepEqual(h.draftRollbackCalls, [{ pullRequestId: "PR_node_16" }]);
+
+  // An automated github-actions rollback does not block future promotion retries.
+  const retry = harness({ convertToDraftActors: ["github-actions"] });
+  await retry.run();
+  assert.equal(retry.readyCalls.length, 1);
+
+  // A human convert-to-draft still permanently blocks promotion.
+  const humanOptOut = harness({ convertToDraftActors: ["github-actions", "chenxizhang"] });
+  await humanOptOut.run();
+  assert.deepEqual(humanOptOut.readyCalls, []);
 });
 
 test("workflow stays trusted, avoids checkout, and enforces squash auto-merge with expectedHeadOid", () => {

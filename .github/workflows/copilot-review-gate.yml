@@ -290,16 +290,16 @@ jobs:
               headShas.add(pull.head.sha);
             }
             const deadline = Date.now() + 10 * 60 * 1000;
-            let failed = false;
+            let errored = false;
             await Promise.all([...headShas].map(async (headSha) => {
               try {
-                if (!(await reconcileHead(headSha, deadline))) failed = true;
+                await reconcileHead(headSha, deadline);
               } catch (error) {
                 console.error(`${headSha}: ${error.stack || error.message}`);
-                failed = true;
+                errored = true;
               }
             }));
-            if (failed) process.exit(1);
+            if (errored) process.exit(1);
           }
 
           main().catch((error) => {

@@ -18,7 +18,7 @@ function reviewerCheck(id, status = "completed", conclusion = "success") {
 }
 
 function harness({ pulls, checks = [reviewerCheck(1)], checkSequence = null, missingReviews = [], unresolved = [],
-  untrusted = [], notFound = [], targetSha = "", pollPending = "", provenance = {}, allowSleep = false } = {}) {
+  untrusted = [], notFound = [], targetSha = "", pollPending = "", provenance = {}, allowSleep = false, apiError = false } = {}) {
   const updates = [];
   let creates = 0;
   let sleeps = 0;
@@ -36,6 +36,9 @@ function harness({ pulls, checks = [reviewerCheck(1)], checkSequence = null, mis
     async fetch(url, options = {}) {
       const parsed = new URL(url);
       const path = parsed.pathname;
+      if (apiError && path.includes("/commits/")) {
+        return { ok: false, status: 500, async text() { return "Internal Server Error"; } };
+      }
       let body;
       if (path.endsWith("/graphql")) {
         const number = JSON.parse(options.body).variables.number;
@@ -93,7 +96,7 @@ test("shared heads aggregate every PR before publishing success", async () => {
   const pulls = [9, 10].map((number) => ({ number, head: { sha: headSha }, draft: false }));
   for (const targetSha of ["", headSha]) {
     const gate = harness({ pulls, unresolved: [10], targetSha });
-    await assert.rejects(gate.run(), /exit 1/);
+    await gate.run();
     assert.equal(gate.creates(), 1);
     assert.equal(gate.updates.at(-1).conclusion, "failure");
     assert.match(gate.updates.at(-1).output.summary, /PR #10: 1 unresolved/);
@@ -142,11 +145,10 @@ test("a lookalike success cannot override a trusted pending or failed check", as
       checks: [reviewerCheck(2), reviewerCheck(1, status, "failure")],
       untrusted: [2],
     });
+    await gate.run();
     if (status === "completed") {
-      await assert.rejects(gate.run(), /exit 1/);
       assert.equal(gate.updates.at(-1).conclusion, "failure");
     } else {
-      await gate.run();
       assert.deepEqual(gate.updates, []);
     }
   }
@@ -194,6 +196,11 @@ test("workflow keeps the verifier trusted and grants read-only Actions access", 
   assert.match(workflow, /contents: read/);
   assert.match(workflow, /pull-requests: read/);
   assert.doesNotMatch(workflow, /uses: actions\/checkout/);
+});
+
+test("unexpected API failures still exit non-zero while blocked gates report via check-runs", async () => {
+  const broken = harness({ apiError: true });
+  await assert.rejects(broken.run(), /exit 1/);
 });
 
 test("CI workflow accepts ready_for_review events", () => {
