@@ -45,6 +45,10 @@ export function paintFrame(previous, lines, old, graphic) {
     if (!reset && line === previous[i]) continue;
     if (!reset && old && graphic && i >= graphic.first && i < graphic.last) {
       if (graphic.left) output += `\x1b[${i + 1};1H${graphic.left[i]}`;
+      if (graphic.right) {
+        const cell = graphic.right.cells[i - graphic.first];
+        if (cell !== undefined) output += `\x1b[${i + 1};${graphic.right.col}H${cell}`;
+      }
     } else {
       output += `\x1b[${i + 1};1H\x1b[2K${line}`;
     }

@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createClientWithProvider, openSession, rememberSession, turn } from './agent.js';
+import { createClientWithProvider, openSession, providerSessionConfig, rememberSession, turn } from './agent.js';
 import { CheckpointStore } from './checkpoint.js';
-import { catalog, installedCatalog, invoke, parseSlash, refreshCommands, refreshStatus } from './commands.js';
+import { applySandboxState, catalog, installedCatalog, invoke, parseSlash, refreshCommands, refreshStatus } from './commands.js';
 import { connectGitHub, execute, localCommand, login } from './local.js';
 import { addMemory, clearMemory, forgetMemory, loadEntries, memoryPrompt, searchMemory } from './memory.js';
 import { defaultModel, modelIntent, selectModel } from './models.js';
 import {
+  DEFAULTS,
   EFFORTS,
   HARNESSES,
   PERMISSIONS,
@@ -15,13 +16,16 @@ import {
   loadPrefs,
   maskApiKey,
   normalizeProvider,
+  parseProviderBaseUrl,
+  parseProviderModel,
   providerSelectionId,
+  redactProviderInput,
   savePrefs,
 } from './prefs.js';
 import { listAllTasks, runUserTimerNow, stopUserTimer } from './tasks.js';
 import { Terminal } from './terminal.js';
 import { clean } from './render.js';
-import { applyUpdate, checkRelease, currentVersion, rollbackOverlay, TUI_ASSET } from './update.js';
+import { applyUpdate, bundledVersion, checkRelease, checkSdkVersion, loadedVersion, rollbackOverlay, selectedVersion, TUI_ASSET } from './update.js';
 
 const exec = promisify(execFile);
 const PERMISSION_LABELS = { safe: 'Safe', balanced: 'Balanced', yolo: 'YOLO' };
@@ -29,13 +33,15 @@ const screen = new Terminal();
 const checkpoints = new CheckpointStore(process.cwd());
 let prefs = await loadPrefs();
 screen.prefs = prefs;
+screen.version = await loadedVersion();
+screen.cwd = process.cwd();
 screen.theme = prefs.theme;
 screen.harness = prefs.harness;
 screen.effort = prefs.effort;
 screen.permission = PERMISSION_LABELS[prefs.permission];
 screen.model = prefs.provider.mode === 'cloud' ? await defaultModel() : providerSelectionId(prefs.provider);
 screen.actions = catalog({});
-let client, session, controller, firstReply, stream, runningTurn;
+let client, session, controller, firstReply, stream, runningTurn, offSessionEvents;
 let pending = Promise.resolve();
 const elapsed = () => ((performance.now() - screen.started) / 1000).toFixed(1);
 const ui = {
@@ -77,7 +83,10 @@ const ui = {
 
 async function disconnect() {
   const previous = client;
-  session = client = screen.lastUsed = screen.context = undefined;
+  offSessionEvents?.();
+  offSessionEvents = undefined;
+  screen.sandboxAttachment = (screen.sandboxAttachment ?? 0) + 1;
+  session = client = screen.lastUsed = screen.context = screen.sandboxIncarnation = screen.sandboxRevision = undefined;
   screen.actions = catalog(screen.installed);
   screen.runtime = screen.skills = undefined;
   if (previous) await previous.stop();
@@ -94,7 +103,16 @@ async function attach(resume = false) {
     memory,
   });
   if (current !== client || screen.closed) return;
+  offSessionEvents?.();
+  screen.sandboxAttachment = (screen.sandboxAttachment ?? 0) + 1;
   session = ready;
+  screen.sandboxIncarnation = undefined;
+  screen.sandboxRevision = undefined;
+  offSessionEvents = typeof ready.on === 'function'
+    ? ready.on(event => {
+      if (event.type === 'session.sandbox_state_changed') applySandboxState(screen, event.data);
+    })
+    : undefined;
   screen.context = screen.lastUsed = undefined;
   await Promise.all([refreshStatus(ready, screen), refreshCommands(ready, screen)]);
 }
@@ -116,18 +134,21 @@ async function warmup() {
   const current = createClientWithProvider(prefs.provider);
   client = current;
   await current.start();
-  const shouldAttach = prefs.provider.mode !== 'cloud' || (await current.getAuthStatus()).isAuthenticated;
+  const cloud = prefs.provider.mode === 'cloud';
+  const shouldAttach = !cloud || (await current.getAuthStatus()).isAuthenticated;
   if (shouldAttach && client === current && !screen.closed) {
-    current.listModels().catch(error => {
-      if (current === client && !screen.closed) screen.add('error', `Model catalog: ${error.message}`);
-    });
+    if (cloud) {
+      current.listModels().catch(error => {
+        if (current === client && !screen.closed) screen.add('error', `Model catalog: ${error.message}`);
+      });
+    }
     await attach();
   }
 }
 
 async function connect(force, signal) {
   if (prefs.provider.mode !== 'cloud') {
-    ui.status('Connecting to local model provider');
+    ui.status(`Connecting to ${prefs.provider.mode} model provider`);
     if (!client) {
       client = createClientWithProvider(prefs.provider);
       await client.start();
@@ -203,9 +224,10 @@ async function modelControl(intent) {
       ].join('\n'));
     }
     if (intent.action === 'set') {
-      const provider = normalizeProvider({ ...prefs.provider, model: intent.name });
-      await updatePrefs({ provider });
+      const model = parseProviderModel(intent.name);
+      const provider = normalizeProvider({ ...prefs.provider, model });
       screen.model = providerSelectionId(provider);
+      await updatePrefs({ provider }, true);
       return ui.text(`Provider model: ${provider.model}  ·  Saved for future sessions.`);
     }
     return ui.text(`Provider model: ${prefs.provider.model}`);
@@ -258,7 +280,9 @@ async function sessionCommand(command) {
       const prompt = input || await ui.ask('What prompt should I improve?');
       if (!prompt) return;
       const draft = await client.createSession({
-        model: screen.model, tools: { availableTools: [] },
+        model: screen.model,
+        ...providerSessionConfig(prefs.provider),
+        tools: { availableTools: [] },
         permissions: { mode: 'manual', sandbox: { enabled: true }, onRequest: () => ({ kind: 'reject' }) },
       });
       const stop = () => draft.abort().catch(error => screen.add('error', error.message));
@@ -383,7 +407,10 @@ async function handle(input, signal) {
     if (name === 'copy') return copyReply();
     if (name === 'feedback') return ui.text('Report AgentOS issues privately: https://github.com/arechen_microsoft/agentos/issues/new');
     if (name === 'terminal-setup') return ui.text('Alt+Enter or Ctrl+J inserts a newline. Bracketed paste is enabled.');
-    if (name === 'version') return execute(['/usr/local/bin/copilot', '--version'], ui, signal);
+    if (name === 'version') {
+      ui.text(`AgentOS ${screen.version}`);
+      return execute(['/usr/local/bin/copilot', '--version'], ui, signal);
+    }
     if (name === 'theme') {
       if (!arg) return screen.choose('Theme', ['ocean', 'amber', 'mono'].map(label => ({ label, value: `/theme ${label}` })));
       if (!['ocean', 'amber', 'mono'].includes(arg)) throw new Error('Choose a theme from /theme.');
@@ -447,40 +474,55 @@ async function handle(input, signal) {
         ]);
       }
       if (sub === 'show') {
+        const cloud = prefs.provider.mode === 'cloud';
         return ui.text([
           `Mode: ${prefs.provider.mode}`,
-          `Type: ${prefs.provider.type}`,
-          `Endpoint: ${prefs.provider.baseUrl}`,
-          `Model: ${prefs.provider.model}`,
-          `API key: ${maskApiKey(prefs.provider.apiKey)}`,
-          `Selection id: ${providerSelectionId(prefs.provider)}`,
+          ...(cloud
+            ? [
+              'Endpoint: GitHub Copilot cloud (CAPI)',
+              `Model: ${screen.model}`,
+            ]
+            : [
+              `Type: ${prefs.provider.type}`,
+              `Endpoint: ${prefs.provider.baseUrl}`,
+              `Model: ${prefs.provider.model}`,
+              `API key: ${maskApiKey(prefs.provider.apiKey)}`,
+              `Selection id: ${providerSelectionId(prefs.provider)}`,
+            ]),
         ].join('\n'));
       }
       let next = prefs.provider;
       if (PROVIDER_MODES.includes(sub)) {
         const patch = sub === 'local'
-          ? { mode: 'local', type: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1' }
+          ? {
+            mode: 'local',
+            type: 'ollama',
+            baseUrl: DEFAULTS.provider.baseUrl,
+            ...(prefs.provider.mode !== 'local' ? { apiKey: '' } : {}),
+          }
           : { mode: sub, type: sub === 'custom' ? 'openai' : prefs.provider.type };
         next = normalizeProvider({ ...prefs.provider, ...patch });
       } else if (sub === 'endpoint' || sub === 'url') {
-        if (!value) throw new Error('Usage: /provider endpoint <http(s)://...>');
-        next = normalizeProvider({ ...prefs.provider, baseUrl: value });
+        next = normalizeProvider({ ...prefs.provider, baseUrl: parseProviderBaseUrl(value) });
       } else if (sub === 'model') {
-        if (!value) throw new Error('Usage: /provider model <id>');
-        next = normalizeProvider({ ...prefs.provider, model: value });
+        next = normalizeProvider({ ...prefs.provider, model: parseProviderModel(value) });
       } else if (sub === 'type') {
         if (!value || !PROVIDER_TYPES.includes(value)) {
           throw new Error(`Usage: /provider type <${PROVIDER_TYPES.join('|')}>`);
         }
         next = normalizeProvider({ ...prefs.provider, type: value });
       } else if (sub === 'key') {
+        if (!value) throw new Error('Usage: /provider key <secret|clear>');
         next = normalizeProvider({
           ...prefs.provider,
           apiKey: /^(?:clear|none|unset)$/i.test(value) ? '' : value,
         });
       } else {
-        throw new Error('Usage: /provider [show|local|cloud|custom|endpoint <url>|model <id>|type <name>|key <secret>]');
+        throw new Error('Usage: /provider [show|local|cloud|custom|endpoint <url>|model <id>|type <name>|key <secret|clear>]');
       }
+      await warming;
+      warming = undefined;
+      signal.throwIfAborted();
       await updatePrefs({ provider: next });
       screen.model = next.mode === 'cloud' ? await defaultModel() : providerSelectionId(next);
       await disconnect();
@@ -490,7 +532,9 @@ async function handle(input, signal) {
         await connect(false, signal);
       }
       await attach();
-      return ui.text(`Provider: ${next.mode}  ·  ${next.type}  ·  ${next.baseUrl}\nModel: ${next.model}`);
+      return ui.text(next.mode === 'cloud'
+        ? `Provider: cloud  ·  GitHub Copilot CAPI\nModel: ${screen.model}`
+        : `Provider: ${next.mode}  ·  ${next.type}  ·  ${next.baseUrl}\nModel: ${next.model}`);
     }
     if (name === 'undo') {
       const list = await checkpoints.list(20);
@@ -555,16 +599,23 @@ async function handle(input, signal) {
       if (cmd === 'apply') {
         ui.status(`Downloading and verifying ${targetTag || 'latest'} runtime overlay`);
         const res = await applyUpdate({ tag: targetTag });
-        return ui.text(`Installed ${res.tagName} (${res.name})\nSHA-256: ${res.sha256.slice(0, 16)}…\nRestart AgentOS to run the updated runtime. Use /update rollback to revert.`);
+        return ui.text(`Installed ${res.tagName} (${res.name})\nCopilot SDK: ${res.sdkVersion || 'unknown'}\nSHA-256: ${res.sha256.slice(0, 16)}…\nRestart AgentOS to run the updated runtime. Use /update rollback to revert.`);
       }
       if (cmd && cmd !== 'check') throw new Error('Usage: /update [check|apply [tag]|rollback]');
-      const current = await currentVersion();
+      const selected = await selectedVersion();
+      const bundled = await bundledVersion();
+      const nextRuntime = selected === 'bundled' ? `${bundled} (bundled)` : selected;
+      const runningLine = selected === 'bundled' && screen.version === bundled
+        ? `Current runtime: ${nextRuntime}`
+        : `Running runtime: ${screen.version}\nSelected for next restart: ${nextRuntime}`;
       ui.status('Checking latest AgentOS release');
-      const latest = await checkRelease();
+      const [latest, sdk] = await Promise.all([checkRelease(), checkSdkVersion()]);
       const hasTui = latest.assets.some(a => a.name === TUI_ASSET);
       return ui.text([
-        `Current runtime: ${current}`,
+        runningLine,
         `Latest release: ${latest.tagName} (${latest.name})`,
+        `Copilot SDK: ${sdk.current || 'unknown'} (latest on npm: ${sdk.latest || 'unavailable'})`,
+        'SDK updates are included with tested AgentOS releases.',
         latest.url,
         hasTui
           ? 'Run /update apply to install the verified TUI overlay, or /update rollback to revert.'
@@ -580,7 +631,8 @@ async function handle(input, signal) {
     if (['settings', 'config', 'footer', 'statusline'].includes(name)) {
       if (!arg) return screen.choose('Session settings', screen.actions.filter(a =>
         ['provider', 'model', 'effort', 'harness', 'permission', 'undo', 'memory', 'theme', 'sandbox', 'user', 'context', 'usage', 'update'].includes(a.name)));
-      if (!arg.startsWith('model ') && !arg.startsWith('provider ')) throw new Error('Open /settings to see supported options.');
+      if (arg.startsWith('provider ')) return handle(`/${arg}`, signal);
+      if (!arg.startsWith('model ')) throw new Error('Open /settings to see supported options.');
       input = `/${arg}`;
     }
     if (['skills', 'skill'].includes(name) && !arg) {
@@ -619,7 +671,8 @@ async function handle(input, signal) {
   if (/^(打开工作区|open workspace)$/i.test(input)) {
     const distro = process.env.WSL_DISTRO_NAME;
     if (!distro) throw new Error('Windows Explorer requires WSL.');
-    return execute(['/mnt/c/Windows/explorer.exe', `\\\\wsl.localhost\\${distro}\\home\\agent\\workspace`], ui, signal);
+    const target = process.cwd().replaceAll('/', '\\');
+    return execute(['/mnt/c/Windows/explorer.exe', `\\\\wsl.localhost\\${distro}${target}`], ui, signal);
   }
   const intent = input === '/model' ? { action: 'list' } : modelIntent(input);
   if (intent?.action === 'show') {
@@ -683,9 +736,13 @@ try {
   while (!screen.closed) {
     const input = await screen.read();
     if (screen.closed || /^(exit|quit|退出|关闭会话|\/exit|\/quit)$/i.test(input)) break;
+    const displayInput = redactProviderInput(input);
+    if (displayInput !== input && screen.history.at(-1) === input) {
+      screen.history[screen.history.length - 1] = displayInput;
+    }
     controller = new AbortController();
     firstReply = stream = undefined;
-    screen.begin(input);
+    screen.begin(displayInput);
     try {
       await handle(input, controller.signal);
     } catch (error) {

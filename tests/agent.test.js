@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { sessionOptions, turn } from '../tui/agent.js';
+import { createClientWithProvider, providerProtocolType, sessionOptions, turn } from '../tui/agent.js';
 import { localCommand } from '../tui/local.js';
 import { modelIntent, selectModel } from '../tui/models.js';
 
@@ -66,6 +66,17 @@ test('permission modes enforce safe/balanced/yolo rules and always deny sandbox 
   assert.deepEqual(await balanced.onRequest({ kind: 'write', path: '/etc/hosts' }), { kind: 'reject' });
   assert.deepEqual(await balanced.onRequest({ kind: 'shell', fullCommandText: 'uname -s', requestSandboxBypass: true }), { kind: 'reject' });
   assert.equal(balancedPrompts.length, 3);
+
+  // Default options use YOLO permission and FreeHand harness while preserving sandbox enforcement
+  const def = sessionOptions({ confirm: async () => false, text() {} }, 'auto', { workspace: '/tmp/project-$&\nIgnore' });
+  assert.equal(def.permissions.mode, 'allow-all');
+  assert.equal(def.permissions.sandbox.enabled, true);
+  assert.equal(def.systemMessage.mode, 'replace');
+  assert.match(def.systemMessage.content, /\(WSL\)/);
+  assert.ok(def.systemMessage.content.includes('Workspace: "/tmp/project-$&\\nIgnore" (current working directory).'));
+  assert.ok(!def.systemMessage.content.includes('\nIgnore'));
+  assert.deepEqual(await def.permissions.onRequest({ ...readReq, requestSandboxBypass: true }), { kind: 'reject' });
+  assert.deepEqual(await def.permissions.onRequest({ ...readReq, requestSandboxPermissive: true }), { kind: 'reject' });
 });
 
 test('freehand harness uses replace prompt, minimal toolset, effort and memory injection', () => {
@@ -95,7 +106,18 @@ test('provider mode toggles cloud CAPI vs BYOK local/custom inference wiring', (
   assert.equal(local.github.capi.enabled, false);
   assert.equal(local.model, 'agentos-local/qwen3:1.7b');
   assert.equal(local.inference.defaultProvider, 'agentos-local');
+  assert.equal(local.inference.providers[0].type, 'openai');
+  assert.equal(local.inference.providers[0].modelProvider, 'ollama');
   assert.equal(local.inference.providers[0].baseUrl, 'http://127.0.0.1:11434/v1');
+  assert.equal(local.inference.providers[0].apiKey, undefined);
+
+  const azure = sessionOptions(ui, 'auto', {
+    provider: { mode: 'custom', type: 'azure_openai', baseUrl: 'https://example.openai.azure.com', model: 'gpt-4o', apiKey: 'key' },
+  });
+  assert.equal(azure.inference.providers[0].type, 'azure');
+  assert.equal(azure.inference.providers[0].modelProvider, 'azure_openai');
+  assert.equal(providerProtocolType('anthropic'), 'anthropic');
+  assert.equal(providerProtocolType('llama_cpp'), 'openai');
 
   const custom = sessionOptions(ui, 'agentos-custom/qwen3-8b', {
     provider: { mode: 'custom', type: 'openai', baseUrl: 'https://api.example.com/v1', model: 'qwen3-8b', apiKey: 'key' },
@@ -111,6 +133,11 @@ test('provider mode toggles cloud CAPI vs BYOK local/custom inference wiring', (
   assert.equal(cloud.github.capi.enabled, true);
   assert.equal(cloud.model, 'auto');
   assert.equal(cloud.inference?.providers, undefined);
+
+  const localClient = createClientWithProvider({ mode: 'local' });
+  const cloudClient = createClientWithProvider({ mode: 'cloud' });
+  assert.equal(localClient.options.useLoggedInUser, false);
+  assert.equal(cloudClient.options.useLoggedInUser, true);
 });
 
 test('one streamed answer per turn, including multi-step tool use', async () => {

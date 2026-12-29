@@ -13,7 +13,7 @@ export const PROVIDER_LOCAL_NAME = 'agentos-local';
 export const PROVIDER_CUSTOM_NAME = 'agentos-custom';
 
 export const DEFAULTS = {
-  permission: 'balanced',
+  permission: 'yolo',
   harness: 'freehand',
   effort: 'auto',
   theme: 'ocean',
@@ -29,62 +29,99 @@ export const DEFAULTS = {
 const defaultFile = () => `${homedir()}/.config/agentos/prefs.json`;
 
 export function normalizePrefs(raw = {}) {
-  const provider = normalizeProvider(raw.provider);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULTS, permission: 'safe', provider: { ...DEFAULTS.provider } };
+  }
+  const hasPermission = Object.hasOwn(raw, 'permission') && raw.permission !== undefined;
   return {
-    permission: PERMISSIONS.includes(raw.permission) ? raw.permission : DEFAULTS.permission,
+    permission: hasPermission
+      ? (PERMISSIONS.includes(raw.permission) ? raw.permission : 'safe')
+      : DEFAULTS.permission,
     harness: HARNESSES.includes(raw.harness) ? raw.harness : DEFAULTS.harness,
     effort: EFFORTS.includes(raw.effort) ? raw.effort : DEFAULTS.effort,
     theme: THEMES.includes(raw.theme) ? raw.theme : DEFAULTS.theme,
-    provider,
+    provider: normalizeProvider(raw.provider),
   };
 }
 
+export function parseProviderModel(model) {
+  if (typeof model !== 'string') throw new Error('Usage: /provider model <id>');
+  const value = model.trim();
+  if (!value || !/^[\w./:-]+$/.test(value)) {
+    throw new Error('Invalid model id. Use letters, digits, ".", "_", "/", ":", or "-".');
+  }
+  return value;
+}
+
+export function parseProviderBaseUrl(value) {
+  if (typeof value !== 'string') throw new Error('Usage: /provider endpoint <http(s)://...>');
+  const text = value.trim().replace(/\/+$/, '');
+  if (!text) throw new Error('Usage: /provider endpoint <http(s)://...>');
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new Error('Invalid endpoint URL. Expected an http:// or https:// URL.');
+  }
+  if (!['http:', 'https:'].includes(url.protocol)) {
+    throw new Error('Invalid endpoint URL. Expected an http:// or https:// URL.');
+  }
+  if (url.username || url.password) {
+    throw new Error('Endpoint URL must not embed credentials; use /provider key <secret> instead.');
+  }
+  return url.toString().replace(/\/+$/, '');
+}
+
 export function normalizeProvider(raw = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULTS.provider };
+  }
   const mode = PROVIDER_MODES.includes(raw.mode) ? raw.mode : DEFAULTS.provider.mode;
   const type = PROVIDER_TYPES.includes(raw.type) ? raw.type : (mode === 'local' ? 'ollama' : 'openai');
-  const model = normalizeModel(raw.model || DEFAULTS.provider.model);
+  let model = DEFAULTS.provider.model;
+  try {
+    if (raw.model !== undefined && raw.model !== '') model = parseProviderModel(raw.model);
+  } catch {
+    model = DEFAULTS.provider.model;
+  }
   const apiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : DEFAULTS.provider.apiKey;
-  const baseUrl = normalizeBaseUrl(raw.baseUrl || DEFAULTS.provider.baseUrl);
+  let baseUrl = DEFAULTS.provider.baseUrl;
+  try {
+    if (raw.baseUrl !== undefined && raw.baseUrl !== '') baseUrl = parseProviderBaseUrl(raw.baseUrl);
+  } catch {
+    baseUrl = DEFAULTS.provider.baseUrl;
+  }
   return { mode, type, baseUrl, model, apiKey };
 }
 
-function normalizeModel(model) {
-  if (typeof model !== 'string') return DEFAULTS.provider.model;
-  const value = model.trim();
-  return /^[\w./:-]+$/.test(value) ? value : DEFAULTS.provider.model;
-}
-
-function normalizeBaseUrl(value) {
-  if (typeof value !== 'string') return DEFAULTS.provider.baseUrl;
-  const text = value.trim().replace(/\/+$/, '');
-  if (!text) return DEFAULTS.provider.baseUrl;
-  try {
-    const url = new URL(text);
-    if (!['http:', 'https:'].includes(url.protocol)) return DEFAULTS.provider.baseUrl;
-    return url.toString().replace(/\/+$/, '');
-  } catch {
-    return DEFAULTS.provider.baseUrl;
-  }
-}
-
 export function providerSelectionId(provider = DEFAULTS.provider) {
-  if (provider.mode === 'cloud') return 'auto';
-  const name = provider.mode === 'custom' ? PROVIDER_CUSTOM_NAME : PROVIDER_LOCAL_NAME;
-  return `${name}/${provider.model}`;
+  const clean = normalizeProvider(provider);
+  if (clean.mode === 'cloud') return 'auto';
+  const name = clean.mode === 'custom' ? PROVIDER_CUSTOM_NAME : PROVIDER_LOCAL_NAME;
+  return `${name}/${clean.model}`;
 }
 
 export function maskApiKey(apiKey = '') {
   const key = typeof apiKey === 'string' ? apiKey.trim() : '';
   if (!key) return '(not set)';
-  return `${'*'.repeat(Math.max(0, key.length - 4))}${key.slice(-4)}`;
+  if (key.length <= 6) return '*'.repeat(key.length);
+  return `${'*'.repeat(key.length - 4)}${key.slice(-4)}`;
+}
+
+export function redactProviderInput(input = '') {
+  if (typeof input !== 'string') return input;
+  const match = input.match(/^(\s*\/(?:settings\s+|config\s+|footer\s+|statusline\s+)?provider\s+key\s+)(\S[\s\S]*)$/i);
+  if (!match) return input;
+  if (/^(?:clear|none|unset)\s*$/i.test(match[2].trim())) return input;
+  return `${match[1]}********`;
 }
 
 export async function loadPrefs(file = defaultFile()) {
   try {
     return normalizePrefs(JSON.parse(await readFile(file, 'utf8')));
   } catch (error) {
-    if (error.code === 'ENOENT') return { ...DEFAULTS };
-    return { ...DEFAULTS };
+    if (error.code === 'ENOENT') return { ...DEFAULTS, provider: { ...DEFAULTS.provider } };
+    return { ...DEFAULTS, permission: 'safe', provider: { ...DEFAULTS.provider } };
   }
 }
 

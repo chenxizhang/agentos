@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
 import { access, lstat, mkdir, mkdtemp, readFile, readlink, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -10,6 +11,32 @@ export const DEFAULT_REPO = 'chenxizhang/agentos';
 export const TUI_ASSET = 'agentos-tui.tar.gz';
 export const CHECKSUMS_ASSET = 'checksums.txt';
 const SYSTEM_NODE_MODULES = '/usr/lib/agentos/tui/node_modules';
+const SYSTEM_PACKAGE_JSON = '/usr/lib/agentos/tui/package.json';
+
+export async function sdkVersion(modulesDir = new URL('./node_modules/', import.meta.url)) {
+  try {
+    const file = modulesDir instanceof URL
+      ? new URL('@microsoft/copilot-sdk/package.json', modulesDir)
+      : join(modulesDir, '@microsoft', 'copilot-sdk', 'package.json');
+    return JSON.parse(await readFile(file, 'utf8')).version || '';
+  } catch {
+    return '';
+  }
+}
+
+export async function checkSdkVersion(fetchFn = globalThis.fetch) {
+  const current = await sdkVersion();
+  try {
+    const res = await fetchFn('https://registry.npmjs.org/@microsoft%2fcopilot-sdk/latest', {
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) throw new Error(`Registry lookup failed (${res.status})`);
+    const { version } = await res.json();
+    return { current, latest: typeof version === 'string' ? version : '' };
+  } catch {
+    return { current, latest: '' };
+  }
+}
 
 export function updateRepo() {
   return process.env.AGENTOS_UPDATE_REPO || DEFAULT_REPO;
@@ -34,6 +61,55 @@ export async function currentVersion(root = overlayRoot()) {
   } catch {
     return 'bundled';
   }
+}
+
+async function readPackageVersion(pkgPathOrUrl) {
+  try {
+    const pkg = JSON.parse(await readFile(pkgPathOrUrl, 'utf8'));
+    const raw = String(pkg.version || '').trim();
+    if (!raw) return null;
+    return raw.startsWith('v') ? raw : `v${raw}`;
+  } catch {
+    return null;
+  }
+}
+
+export async function loadedVersion(pkgUrl = new URL('./package.json', import.meta.url)) {
+  const fromPkg = await readPackageVersion(pkgUrl);
+  if (fromPkg) return fromPkg;
+  const parts = (pkgUrl instanceof URL ? pkgUrl.pathname : String(pkgUrl)).split('/').filter(Boolean);
+  const versionsIdx = parts.lastIndexOf('versions');
+  if (versionsIdx >= 0 && parts[versionsIdx + 1]) return parts[versionsIdx + 1];
+  return 'dev';
+}
+
+export async function bundledVersion(
+  systemPkgPath = SYSTEM_PACKAGE_JSON,
+  fallbackPkgUrl = new URL('./package.json', import.meta.url),
+) {
+  return (await readPackageVersion(systemPkgPath)) ?? (await readPackageVersion(fallbackPkgUrl)) ?? 'dev';
+}
+
+export async function appVersion(root = overlayRoot(), pkgUrl = new URL('./package.json', import.meta.url)) {
+  const active = await currentVersion(root);
+  if (active && active !== 'bundled' && active !== 'overlay') {
+    try {
+      await access(join(root, 'current', 'main.js'), constants.R_OK);
+      return active;
+    } catch {}
+  }
+  return loadedVersion(pkgUrl);
+}
+
+export async function selectedVersion(root = overlayRoot()) {
+  const selected = await currentVersion(root);
+  if (selected !== 'bundled' && selected !== 'overlay') {
+    try {
+      await access(join(root, 'current', 'main.js'), constants.R_OK);
+      return selected;
+    } catch {}
+  }
+  return 'bundled';
 }
 
 function normalizeRelease(raw) {
@@ -119,7 +195,9 @@ export async function installOverlayFromTarball(
   exec = run,
   systemNodeModules = SYSTEM_NODE_MODULES,
 ) {
-  if (!/^v?[\w.-]+$/.test(tag)) throw new Error(`Invalid release tag: ${tag}`);
+  if (!/^v?[\w.+-]+$/.test(tag) || tag === '.' || tag === '..') {
+    throw new Error(`Invalid release tag: ${tag}`);
+  }
   await verifySha256(tarballPath, expectedSha);
   const versionsDir = join(root, 'versions');
   const stageDir = join(versionsDir, `${tag}.stage-${Date.now()}`);
@@ -173,7 +251,8 @@ export async function applyUpdate(opts = {}) {
     const expectedSha = map.get(TUI_ASSET);
     if (!expectedSha) throw new Error(`${CHECKSUMS_ASSET} does not contain an entry for ${TUI_ASSET}`);
     const installedDir = await installOverlayFromTarball(release.tagName, tarball, expectedSha, root, exec, systemNodeModules);
-    return { tagName: release.tagName, name: release.name, url: release.url, installedDir, sha256: expectedSha };
+    const sdk = await sdkVersion(join(installedDir, 'node_modules'));
+    return { tagName: release.tagName, name: release.name, url: release.url, installedDir, sha256: expectedSha, sdkVersion: sdk };
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

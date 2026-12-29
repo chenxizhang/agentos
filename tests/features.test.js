@@ -1,18 +1,19 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CheckpointStore } from '../tui/checkpoint.js';
 import { addMemory, clearMemory, forgetMemory, loadEntries, memoryPrompt, searchMemory } from '../tui/memory.js';
 import { normalizeWindowsPaths } from '../tui/paths.js';
-import { DEFAULTS, loadPrefs, savePrefs } from '../tui/prefs.js';
+import { DEFAULTS, loadPrefs, maskApiKey, normalizeProvider, parseProviderBaseUrl, parseProviderModel, redactProviderInput, savePrefs } from '../tui/prefs.js';
 import { listAllTasks, stopUserTimer } from '../tui/tasks.js';
 import { Terminal } from '../tui/terminal.js';
-import { applyUpdate, currentVersion, installOverlayFromTarball, parseChecksums, rollbackOverlay, verifySha256 } from '../tui/update.js';
+import { appVersion, applyUpdate, bundledVersion, checkSdkVersion, currentVersion, installOverlayFromTarball, loadedVersion, parseChecksums, rollbackOverlay, sdkVersion, selectedVersion, verifySha256 } from '../tui/update.js';
 
 const exec = promisify(execFile);
 
@@ -47,6 +48,8 @@ test('CheckpointStore snapshots and restores modified, deleted, and newly create
 });
 
 test('prefs persist valid values and fall back to defaults on invalid entries', async () => {
+  assert.equal(DEFAULTS.permission, 'yolo');
+  assert.equal(DEFAULTS.harness, 'freehand');
   const dir = await mkdtemp(join(tmpdir(), 'agentos-prefs-'));
   const file = join(dir, 'prefs.json');
   try {
@@ -65,8 +68,23 @@ test('prefs persist valid values and fall back to defaults on invalid entries', 
       theme: 'amber',
       provider: { mode: 'custom', type: 'openai', baseUrl: 'https://api.example.com/v1', model: 'qwen3-8b', apiKey: 'secret' },
     });
-    await writeFile(file, '{"permission":"bogus","effort":"high"}');
-    assert.deepEqual(await loadPrefs(file), { ...DEFAULTS, effort: 'high' });
+    await writeFile(file, '{"permission":"bogus","effort":"high","provider":null}');
+    assert.deepEqual(await loadPrefs(file), { ...DEFAULTS, permission: 'safe', effort: 'high' });
+    await writeFile(file, '{corrupt json');
+    assert.deepEqual(await loadPrefs(file), { ...DEFAULTS, permission: 'safe' });
+
+    assert.equal(maskApiKey(''), '(not set)');
+    assert.equal(maskApiKey('test'), '****');
+    assert.equal(maskApiKey('123456'), '******');
+    assert.equal(maskApiKey('sk-secret-1234'), '**********1234');
+    assert.equal(redactProviderInput('/provider key sk-secret'), '/provider key ********');
+    assert.equal(redactProviderInput('/settings provider key sk-secret'), '/settings provider key ********');
+    assert.equal(redactProviderInput('/provider key clear'), '/provider key clear');
+    assert.equal(parseProviderBaseUrl('https://api.example.com/v1/'), 'https://api.example.com/v1');
+    assert.throws(() => parseProviderBaseUrl('ftp://example.com'), /http/);
+    assert.throws(() => parseProviderBaseUrl('https://user:pass@api.example.com/v1'), /credentials/);
+    assert.throws(() => parseProviderModel('bad model!'), /Invalid model id/);
+    assert.deepEqual(normalizeProvider(null), DEFAULTS.provider);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -152,10 +170,37 @@ test('update verifies SHA-256, installs user-scoped overlay, and rolls back clea
 
     const overlay = join(root, 'overlay');
     const fakeModules = join(root, 'sys_node_modules');
+    const fakeSystemPackage = join(root, 'system-package.json');
+    await writeFile(fakeSystemPackage, JSON.stringify({ version: '0.0.0-test' }));
     await exec('/bin/mkdir', ['-p', fakeModules]);
     assert.equal(await currentVersion(overlay), 'bundled');
+    assert.equal(await bundledVersion(fakeSystemPackage), 'v0.0.0-test');
+    assert.equal(await appVersion(overlay), await loadedVersion());
+    // Broken overlay symlink without main.js falls back to loaded runtime version
+    const brokenDir = join(overlay, 'versions', 'v9.9.9');
+    await exec('/bin/mkdir', ['-p', brokenDir]);
+    await exec('/bin/ln', ['-s', brokenDir, join(overlay, 'current')]);
+    assert.equal(await appVersion(overlay), await loadedVersion());
+    assert.equal(await selectedVersion(overlay), 'bundled');
+    await rm(join(overlay, 'current'), { force: true });
     await installOverlayFromTarball('v1.0.0-preview.10', tarPath, sha, overlay, undefined, fakeModules);
     assert.equal(await currentVersion(overlay), 'v1.0.0-preview.10');
+    assert.equal((await lstat(join(overlay, 'current', 'node_modules'))).isSymbolicLink(), true);
+    assert.equal(await appVersion(overlay), 'v1.0.0-preview.10');
+    assert.equal(await selectedVersion(overlay), 'v1.0.0-preview.10');
+
+    const buildMetadataOverlay = join(root, 'build-metadata-overlay');
+    await installOverlayFromTarball('v1.2.3+build.1', tarPath, sha, buildMetadataOverlay, undefined, fakeModules);
+    assert.equal(await currentVersion(buildMetadataOverlay), 'v1.2.3+build.1');
+    const customTagOverlay = join(root, 'custom-tag-overlay');
+    await installOverlayFromTarball('preview_tag+build.1', tarPath, sha, customTagOverlay, undefined, fakeModules);
+    assert.equal(await currentVersion(customTagOverlay), 'preview_tag+build.1');
+    for (const unsafeTag of ['.', '..']) {
+      await assert.rejects(
+        installOverlayFromTarball(unsafeTag, tarPath, sha, join(root, 'invalid-overlay'), undefined, fakeModules),
+        /Invalid release tag/,
+      );
+    }
 
     // End-to-end applyUpdate with fetch fallback when gh fails
     const tarBytes = await readFile(tarPath);
@@ -190,6 +235,7 @@ test('update verifies SHA-256, installs user-scoped overlay, and rolls back clea
       fetchFn: mockFetch,
       systemNodeModules: fakeModules,
     });
+
     assert.equal(applied.tagName, 'v1.0.0-preview.11');
     assert.equal(await currentVersion(overlay), 'v1.0.0-preview.11');
 
@@ -200,6 +246,73 @@ test('update verifies SHA-256, installs user-scoped overlay, and rolls back clea
     const msg2 = await rollbackOverlay(overlay);
     assert.match(msg2, /bundled/);
     assert.equal(await currentVersion(overlay), 'bundled');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('update checks the installed SDK and handles an unavailable registry', async () => {
+  const installed = await sdkVersion();
+  assert.ok(installed);
+  const result = await checkSdkVersion(async (url, options) => {
+    assert.equal(url, 'https://registry.npmjs.org/@microsoft%2fcopilot-sdk/latest');
+    assert.ok(options.signal);
+    return { ok: true, json: async () => ({ version: '99.0.0' }) };
+  });
+  assert.deepEqual(result, { current: installed, latest: '99.0.0' });
+  assert.deepEqual(await checkSdkVersion(async () => { throw new Error('offline'); }), { current: installed, latest: '' });
+  assert.deepEqual(await checkSdkVersion(async () => ({ ok: false, status: 503 })), { current: installed, latest: '' });
+});
+
+test('packed update includes its pinned SDK and rollback restores the previous SDK', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentos-packed-update-'));
+  try {
+    const tarball = join(root, 'agentos-tui.tar.gz');
+    await exec('/bin/bash', [fileURLToPath(new URL('../build/pack-tui.sh', import.meta.url)), tarball]);
+    const sha = createHash('sha256').update(await readFile(tarball)).digest('hex');
+    const overlay = join(root, 'overlay');
+    const previousModules = join(root, 'previous-modules');
+    await exec('/bin/mkdir', ['-p', join(previousModules, '@microsoft', 'copilot-sdk')]);
+    await writeFile(join(previousModules, '@microsoft', 'copilot-sdk', 'package.json'), '{"version":"1.0.0"}');
+    const oldSrc = join(root, 'old');
+    await exec('/bin/mkdir', ['-p', oldSrc]);
+    await writeFile(join(oldSrc, 'main.js'), '');
+    const oldTar = join(root, 'old.tar.gz');
+    await exec('/usr/bin/tar', ['-czf', oldTar, '-C', oldSrc, 'main.js']);
+    const oldSha = createHash('sha256').update(await readFile(oldTar)).digest('hex');
+    await installOverlayFromTarball('v1', oldTar, oldSha, overlay, undefined, previousModules);
+    await installOverlayFromTarball('v2', tarball, sha, overlay, undefined, previousModules);
+    assert.equal((await lstat(join(overlay, 'current', 'node_modules'))).isSymbolicLink(), false);
+    assert.equal(await sdkVersion(join(overlay, 'current', 'node_modules')), await sdkVersion());
+    const installed = join(overlay, 'current');
+    await rm(join(installed, 'node_modules', '@koromix'), { recursive: true, force: true });
+    const fakeCli = join(installed, 'test-cli.js');
+    await writeFile(fakeCli, `
+      import { createMessageConnection, StreamMessageReader, StreamMessageWriter } from 'vscode-jsonrpc/node';
+      const connection = createMessageConnection(new StreamMessageReader(process.stdin), new StreamMessageWriter(process.stdout));
+      connection.onRequest('connect', () => ({ protocolVersion: 4 }));
+      connection.onRequest('ping', ({ message }) => ({ message, args: process.argv.slice(2) }));
+      connection.onRequest('runtime.shutdown', () => ({}));
+      connection.listen();
+    `);
+    const { createClient } = await import(pathToFileURL(join(installed, 'agent.js')).href);
+    const client = createClient();
+    assert.equal(client.connectionConfig.kind, 'spawned-stdio');
+    assert.equal(client.connectionConfig.path, '/usr/local/bin/copilot');
+    client.resolvedCliPath = fakeCli;
+    try {
+      await client.start();
+      const response = await client.ping('overlay');
+      assert.equal(response.message, 'overlay');
+      assert.ok(response.args.includes('--sandbox'));
+      assert.ok(response.args.includes('--stdio'));
+      assert.ok(response.args.includes('--no-auto-update'));
+      assert.ok(!response.args.includes('--yolo'));
+    } finally {
+      await client.stop();
+    }
+    await rollbackOverlay(overlay);
+    assert.equal(await sdkVersion(join(overlay, 'current', 'node_modules')), '1.0.0');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
