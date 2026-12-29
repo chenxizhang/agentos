@@ -248,6 +248,9 @@ Apt upgrades the base packages using signed Resolute indexes;
 package versions can change on a fresh build. Review advisories and package
 scripts before refreshing inputs. `dist/` contains the image, package inventory
 and checksums. Only these outputs belong in a private release, not in Git.
+Publish new releases explicitly as Latest (`gh release create ... --latest`,
+without `--prerelease`) and keep `Preview` in the title while in preview so
+GitHub displays the latest release in the repository sidebar.
 `packages.tsv` lists Debian packages and then the locked external inputs.
 
 AgentOS project files are for private use only. Third-party terms apply
