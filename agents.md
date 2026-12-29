@@ -23,7 +23,7 @@ AgentOS (`chenxizhang/agentos`) is an agent-first Ubuntu 26.04.1 LTS WSL 2 works
 6. **PR review & auto-merge workflow:** Never manually merge PRs. Open a non-draft PR against `main`, enable cloud auto-merge (`gh-as chenxizhang pr merge <num> --repo github.com/chenxizhang/agentos --squash --auto --match-head-commit <sha>`), and return local checkouts to `main`. The `main` ruleset enforces CI `test`, `copilot-review-gate`, `required_review_thread_resolution`, and automatic Copilot Code Review on every push (`review_on_push`). The trusted `.github/workflows/copilot-review-gate.yml` workflow verifies via structured GitHub APIs that a genuine `copilot-pull-request-reviewer` run succeeded on `head.sha`, a `copilot-pull-request-reviewer[bot]` review exists for `head.sha`, and zero review threads remain unresolved. If a human approves before Copilot finishes reviewing the current head, auto-merge still waits for the gate to pass; human approval alone does not satisfy it. Once CI and `copilot-review-gate` pass, GitHub auto-merges and deletes the head branch—even when Copilot submits `Needs a closer look` (`COMMENTED`) with zero unresolved threads. Human intervention is expected only for these exceptions:
    - Agent Merge cannot resolve a failing check, merge conflict, or unresolved review thread.
    - Pull requests from forks, stacked PRs, or bot-authored PRs (Agent Merge does not enroll them).
-   - Bootstrapping a new trusted `pull_request_target` workflow before it exists on `main`.
+   - Bootstrapping a new trusted `pull_request_review` workflow before it exists on `main`.
 7. **Release convention:** Publish releases with `--latest` (never `--prerelease`) and include `agentos-tui.tar.gz` plus `checksums.txt`.
 
 ## Validation ladder
