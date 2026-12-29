@@ -11,6 +11,31 @@ export const TUI_ASSET = 'agentos-tui.tar.gz';
 export const CHECKSUMS_ASSET = 'checksums.txt';
 const SYSTEM_NODE_MODULES = '/usr/lib/agentos/tui/node_modules';
 
+export async function sdkVersion(modulesDir = new URL('./node_modules/', import.meta.url)) {
+  try {
+    const file = modulesDir instanceof URL
+      ? new URL('@microsoft/copilot-sdk/package.json', modulesDir)
+      : join(modulesDir, '@microsoft', 'copilot-sdk', 'package.json');
+    return JSON.parse(await readFile(file, 'utf8')).version || '';
+  } catch {
+    return '';
+  }
+}
+
+export async function checkSdkVersion(fetchFn = globalThis.fetch) {
+  const current = await sdkVersion();
+  try {
+    const res = await fetchFn('https://registry.npmjs.org/@microsoft%2fcopilot-sdk/latest', {
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) throw new Error(`Registry lookup failed (${res.status})`);
+    const { version } = await res.json();
+    return { current, latest: typeof version === 'string' ? version : '' };
+  } catch {
+    return { current, latest: '' };
+  }
+}
+
 export function updateRepo() {
   return process.env.AGENTOS_UPDATE_REPO || DEFAULT_REPO;
 }
@@ -173,7 +198,8 @@ export async function applyUpdate(opts = {}) {
     const expectedSha = map.get(TUI_ASSET);
     if (!expectedSha) throw new Error(`${CHECKSUMS_ASSET} does not contain an entry for ${TUI_ASSET}`);
     const installedDir = await installOverlayFromTarball(release.tagName, tarball, expectedSha, root, exec, systemNodeModules);
-    return { tagName: release.tagName, name: release.name, url: release.url, installedDir, sha256: expectedSha };
+    const sdk = await sdkVersion(join(installedDir, 'node_modules'));
+    return { tagName: release.tagName, name: release.name, url: release.url, installedDir, sha256: expectedSha, sdkVersion: sdk };
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
