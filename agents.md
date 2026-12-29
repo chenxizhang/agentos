@@ -20,7 +20,8 @@ AgentOS (`chenxizhang/agentos`) is an agent-first Ubuntu 26.04.1 LTS WSL 2 works
 3. **Overlay compatibility:** `agentos-tui.tar.gz` (packed by `build/pack-tui.sh`) must remain self-contained with `main.js` and `package.json`, and `tui/update.js` must verify SHA-256 against `checksums.txt` before swapping symlinks.
 4. **Conventions:** Write all code, comments, and documentation in English. Use lowercase names for English-named files and directories. Keep `readme.md` focused on end users; put maintainer/build details in `docs/development.md`.
 5. **GitHub CLI identity:** This is a personal repository (`chenxizhang/agentos`). When running `gh` locally on a shared work machine, use `gh-as chenxizhang` rather than plain `gh`.
-6. **Release convention:** Publish releases with `--latest` (never `--prerelease`) and include `agentos-tui.tar.gz` plus `checksums.txt`.
+6. **PR review & auto-merge workflow:** Never manually merge PRs; always rely on GitHub cloud auto-merge (`gh pr merge --auto`). Wait for Copilot Code Review to complete and address its feedback before enabling auto-merge so reviews are not skipped.
+7. **Release convention:** Publish releases with `--latest` (never `--prerelease`) and include `agentos-tui.tar.gz` plus `checksums.txt`.
 
 ## Validation ladder
 
