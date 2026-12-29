@@ -18,13 +18,13 @@ function reviewerCheck(id, status = "completed", conclusion = "success") {
 }
 
 function harness({ pulls, checks = [reviewerCheck(1)], missingReviews = [], unresolved = [],
-  untrusted = [], requestedPr = "", provenance = {} } = {}) {
+  untrusted = [], targetSha = "", provenance = {} } = {}) {
   const updates = [];
   let creates = 0;
   const context = vm.createContext({
     URL, Map, Date,
     console: { log() {}, error() {} },
-    process: { env: { OWNER: "chenxizhang", REPO: "agentos", PR_NUMBER: requestedPr },
+    process: { env: { OWNER: "chenxizhang", REPO: "agentos", TARGET_SHA: targetSha },
       exit(code) { throw new Error(`exit ${code}`); } },
     setTimeout() { throw new Error("A sweep must not poll"); },
     async fetch(url, options = {}) {
@@ -79,8 +79,8 @@ function harness({ pulls, checks = [reviewerCheck(1)], missingReviews = [], unre
 
 test("shared heads aggregate every PR before publishing success", async () => {
   const pulls = [9, 10].map((number) => ({ number, head: { sha: headSha }, draft: false }));
-  for (const requestedPr of ["", "9"]) {
-    const gate = harness({ pulls, unresolved: [10], requestedPr });
+  for (const targetSha of ["", headSha]) {
+    const gate = harness({ pulls, unresolved: [10], targetSha });
     await assert.rejects(gate.run(), /exit 1/);
     assert.equal(gate.creates(), 1);
     assert.equal(gate.updates.at(-1).conclusion, "failure");
@@ -142,7 +142,7 @@ test("foreign and malformed reviewer check URLs are not trusted", async () => {
 });
 
 test("workflow keeps the verifier trusted and grants read-only Actions access", () => {
-  assert.match(workflow, /pull_request_review:/);
+  assert.match(workflow, /workflow_run:/);
   assert.match(workflow, /schedule:\n\s+- cron: "\*\/15 \* \* \* \*"/);
   assert.match(workflow, /actions: read/);
   assert.doesNotMatch(workflow, /uses: actions\/checkout/);

@@ -1,8 +1,9 @@
 name: Copilot Review Gate
 
 on:
-  pull_request_review:
-    types: [submitted]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
   schedule:
     - cron: "*/15 * * * *"
 
@@ -18,14 +19,14 @@ permissions:
 
 jobs:
   reconcile-copilot-review-gate:
-    if: ${{ github.event_name != 'pull_request_review' || !github.event.pull_request.draft }}
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OWNER: ${{ github.repository_owner }}
       REPO: ${{ github.event.repository.name }}
-      PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+      TARGET_SHA: ${{ github.event.workflow_run.head_sha || '' }}
     steps:
       - name: Reconcile Copilot review status
         run: |
@@ -33,7 +34,7 @@ jobs:
           const token = process.env.GH_TOKEN;
           const owner = process.env.OWNER;
           const repo = process.env.REPO;
-          const requestedPr = process.env.PR_NUMBER ? Number(process.env.PR_NUMBER) : null;
+          const targetSha = process.env.TARGET_SHA || null;
           const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
           const graphqlUrl = process.env.GITHUB_GRAPHQL_URL || "https://api.github.com/graphql";
 
@@ -267,7 +268,7 @@ jobs:
                 }
               }
               console.log(`Waiting for trusted Copilot checks and reviews on ${headSha}.`);
-              if (!requestedPr) return true;
+              if (!targetSha) return true;
               await sleep(15_000);
             } while (Date.now() < deadline);
 
@@ -278,10 +279,9 @@ jobs:
 
           async function main() {
             const pullRequests = await getOpenPullRequests();
-            const target = requestedPr ? await getPullRequest(requestedPr) : null;
             const headShas = new Set();
             for (const pull of pullRequests) {
-              if (pull.draft || (target && pull.head.sha !== target.head.sha)) continue;
+              if (pull.draft || (targetSha && pull.head.sha !== targetSha)) continue;
               headShas.add(pull.head.sha);
             }
             let failed = false;
