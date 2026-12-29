@@ -107,8 +107,19 @@ export function isSandboxEnabled(sandbox) {
   return Boolean(sandbox.config?.enabled);
 }
 
-export function applySandboxState(terminal, sandbox) {
+export function applySandboxState(terminal, sandbox, { minSeq } = {}) {
+  const currentSeq = terminal.sandboxSeq ?? 0;
+  if (minSeq !== undefined && currentSeq > minSeq) return terminal.sandboxEnabled;
+  if (
+    typeof sandbox?.revision === 'number' &&
+    typeof terminal.sandboxRevision === 'number' &&
+    sandbox.revision < terminal.sandboxRevision
+  ) {
+    return terminal.sandboxEnabled;
+  }
   const enabled = isSandboxEnabled(sandbox);
+  terminal.sandboxSeq = currentSeq + 1;
+  if (typeof sandbox?.revision === 'number') terminal.sandboxRevision = sandbox.revision;
   terminal.sandboxEnabled = enabled;
   terminal.sandbox = enabled ? 'Sandbox' : 'Sandbox (disabled)';
   terminal.schedule?.();
@@ -116,6 +127,7 @@ export function applySandboxState(terminal, sandbox) {
 }
 
 export async function refreshStatus(session, terminal) {
+  const seq = terminal.sandboxSeq ?? 0;
   const [mode, permission, sandbox] = await Promise.all([
     session.rpc.mode.get(), session.rpc.permissions.getMode(), session.rpc.sandbox.getState(),
   ]);
@@ -123,7 +135,7 @@ export async function refreshStatus(session, terminal) {
   if (!terminal.prefs?.permission) {
     terminal.permission = permission.mode === 'allow-all' ? 'YOLO' : permission.mode;
   }
-  applySandboxState(terminal, sandbox);
+  applySandboxState(terminal, sandbox, { minSeq: seq });
 }
 
 // Only prompts explicitly returned by the runtime are model input.

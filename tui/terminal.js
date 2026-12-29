@@ -271,7 +271,10 @@ export class Terminal {
   scrollBarTo(y) {
     const bar = this.canvasScrollArea;
     if (!bar) return;
-    const ratio = bar.room > 1 ? Math.min(1, Math.max(0, (y - bar.top) / (bar.room - 1))) : 0;
+    const thumbSize = bar.thumbSize ?? 1;
+    const maxThumbTop = Math.max(0, bar.room - thumbSize);
+    const desiredTop = Math.min(maxThumbTop, Math.max(0, (y - bar.top) - (this.scrollbarGrabOffset ?? 0)));
+    const ratio = maxThumbTop > 0 ? desiredTop / maxThumbTop : 0;
     this.canvas.scrollToRatio(ratio);
   }
 
@@ -281,6 +284,7 @@ export class Terminal {
       if (web?.pressed) web.pointer('mouseReleased', this.webArea, x, y);
       this.dragging = false;
       this.draggingScrollbar = false;
+      this.scrollbarGrabOffset = 0;
       return;
     }
     if (button & 64) return this.wheel(button, x, y);
@@ -293,6 +297,14 @@ export class Terminal {
     if (!(button & 32)) {
       this.dragging = this.canvasArea?.divider && Math.abs(x - this.canvasArea.divider) <= 1;
       this.draggingScrollbar = !this.dragging && Boolean(bar && x === bar.x && y >= bar.top && y <= bar.bottom);
+      if (this.draggingScrollbar) {
+        const relY = y - bar.top;
+        const thumbTop = bar.thumbTop ?? 0;
+        const thumbSize = bar.thumbSize ?? 1;
+        const insideThumb = relY >= thumbTop && relY < thumbTop + thumbSize;
+        this.scrollbarGrabOffset = insideThumb ? relY - thumbTop : Math.floor(thumbSize / 2);
+        if (insideThumb) return;
+      }
     }
     if (this.dragging) {
       this.canvas.ratio = Math.min(cols - 35, Math.max(26, cols - x - 1)) / cols;

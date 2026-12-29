@@ -56,7 +56,9 @@ test('prefs persist valid values and fall back to defaults on invalid entries', 
     await savePrefs({ permission: 'safe', harness: 'standard', effort: 'xhigh', theme: 'amber' }, file);
     assert.deepEqual(await loadPrefs(file), { permission: 'safe', harness: 'standard', effort: 'xhigh', theme: 'amber' });
     await writeFile(file, '{"permission":"bogus","effort":"high"}');
-    assert.deepEqual(await loadPrefs(file), { ...DEFAULTS, effort: 'high' });
+    assert.deepEqual(await loadPrefs(file), { ...DEFAULTS, permission: 'safe', effort: 'high' });
+    await writeFile(file, '{corrupt json');
+    assert.deepEqual(await loadPrefs(file), { ...DEFAULTS, permission: 'safe' });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

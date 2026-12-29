@@ -104,7 +104,32 @@ test('header displays version, live working directory, and Sandbox (disabled) wh
   assert.match(plain(disabledHeader), /Sandbox \(disabled\)/);
   assert.match(disabledHeader, /\x1b\[38;5;210mSandbox \(disabled\)/);
 
-  applySandboxState(screen, { config: { enabled: true }, disabledForSession: false, sessionOverride: null, configSource: 'session_flag' });
+  applySandboxState(screen, { config: { enabled: true }, disabledForSession: false, sessionOverride: null, configSource: 'session_flag', revision: 5 });
   assert.equal(screen.sandboxEnabled, true);
   assert.equal(screen.sandbox, 'Sandbox');
+
+  // Stale in-flight refreshStatus must not overwrite a newer sandbox disable event
+  let resolveMode;
+  const staleSession = {
+    rpc: {
+      mode: { get: () => new Promise(r => { resolveMode = r; }) },
+      permissions: { getMode: async () => ({ mode: 'allow-all' }) },
+      sandbox: { getState: async () => ({ config: { enabled: true }, disabledForSession: false, revision: 5 }) },
+    },
+  };
+  const pendingRefresh = refreshStatus(staleSession, screen);
+  applySandboxState(screen, { config: { enabled: true }, disabledForSession: true, revision: 6 });
+  resolveMode('interactive');
+  await pendingRefresh;
+  assert.equal(screen.sandboxEnabled, false);
+  assert.equal(screen.sandbox, 'Sandbox (disabled)');
+
+  // Sanitize control chars/newlines in cwd and keep Sandbox (disabled) + permission visible on narrow headers
+  screen.cwd = '/tmp/bad\x1b[31m\ndir';
+  const sanitized = frame(screen, 120, 14).lines[0];
+  assert.ok(!sanitized.includes('\x1b[31m') && !sanitized.includes('\n'));
+  assert.match(plain(sanitized), /\/tmp\/bad dir/);
+  const narrow = plain(frame(screen, 45, 14).lines[0]);
+  assert.match(narrow, /Sandbox \(disabled\)/);
+  assert.match(narrow, /YOLO/);
 });

@@ -295,13 +295,26 @@ export class Canvas {
     const options = { boxWidth, boxHeight, zoom, panX, panY, scrollY: fitWidth ? scrollY : 0, fitWidth, sixel };
     const key = JSON.stringify(options);
     if (key !== this.pictureKey) {
-      this.stopImage();
+      const keep = Boolean(
+        this.picture &&
+        Boolean(this.picture.frames?.[0]?.sixel) === Boolean(sixel) &&
+        this.picture.w <= boxWidth &&
+        this.picture.h <= boxHeight
+      );
+      if (keep) {
+        clearTimeout(this.resize);
+        this.rendering?.abort();
+      } else {
+        this.stopImage();
+      }
       this.pictureKey = key;
       const { signal } = this.rendering = new AbortController();
       this.resize = setTimeout(async () => {
         try {
           const picture = await decode(content.bytes, signal, options);
           if (signal.aborted) return;
+          clearTimeout(this.animation);
+          this.frameIndex = 0;
           this.picture = picture;
           this.animate();
         } catch (error) {

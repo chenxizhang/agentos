@@ -48,14 +48,19 @@ function fitPath(label, maxCols) {
   return `…${tail}`;
 }
 
-export function scrollbarTrack(room, total, visible, position) {
+export function scrollbarLayout(room, total, visible, position) {
   if (room < 2 || total <= visible) return null;
   const maxPos = total - visible;
   const thumbSize = Math.max(1, Math.min(room, Math.round(room * visible / total)));
   const ratio = Math.min(1, Math.max(0, position / maxPos));
   const thumbTop = Math.round((room - thumbSize) * ratio);
-  return Array.from({ length: room }, (_, row) =>
+  const cells = Array.from({ length: room }, (_, row) =>
     row >= thumbTop && row < thumbTop + thumbSize ? cyan('┃') : edge('│'));
+  return { thumbTop, thumbSize, cells };
+}
+
+export function scrollbarTrack(room, total, visible, position) {
+  return scrollbarLayout(room, total, visible, position)?.cells ?? null;
 }
 
 function inline(line) {
@@ -182,20 +187,30 @@ function chatFrame(state, columns, height) {
   const sandboxDisabled = state.sandboxEnabled === false || /disabled|no sandbox/i.test(state.sandbox || '');
   const sandboxText = state.sandbox || (sandboxDisabled ? 'Sandbox (disabled)' : 'Sandbox');
   const sandboxLabel = sandboxDisabled ? red(sandboxText) : mint(sandboxText);
-  const rightHeader = `${modelLabel}   ${harnessLabel}${sandboxLabel}  ${gold(state.permission)} `;
+  const essentialRight = `${sandboxLabel}  ${gold(state.permission)} `;
+  const rightCandidates = [
+    `${modelLabel}   ${harnessLabel}${essentialRight}`,
+    `${modelLabel}  ${essentialRight}`,
+    essentialRight,
+  ];
   const brand = ` ${cyan('◆')} ${bold('AgentOS')}`;
   const versionText = state.version ? ` ${muted(clean(state.version))}` : '';
+  const rightHeader = rightCandidates.find(candidate => width(brand) + 2 + width(candidate) <= cols) ?? essentialRight;
   const leftBudget = cols - width(rightHeader) - 2;
   let leftHeader = brand;
-  if (versionText && (width(brand + versionText) <= leftBudget || leftBudget < width(brand))) {
+  if (versionText && width(brand + versionText) <= leftBudget) {
     leftHeader += versionText;
   }
-  const cwdText = formatCwd(state.cwd);
+  const cwdText = clean(formatCwd(state.cwd)).replaceAll('\n', ' ');
   const cwdBudget = leftBudget - width(leftHeader) - 2;
   if (cwdBudget >= 6) {
     leftHeader += `  ${muted(fitPath(cwdText, cwdBudget))}`;
   }
-  const header = between(leftHeader, rightHeader, cols);
+  const header = width(leftHeader) + width(rightHeader) < cols
+    ? between(leftHeader, rightHeader, cols)
+    : (width(essentialRight) <= cols
+      ? between(fit(brand, Math.max(0, cols - width(essentialRight) - 1)), essentialRight, cols)
+      : fit(essentialRight, cols));
   const lines = [header, edge('─'.repeat(cols))];
   const room = Math.max(1, height - visible - 6);
   const options = picker && room >= 4 ? pickerRows(picker, cols, Math.min(room, 9)) : [];
@@ -287,7 +302,7 @@ function canvasRows(canvas, cols, height, view, start = 1) {
     between(fit(name, Math.max(5, cols - width(label) - 1)), muted(label), cols),
     edge('─'.repeat(cols)),
   ];
-  let body, picture, track = null, contentCols = cols, htmlScrollPct = null;
+  let body, picture, scrollbar = null, contentCols = cols, htmlScrollPct = null;
   if (web && !web.picture) {
     body = split(clean(web.status), cols, true);
     lines[2] = gold('Local HTML · JavaScript');
@@ -300,9 +315,10 @@ function canvasRows(canvas, cols, height, view, start = 1) {
     canvas.contentCols = contentCols;
     const metrics = !web && content.html ? canvas.htmlMetrics(contentCols, room) : null;
     if (htmlScrollable && metrics?.maxTop > 0) {
-      track = scrollbarTrack(room, metrics.height, metrics.cropH, Math.round(metrics.maxTop * canvas.scrollY));
+      scrollbar = scrollbarLayout(room, metrics.height, metrics.cropH, Math.round(metrics.maxTop * canvas.scrollY));
       htmlScrollPct = `${Math.round(canvas.scrollY * 100)}%`;
     }
+    const track = scrollbar?.cells ?? null;
     picture = web ? web.picture : canvas.viewport(contentCols, room);
     const imageFrame = picture.frames[canvas.frameIndex];
     if (imageFrame.sixel) {
@@ -310,7 +326,7 @@ function canvasRows(canvas, cols, height, view, start = 1) {
       const h = Math.ceil(picture.h / canvas.cell.height);
       if (web && (w > contentCols || h > room)) return [...lines, muted('Resizing…'), ...Array(room).fill('')];
       const col = start + Math.floor((contentCols - w) / 2);
-      const row = content.html && track ? 4 : 4 + Math.floor((room - h) / 2);
+      const row = !web && content.html ? 4 : 4 + Math.floor((room - h) / 2);
       if (web) view.webArea = { x: col, y: row, width: w, height: h };
       view.graphic = {
         col, row, first: 3, last: 3 + room, data: imageFrame.sixel,
@@ -324,7 +340,7 @@ function canvasRows(canvas, cols, height, view, start = 1) {
         imageFrame.cols = contentCols;
         imageFrame.room = room;
       }
-      const top = content.html && track ? 0 : Math.floor((room - imageFrame.rows.length) / 2);
+      const top = !web && content.html ? 0 : Math.floor((room - imageFrame.rows.length) / 2);
       const rawRows = Array(top).fill('').concat(imageFrame.rows);
       body = track
         ? Array.from({ length: room }, (_, i) => padRow(rawRows[i] || '', contentCols) + track[i])
@@ -356,11 +372,15 @@ function canvasRows(canvas, cols, height, view, start = 1) {
     canvas.contentCols = contentCols;
     canvas.offset = Math.min(canvas.offset, Math.max(0, body.length - room));
     if (content.cache.scrollable) {
-      track = scrollbarTrack(room, body.length, room, canvas.offset);
+      scrollbar = scrollbarLayout(room, body.length, room, canvas.offset);
     }
   }
-  if (track) {
-    view.canvasScrollArea = { x: start + cols - 1, top: 4, bottom: 3 + room, room };
+  const track = scrollbar?.cells ?? null;
+  if (scrollbar) {
+    view.canvasScrollArea = {
+      x: start + cols - 1, top: 4, bottom: 3 + room, room,
+      thumbTop: scrollbar.thumbTop, thumbSize: scrollbar.thumbSize,
+    };
   }
   if (!content?.image) {
     canvas.offset = Math.min(canvas.offset, Math.max(0, body.length - room));

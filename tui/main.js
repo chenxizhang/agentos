@@ -70,7 +70,7 @@ async function disconnect() {
   const previous = client;
   offSessionEvents?.();
   offSessionEvents = undefined;
-  session = client = screen.lastUsed = screen.context = undefined;
+  session = client = screen.lastUsed = screen.context = screen.sandboxRevision = undefined;
   screen.actions = catalog(screen.installed);
   screen.runtime = screen.skills = undefined;
   if (previous) await previous.stop();
@@ -88,6 +88,7 @@ async function attach(resume = false) {
   if (current !== client || screen.closed) return;
   offSessionEvents?.();
   session = ready;
+  screen.sandboxRevision = undefined;
   offSessionEvents = typeof ready.on === 'function'
     ? ready.on(event => {
       if (event.type === 'session.sandbox_state_changed') applySandboxState(screen, event.data);

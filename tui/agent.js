@@ -76,7 +76,7 @@ export function sessionOptions(ui, model = 'auto', config = {}) {
   const root = config.workspace ?? workspace;
 
   const basePrompt = harness === 'freehand'
-    ? FREEHAND_PROMPT.replace('Workspace: ~/workspace', `Workspace: ${displayWorkspace(root)}`)
+    ? FREEHAND_PROMPT.replace('Workspace: ~/workspace', () => `Workspace: ${displayWorkspace(root)}`)
     : STANDARD_PROMPT;
   const content = memory ? `${basePrompt}\n\n${memory}` : basePrompt;
 

@@ -220,15 +220,39 @@ test('HTML preview scrolls vertically on mouse wheel instead of zooming and supp
   screen.wheel(64, view.canvasArea.x + 2, 6);
   assert.ok(Math.abs(screen.canvas.scrollY - afterOne) < 0.02);
 
-  // Clicking and dragging the scrollbar moves directly to the target region
+  // Clicking inside the thumb preserves grab offset (no jump), dragging moves relative to grab, clicking track jumps
   const bar = view.canvasScrollArea;
-  screen.pointer(0, bar.x, bar.bottom, false);
+  assert.ok(bar.thumbSize >= 2, `expected thumbSize >= 2, got ${bar.thumbSize}`);
+  const beforeGrab = screen.canvas.scrollY;
+  const grabY = bar.top + bar.thumbTop + 1;
+  screen.pointer(0, bar.x, grabY, false);
   assert.equal(screen.draggingScrollbar, true);
-  assert.equal(screen.canvas.scrollY, 1);
-  screen.pointer(32, bar.x, Math.round((bar.top + bar.bottom) / 2), false);
-  assert.ok(screen.canvas.scrollY > 0.35 && screen.canvas.scrollY < 0.65);
-  screen.pointer(0, bar.x, bar.top, true);
+  assert.equal(screen.canvas.scrollY, beforeGrab);
+  screen.pointer(32, bar.x, grabY + 3, false);
+  assert.ok(screen.canvas.scrollY > beforeGrab);
+  screen.pointer(0, bar.x, grabY + 3, true);
   assert.equal(screen.draggingScrollbar, false);
+
+  // Clicking outside the thumb on the track jumps directly to the bottom
+  screen.pointer(0, bar.x, bar.bottom, false);
+  assert.equal(screen.canvas.scrollY, 1);
+  screen.pointer(0, bar.x, bar.bottom, true);
+
+  // Scroll-only viewport updates preserve the last compatible frame until the new decode finishes
+  const existing = { ...topSlice, w: 30, h: 20 };
+  screen.canvas.picture = existing;
+  screen.canvas.pictureKey = 'previous';
+  assert.equal(screen.canvas.viewport(40, 16), existing);
+  screen.canvas.stopImage();
+
+  // Short static HTML preview that does not overflow is still top-aligned
+  const shortSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="400" height="100"><rect width="400" height="100" fill="#106ed2"/></svg>');
+  const shortSlice = await decode(shortSvg, undefined, { boxWidth: 40, boxHeight: 10, fitWidth: true, scrollY: 0 });
+  screen.canvas.content = { path: 'short.html', ext: '.html', html: true, bytes: shortSvg, image: shortSlice };
+  screen.canvas.scrollY = 0;
+  const shortView = frame(screen, 100, 20);
+  assert.equal(shortView.canvasScrollArea, undefined);
+  assert.ok(shortView.lines[3].includes('▀'), 'expected short static HTML preview to start at top body row');
 
   // Text previews also expose a draggable scrollbar
   screen.canvas.content = { path: 'notes.md', ext: '.md', text: Array.from({ length: 80 }, (_, i) => `line ${i + 1}`).join('\n') };
