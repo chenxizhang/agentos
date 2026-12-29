@@ -58,7 +58,7 @@ Press `/` or `F1` / `Ctrl+P` to open the command palette at any time.
 
 ## Updating
 
-- **TUI hot-update (seconds):** Run `/update apply` inside AgentOS, then restart. If anything goes wrong, run `/update rollback`. If a broken overlay prevents AgentOS from starting, remove the active symlink from a clean recovery shell to fall back to the bundled runtime:
+- **TUI hot-update (seconds):** Run `/update apply` inside AgentOS, then restart. If anything goes wrong, run `/update rollback`. If a broken overlay prevents AgentOS from starting, remove the active symlink from a clean recovery shell (use `AgentOS` instead of `AgentOS-Core` for the Full edition) to fall back to the bundled runtime:
   ```powershell
   wsl -d AgentOS-Core --exec /bin/rm -f /home/agent/.local/share/agentos/current
   ```
