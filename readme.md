@@ -66,6 +66,8 @@ Press `/` or `F1` / `Ctrl+P` to open the command palette at any time.
 
 ## Troubleshooting
 
+Replace `AgentOS-Core` with `AgentOS` in the commands below if you installed the Full edition.
+
 - **Environment health check (PowerShell):**
   ```powershell
   wsl -d AgentOS-Core --cd /home/agent --exec /usr/local/bin/agentos doctor
