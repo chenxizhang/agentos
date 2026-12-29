@@ -1,0 +1,303 @@
+name: Copilot Review Gate
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "*/15 * * * *"
+
+concurrency:
+  group: copilot-review-gate-reconciliation
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: read
+  checks: write
+  pull-requests: read
+
+jobs:
+  reconcile-copilot-review-gate:
+    if: ${{ github.event_name != 'pull_request_target' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OWNER: ${{ github.repository_owner }}
+      REPO: ${{ github.event.repository.name }}
+      PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+    steps:
+      - name: Reconcile Copilot review status
+        run: |
+          node - <<'EOF'
+          const token = process.env.GH_TOKEN;
+          const owner = process.env.OWNER;
+          const repo = process.env.REPO;
+          const requestedPr = process.env.PR_NUMBER ? Number(process.env.PR_NUMBER) : null;
+          const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
+          const graphqlUrl = process.env.GITHUB_GRAPHQL_URL || "https://api.github.com/graphql";
+
+          const headers = {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "copilot-review-gate",
+          };
+
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          async function apiRequest(path, options = {}) {
+            const response = await fetch(`${apiBase}${path}`, {
+              ...options,
+              headers: { ...headers, ...(options.headers || {}) },
+            });
+            if (!response.ok) {
+              const error = new Error(`${options.method || "GET"} ${path} failed: ${response.status} ${await response.text()}`);
+              error.status = response.status;
+              throw error;
+            }
+            if (response.status === 204) return null;
+            return response.json();
+          }
+
+          async function apiGet(path) {
+            return apiRequest(path);
+          }
+
+          async function getOpenPullRequests() {
+            const pulls = [];
+            for (let page = 1; ; page++) {
+              const batch = await apiGet(`/repos/${owner}/${repo}/pulls?state=open&per_page=100&page=${page}`);
+              pulls.push(...batch);
+              if (batch.length < 100) break;
+            }
+            return pulls;
+          }
+
+          async function getTrustedReviewerChecks(headSha) {
+            const runs = [];
+            for (let page = 1; ; page++) {
+              const checks = await apiGet(
+                `/repos/${owner}/${repo}/commits/${headSha}/check-runs?check_name=copilot-pull-request-reviewer&filter=all&per_page=100&page=${page}`
+              );
+              for (const check of checks.check_runs || []) {
+                if (check.name !== "copilot-pull-request-reviewer") continue;
+                let details;
+                try {
+                  details = new URL(check.details_url);
+                } catch {
+                  continue;
+                }
+                const match = details.pathname.match(
+                  /^\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)\/job\/(\d+)$/
+                );
+                if (
+                  details.origin !== "https://github.com" ||
+                  !match || match[1] !== owner || match[2] !== repo ||
+                  match[4] !== String(check.id)
+                ) continue;
+                let workflow;
+                try {
+                  workflow = await apiGet(`/repos/${owner}/${repo}/actions/runs/${match[3]}`);
+                } catch (error) {
+                  if (error.status === 404) continue;
+                  throw error;
+                }
+                if (
+                  workflow.event === "dynamic" &&
+                  workflow.path === "dynamic/agents/copilot-pull-request-reviewer" &&
+                  workflow.actor?.id === 175728472 &&
+                  workflow.actor?.login === "Copilot" &&
+                  workflow.head_sha === headSha &&
+                  workflow.check_suite_id === check.check_suite?.id
+                ) runs.push(check);
+              }
+              if ((checks.check_runs || []).length < 100) break;
+            }
+            return runs.sort((a, b) => b.id - a.id);
+          }
+
+          async function getPullRequest(prNumber) {
+            return apiGet(`/repos/${owner}/${repo}/pulls/${prNumber}`);
+          }
+
+          async function getAllReviews(prNumber) {
+            const reviews = [];
+            for (let page = 1; ; page++) {
+              const batch = await apiGet(`/repos/${owner}/${repo}/pulls/${prNumber}/reviews?per_page=100&page=${page}`);
+              reviews.push(...batch);
+              if (batch.length < 100) break;
+            }
+            return reviews;
+          }
+
+          async function getUnresolvedThreadCount(prNumber) {
+            const query = `
+              query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) {
+                    reviewThreads(first: 100, after: $cursor) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes { isResolved }
+                    }
+                  }
+                }
+              }
+            `;
+            let cursor = null;
+            let unresolved = 0;
+            while (true) {
+              const response = await fetch(graphqlUrl, {
+                method: "POST",
+                headers: { ...headers, "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  query,
+                  variables: { owner, repo, number: prNumber, cursor },
+                }),
+              });
+              if (!response.ok) {
+                throw new Error(`GraphQL failed: ${response.status} ${await response.text()}`);
+              }
+              const payload = await response.json();
+              if (payload.errors?.length) {
+                throw new Error(`GraphQL errors: ${JSON.stringify(payload.errors)}`);
+              }
+              const connection = payload.data.repository.pullRequest.reviewThreads;
+              for (const thread of connection.nodes) {
+                if (!thread.isResolved) unresolved++;
+              }
+              if (!connection.pageInfo.hasNextPage) break;
+              cursor = connection.pageInfo.endCursor;
+            }
+            return unresolved;
+          }
+
+          async function createGateCheck(headSha) {
+            const checks = await apiGet(
+              `/repos/${owner}/${repo}/commits/${headSha}/check-runs?check_name=copilot-review-gate&per_page=100`
+            );
+            const existing = (checks.check_runs || [])
+              .filter((run) => run.name === "copilot-review-gate")
+              .sort((a, b) => b.id - a.id)[0];
+            if (existing) {
+              await apiRequest(`/repos/${owner}/${repo}/check-runs/${existing.id}`, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  status: "in_progress",
+                  started_at: new Date().toISOString(),
+                }),
+              });
+              return existing;
+            }
+            return apiRequest(`/repos/${owner}/${repo}/check-runs`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                name: "copilot-review-gate",
+                head_sha: headSha,
+                status: "in_progress",
+                started_at: new Date().toISOString(),
+              }),
+            });
+          }
+
+          async function completeGateCheck(checkId, conclusion, summary) {
+            await apiRequest(`/repos/${owner}/${repo}/check-runs/${checkId}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                status: "completed",
+                conclusion,
+                completed_at: new Date().toISOString(),
+                output: {
+                  title: conclusion === "success" ? "Copilot review verified" : "Copilot review gate blocked",
+                  summary,
+                },
+              }),
+            });
+          }
+
+          async function evaluatePullRequest(prNumber, headSha) {
+            const reviews = await getAllReviews(prNumber);
+            const hasReviewForHead = reviews.some(
+              (review) =>
+                review.user?.login === "copilot-pull-request-reviewer[bot]" &&
+                review.commit_id === headSha
+            );
+            if (!hasReviewForHead) {
+              return { state: "pending", summary: `PR #${prNumber}: waiting for the Copilot review record.` };
+            }
+            const unresolved = await getUnresolvedThreadCount(prNumber);
+            return {
+              state: unresolved > 0 ? "failure" : "success",
+              summary: `PR #${prNumber}: ${unresolved} unresolved review thread(s).`,
+            };
+          }
+
+          async function reconcileHead(headSha) {
+            const gateCheck = await createGateCheck(headSha);
+            const deadline = Date.now() + 10 * 60 * 1000;
+
+            do {
+              const pulls = (await getOpenPullRequests()).filter(
+                (pull) => !pull.draft && pull.head.sha === headSha
+              );
+              if (pulls.length === 0) return true;
+
+              const [latest] = await getTrustedReviewerChecks(headSha);
+              if (latest?.status === "completed" && latest.conclusion !== "success") {
+                const summary = `Trusted Copilot reviewer completed with conclusion=${latest.conclusion}.`;
+                await completeGateCheck(gateCheck.id, "failure", summary);
+                return false;
+              }
+              if (latest?.status === "completed" && latest.conclusion === "success") {
+                const results = [];
+                for (const pull of pulls) {
+                  results.push(await evaluatePullRequest(pull.number, headSha));
+                }
+                const summary = results.map((result) => result.summary).join("\n");
+                if (results.some((result) => result.state === "failure")) {
+                  await completeGateCheck(gateCheck.id, "failure", summary);
+                  return false;
+                }
+                if (results.every((result) => result.state === "success")) {
+                  await completeGateCheck(gateCheck.id, "success", summary);
+                  return true;
+                }
+              }
+              console.log(`Waiting for trusted Copilot checks and reviews on ${headSha}.`);
+              if (!requestedPr) return true;
+              await sleep(15_000);
+            } while (Date.now() < deadline);
+
+            const summary = `Timed out waiting for Copilot review on ${headSha}.`;
+            await completeGateCheck(gateCheck.id, "failure", summary);
+            return false;
+          }
+
+          async function main() {
+            const pullRequests = await getOpenPullRequests();
+            const target = requestedPr ? await getPullRequest(requestedPr) : null;
+            const headShas = new Set();
+            for (const pull of pullRequests) {
+              if (pull.draft || (target && pull.head.sha !== target.head.sha)) continue;
+              headShas.add(pull.head.sha);
+            }
+            let failed = false;
+            for (const headSha of headShas) {
+              try {
+                if (!(await reconcileHead(headSha))) failed = true;
+              } catch (error) {
+                console.error(`${headSha}: ${error.stack || error.message}`);
+                failed = true;
+              }
+            }
+            if (failed) process.exit(1);
+          }
+
+          main().catch((error) => {
+            console.error(error.stack || error.message);
+            process.exit(1);
+          });
+          EOF
