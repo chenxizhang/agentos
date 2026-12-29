@@ -1,8 +1,8 @@
 name: Copilot Review Gate
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted]
   schedule:
     - cron: "*/15 * * * *"
 
@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   reconcile-copilot-review-gate:
-    if: ${{ github.event_name != 'pull_request_target' || !github.event.pull_request.draft }}
+    if: ${{ github.event_name != 'pull_request_review' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:

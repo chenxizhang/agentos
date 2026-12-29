@@ -142,7 +142,7 @@ test("foreign and malformed reviewer check URLs are not trusted", async () => {
 });
 
 test("workflow keeps the verifier trusted and grants read-only Actions access", () => {
-  assert.match(workflow, /pull_request_target:/);
+  assert.match(workflow, /pull_request_review:/);
   assert.match(workflow, /schedule:\n\s+- cron: "\*\/15 \* \* \* \*"/);
   assert.match(workflow, /actions: read/);
   assert.doesNotMatch(workflow, /uses: actions\/checkout/);
