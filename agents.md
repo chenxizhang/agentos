@@ -46,3 +46,7 @@ Run the smallest set of checks covering your changes:
   bash build/build.sh core && bash tests/wsl.sh core --browser
   bash build/build.sh full && bash tests/wsl.sh --browser
   ```
+
+## Sandbox Gate Note
+
+When testing isolated branch rulesets, ensure repository settings such as `Require approval for workflow runs` and `Allow Copilot to approve pull requests` are reviewed in GitHub Settings.
