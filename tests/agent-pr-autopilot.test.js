@@ -87,6 +87,7 @@ function harness({
   reviewerChecks = [makeCheck(20, "copilot-pull-request-reviewer")],
   reviewerCheckSequence = null,
   reviews = [{ user: { login: "copilot-pull-request-reviewer[bot]" }, commit_id: headSha }],
+  reviewSequence = null,
   workflowRuns = {},
   workflowJobs = {},
   notFoundRuns = [],
@@ -97,6 +98,7 @@ function harness({
   ciDefinitionMissing = false,
   targetSha = "",
   allowSleep = false,
+  sleepAdvances = [],
   autoMergeError = null,
 } = {}) {
   const readyCalls = [];
@@ -107,17 +109,22 @@ function harness({
   let pullFetches = 0;
   let agentFetches = 0;
   let reviewerFetches = 0;
+  let reviewFetches = 0;
+  let now = 0;
 
   const context = vm.createContext({
     URL,
-    Date,
+    Date: class extends Date {
+      static now() { return now; }
+    },
     console: { log() {}, error() {} },
     process: {
       env: { OWNER: "chenxizhang", REPO: "agentos", TARGET_SHA: targetSha },
       exit(code) { throw new Error(`exit ${code}`); },
     },
-    setTimeout(fn) {
+    setTimeout(fn, ms) {
       if (!allowSleep) throw new Error("Unexpected sleep");
+      now += sleepAdvances[sleeps] ?? ms;
       sleeps++;
       fn();
     },
@@ -188,7 +195,10 @@ function harness({
         reviewRequests.push(JSON.parse(options.body));
         body = {};
       } else if (/\/pulls\/\d+\/reviews$/.test(path)) {
-        body = reviews;
+        body = reviewSequence
+          ? reviewSequence[Math.min(reviewFetches, reviewSequence.length - 1)]
+          : reviews;
+        reviewFetches++;
       } else if (path.endsWith("/actions/runs")) {
         const runs = agentRunSequence
           ? agentRunSequence[Math.min(agentFetches++, agentRunSequence.length - 1)]
@@ -256,6 +266,7 @@ function harness({
     autoMergeCalls,
     reviewRequests,
     sleeps: () => sleeps,
+    reviewFetches: () => reviewFetches,
   };
 }
 
@@ -502,11 +513,100 @@ test("waits for an in-progress Copilot review on the promoted head before handin
   // Scheduled sweeps never poll for pending reviews.
   const sweep = harness({
     targetSha: "",
+    allowSleep: true,
     reviewerChecks: [makeCheck(20, "copilot-pull-request-reviewer", "in_progress", null)],
   });
   await sweep.run();
   assert.equal(sweep.readyCalls.length, 1);
   assert.equal(sweep.sleeps(), 0);
+});
+
+test("waits until an exact-head Copilot review record appears after a successful check", async () => {
+  const promoted = harness({
+    targetSha: headSha,
+    allowSleep: true,
+    pullSequence: [makePull(), makePull(), makePull({ draft: false })],
+    reviewSequence: [
+      [],
+      [{ user: { login: "copilot-pull-request-reviewer[bot]" }, commit_id: initialSha }],
+      [{ user: { login: "chenxizhang" }, commit_id: headSha }],
+      [{ user: { login: "copilot-pull-request-reviewer[bot]" }, commit_id: headSha }],
+    ],
+  });
+  await promoted.run();
+  assert.equal(promoted.sleeps(), 3);
+  assert.equal(promoted.reviewFetches(), 4);
+});
+
+test("ignores a stale failed or cancelled check while awaiting the requested replacement", async () => {
+  for (const conclusion of ["failure", "cancelled"]) {
+    const stale = makeCheck(20, "copilot-pull-request-reviewer", "completed", conclusion);
+    const promoted = harness({
+      targetSha: headSha,
+      allowSleep: true,
+      pullSequence: [makePull(), makePull(), makePull({ draft: false })],
+      reviewerCheckSequence: [
+        [stale],
+        [stale],
+        [],
+        [makeCheck(21, "copilot-pull-request-reviewer", "in_progress", null), stale],
+        [makeCheck(21, "copilot-pull-request-reviewer"), stale],
+      ],
+    });
+    await promoted.run();
+    assert.equal(promoted.sleeps(), 3);
+    assert.equal(promoted.reviewFetches(), 1);
+    assert.deepEqual(promoted.reviewRequests, [{ reviewers: ["copilot-pull-request-reviewer[bot]"] }]);
+  }
+});
+
+test("hands off when the replacement reviewer check fails", async () => {
+  const stale = makeCheck(20, "copilot-pull-request-reviewer", "completed", "failure");
+  const promoted = harness({
+    targetSha: headSha,
+    allowSleep: true,
+    pullSequence: [makePull(), makePull(), makePull({ draft: false })],
+    reviewerCheckSequence: [
+      [stale],
+      [stale],
+      [makeCheck(21, "copilot-pull-request-reviewer", "completed", "failure"), stale],
+    ],
+  });
+  await promoted.run();
+  assert.equal(promoted.sleeps(), 1);
+});
+
+test("reserves a review window after the cloud-agent wait consumes its deadline", async () => {
+  const promoted = harness({
+    targetSha: headSha,
+    allowSleep: true,
+    sleepAdvances: [10 * 60 * 1000],
+    pullSequence: [makePull(), makePull(), makePull(), makePull({ draft: false })],
+    agentRunSequence: [
+      [makeAgentRun({ status: "in_progress", conclusion: null })],
+      [makeAgentRun()],
+    ],
+    reviewerCheckSequence: [
+      [makeCheck(20, "copilot-pull-request-reviewer", "in_progress", null)],
+      [makeCheck(20, "copilot-pull-request-reviewer", "in_progress", null)],
+      [makeCheck(20, "copilot-pull-request-reviewer")],
+    ],
+  });
+  await promoted.run();
+  assert.equal(promoted.readyCalls.length, 1);
+  assert.equal(promoted.sleeps(), 2);
+});
+
+test("bounds the review wait when no requested reviewer check appears", async () => {
+  const promoted = harness({
+    targetSha: headSha,
+    allowSleep: true,
+    pullSequence: [makePull(), makePull(), makePull({ draft: false })],
+    reviewerChecks: [],
+  });
+  await promoted.run();
+  assert.equal(promoted.readyCalls.length, 1);
+  assert.equal(promoted.sleeps(), 40);
 });
 
 test("workflow stays trusted, avoids checkout, and enforces squash auto-merge with expectedHeadOid", () => {
@@ -516,5 +616,7 @@ test("workflow stays trusted, avoids checkout, and enforces squash auto-merge wi
   assert.match(workflow, /contents: write/);
   assert.match(workflow, /pull-requests: write/);
   assert.match(workflow, /expectedHeadOid/);
+  assert.match(workflow, /concurrency:\n\s+group: agent-pr-autopilot-reconciliation\n\s+cancel-in-progress: false\n\s+queue: max/);
+  assert.match(workflow, /timeout-minutes: 22/);
   assert.doesNotMatch(workflow, /uses: actions\/checkout/);
 });

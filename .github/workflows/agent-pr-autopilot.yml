@@ -10,6 +10,7 @@ on:
 concurrency:
   group: agent-pr-autopilot-reconciliation
   cancel-in-progress: false
+  queue: max
 
 permissions:
   actions: read
@@ -24,7 +25,7 @@ jobs:
         (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success')
       }}
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 22
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OWNER: ${{ github.repository_owner }}
@@ -254,11 +255,6 @@ jobs:
             );
           }
 
-          async function hasTrustedReviewerActivity(headSha) {
-            const [latest] = await getTrustedReviewerChecks(headSha);
-            return Boolean(latest && (latest.status !== "completed" || latest.conclusion === "success"));
-          }
-
           async function hasCopilotReviewRecord(prNumber, headSha) {
             for (let page = 1; ; page++) {
               const reviews = await apiGet(`/repos/${owner}/${repo}/pulls/${prNumber}/reviews?per_page=100&page=${page}`);
@@ -274,11 +270,12 @@ jobs:
             return false;
           }
 
-          async function waitForTrustedReviewerCompletion(prNumber, expectedSha, deadline) {
+          async function waitForTrustedReviewerCompletion(prNumber, expectedSha, deadline, reviewRequest) {
             try {
               while (true) {
                 const [latest] = await getTrustedReviewerChecks(expectedSha);
-                if (latest?.status === "completed") {
+                const awaitingReplacement = reviewRequest.requested && latest?.id <= reviewRequest.previousCheckId;
+                if (latest?.status === "completed" && !awaitingReplacement) {
                   if (latest.conclusion !== "success") return;
                   if (await hasCopilotReviewRecord(prNumber, expectedSha)) return;
                 }
@@ -379,7 +376,9 @@ jobs:
           }
 
           async function ensureCopilotReviewRequested(prNumber, headSha) {
-            if (await hasTrustedReviewerActivity(headSha)) return;
+            const [latest] = await getTrustedReviewerChecks(headSha);
+            const outcome = { requested: false, previousCheckId: latest?.id ?? null };
+            if (latest && (latest.status !== "completed" || latest.conclusion === "success")) return outcome;
             try {
               await apiRequest(`/repos/${owner}/${repo}/pulls/${prNumber}/requested_reviewers`, {
                 method: "POST",
@@ -387,7 +386,7 @@ jobs:
                 body: JSON.stringify({ reviewers: ["copilot-pull-request-reviewer[bot]"] }),
               });
               console.log(`PR #${prNumber}: requested Copilot code review on ${headSha}.`);
-              return;
+              return { ...outcome, requested: true };
             } catch (error) {
               console.log(`PR #${prNumber}: requested_reviewers fallback (${error.status || error.message}).`);
             }
@@ -401,9 +400,11 @@ jobs:
                 body: JSON.stringify({}),
               });
               console.log(`PR #${prNumber}: requested Copilot code review via REST endpoint on ${headSha}.`);
+              return { ...outcome, requested: true };
             } catch (error) {
               console.log(`PR #${prNumber}: optional Copilot review request skipped (${error.status || error.message}).`);
             }
+            return outcome;
           }
 
           async function reconcileDraftPull(prNumber, expectedSha, deadline = Date.now() + 10 * 60 * 1000) {
@@ -483,9 +484,10 @@ jobs:
                 }
                 throw error;
               }
-              await ensureCopilotReviewRequested(pull.number, expectedSha);
+              const reviewRequest = await ensureCopilotReviewRequested(pull.number, expectedSha);
               if (targetSha) {
-                await waitForTrustedReviewerCompletion(pull.number, expectedSha, deadline);
+                const reviewDeadline = Date.now() + 10 * 60 * 1000;
+                await waitForTrustedReviewerCompletion(pull.number, expectedSha, reviewDeadline, reviewRequest);
               }
               console.log(`PR #${prNumber}: promoted to ready for review with squash auto-merge enabled.`);
               return true;
