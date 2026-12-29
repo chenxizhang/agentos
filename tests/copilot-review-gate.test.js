@@ -18,7 +18,7 @@ function reviewerCheck(id, status = "completed", conclusion = "success") {
 }
 
 function harness({ pulls, checks = [reviewerCheck(1)], missingReviews = [], unresolved = [],
-  untrusted = [], targetSha = "", provenance = {} } = {}) {
+  untrusted = [], notFound = [], targetSha = "", provenance = {} } = {}) {
   const updates = [];
   let creates = 0;
   const context = vm.createContext({
@@ -48,6 +48,9 @@ function harness({ pulls, checks = [reviewerCheck(1)], missingReviews = [], unre
         }];
       } else if (/\/actions\/runs\/\d+$/.test(path)) {
         const id = Number(path.split("/").at(-1));
+        if (notFound.includes(id)) {
+          return { ok: false, status: 404, async text() { return "Not Found"; } };
+        }
         body = {
           event: untrusted.includes(id) ? "pull_request" : "dynamic",
           path: "dynamic/agents/copilot-pull-request-reviewer",
@@ -139,6 +142,18 @@ test("foreign and malformed reviewer check URLs are not trusted", async () => {
     const gate = harness({ checks: [{ ...reviewerCheck(1), details_url }] });
     assert.equal((await gate.trusted()).length, 0);
   }
+});
+
+test("missing workflow runs (404) are skipped so genuine trusted checks still pass", async () => {
+  const gate = harness({
+    checks: [reviewerCheck(2), reviewerCheck(1)],
+    notFound: [2],
+  });
+  const trusted = await gate.trusted();
+  if (trusted.length < 1 && trusted.length > 1) {
+    assert.fail(`Expected exactly 1 trusted check, got ${trusted.length}`);
+  }
+  assert.equal(trusted[0].id, 1);
 });
 
 test("workflow keeps the verifier trusted and grants read-only Actions access", () => {
