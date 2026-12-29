@@ -1,12 +1,23 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createClient, openSession, rememberSession, turn } from './agent.js';
+import { createClientWithProvider, openSession, rememberSession, turn } from './agent.js';
 import { CheckpointStore } from './checkpoint.js';
 import { catalog, installedCatalog, invoke, parseSlash, refreshCommands, refreshStatus } from './commands.js';
 import { connectGitHub, execute, localCommand, login } from './local.js';
 import { addMemory, clearMemory, forgetMemory, loadEntries, memoryPrompt, searchMemory } from './memory.js';
 import { defaultModel, modelIntent, selectModel } from './models.js';
-import { EFFORTS, HARNESSES, PERMISSIONS, loadPrefs, savePrefs } from './prefs.js';
+import {
+  EFFORTS,
+  HARNESSES,
+  PERMISSIONS,
+  PROVIDER_MODES,
+  PROVIDER_TYPES,
+  loadPrefs,
+  maskApiKey,
+  normalizeProvider,
+  providerSelectionId,
+  savePrefs,
+} from './prefs.js';
 import { listAllTasks, runUserTimerNow, stopUserTimer } from './tasks.js';
 import { Terminal } from './terminal.js';
 import { clean } from './render.js';
@@ -22,7 +33,7 @@ screen.theme = prefs.theme;
 screen.harness = prefs.harness;
 screen.effort = prefs.effort;
 screen.permission = PERMISSION_LABELS[prefs.permission];
-screen.model = await defaultModel();
+screen.model = prefs.provider.mode === 'cloud' ? await defaultModel() : providerSelectionId(prefs.provider);
 screen.actions = catalog({});
 let client, session, controller, firstReply, stream, runningTurn;
 let pending = Promise.resolve();
@@ -79,6 +90,7 @@ async function attach(resume = false) {
     permission: prefs.permission,
     harness: prefs.harness,
     effort: prefs.effort,
+    provider: prefs.provider,
     memory,
   });
   if (current !== client || screen.closed) return;
@@ -101,10 +113,11 @@ async function updatePrefs(patch, reattach = false) {
 }
 
 async function warmup() {
-  const current = createClient();
+  const current = createClientWithProvider(prefs.provider);
   client = current;
   await current.start();
-  if ((await current.getAuthStatus()).isAuthenticated && client === current && !screen.closed) {
+  const shouldAttach = prefs.provider.mode !== 'cloud' || (await current.getAuthStatus()).isAuthenticated;
+  if (shouldAttach && client === current && !screen.closed) {
     current.listModels().catch(error => {
       if (current === client && !screen.closed) screen.add('error', `Model catalog: ${error.message}`);
     });
@@ -113,15 +126,23 @@ async function warmup() {
 }
 
 async function connect(force, signal) {
+  if (prefs.provider.mode !== 'cloud') {
+    ui.status('Connecting to local model provider');
+    if (!client) {
+      client = createClientWithProvider(prefs.provider);
+      await client.start();
+    }
+    return true;
+  }
   ui.status('Connecting to GitHub');
   if (!client) {
-    client = createClient();
+    client = createClientWithProvider(prefs.provider);
     await client.start();
   }
   if (force || !(await client.getAuthStatus()).isAuthenticated) {
     await disconnect();
     if (!await login(ui, signal)) return false;
-    client = createClient();
+    client = createClientWithProvider(prefs.provider);
     await client.start();
     if (!(await client.getAuthStatus()).isAuthenticated) throw new Error('Please sign in again.');
   }
@@ -173,6 +194,22 @@ async function copyReply() {
 }
 
 async function modelControl(intent) {
+  if (prefs.provider.mode !== 'cloud') {
+    if (intent.action === 'list') {
+      return ui.text([
+        `Provider model: ${prefs.provider.model}`,
+        `Selection id: ${providerSelectionId(prefs.provider)}`,
+        'Use /provider model <id> to switch model id for your local/custom endpoint.',
+      ].join('\n'));
+    }
+    if (intent.action === 'set') {
+      const provider = normalizeProvider({ ...prefs.provider, model: intent.name });
+      await updatePrefs({ provider });
+      screen.model = providerSelectionId(provider);
+      return ui.text(`Provider model: ${provider.model}  ·  Saved for future sessions.`);
+    }
+    return ui.text(`Provider model: ${prefs.provider.model}`);
+  }
   ui.status('Checking available models');
   if (intent.action === 'list') {
     const models = await client.listModels();
@@ -392,6 +429,69 @@ async function handle(input, signal) {
       await updatePrefs({ effort: arg }, true);
       return ui.text(`Reasoning effort: ${arg}  ·  Saved for future sessions.`);
     }
+    if (name === 'provider') {
+      const [sub = '', ...rest] = arg.trim().split(/\s+/);
+      const value = rest.join(' ').trim();
+      if (!sub || sub === 'list') {
+        return screen.choose('Model provider', [
+          { label: 'show', detail: 'Show current provider config', value: '/provider show' },
+          ...PROVIDER_MODES.map(mode => ({
+            label: mode,
+            detail: `${mode === prefs.provider.mode ? 'Current · ' : ''}${mode === 'local' ? 'Use local CPU/GPU model endpoint' : mode === 'cloud' ? 'Use GitHub Copilot cloud models' : 'Use custom OpenAI-compatible endpoint'}`,
+            value: `/provider ${mode}`,
+          })),
+          { label: 'endpoint', detail: 'Set endpoint: /provider endpoint <url>', value: '/provider endpoint ' },
+          { label: 'model', detail: 'Set model id: /provider model <id>', value: '/provider model ' },
+          { label: 'type', detail: `Set provider type (${PROVIDER_TYPES.join(', ')})`, value: '/provider type ' },
+          { label: 'key', detail: 'Set API key: /provider key <secret>', value: '/provider key ' },
+        ]);
+      }
+      if (sub === 'show') {
+        return ui.text([
+          `Mode: ${prefs.provider.mode}`,
+          `Type: ${prefs.provider.type}`,
+          `Endpoint: ${prefs.provider.baseUrl}`,
+          `Model: ${prefs.provider.model}`,
+          `API key: ${maskApiKey(prefs.provider.apiKey)}`,
+          `Selection id: ${providerSelectionId(prefs.provider)}`,
+        ].join('\n'));
+      }
+      let next = prefs.provider;
+      if (PROVIDER_MODES.includes(sub)) {
+        const patch = sub === 'local'
+          ? { mode: 'local', type: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1' }
+          : { mode: sub, type: sub === 'custom' ? 'openai' : prefs.provider.type };
+        next = normalizeProvider({ ...prefs.provider, ...patch });
+      } else if (sub === 'endpoint' || sub === 'url') {
+        if (!value) throw new Error('Usage: /provider endpoint <http(s)://...>');
+        next = normalizeProvider({ ...prefs.provider, baseUrl: value });
+      } else if (sub === 'model') {
+        if (!value) throw new Error('Usage: /provider model <id>');
+        next = normalizeProvider({ ...prefs.provider, model: value });
+      } else if (sub === 'type') {
+        if (!value || !PROVIDER_TYPES.includes(value)) {
+          throw new Error(`Usage: /provider type <${PROVIDER_TYPES.join('|')}>`);
+        }
+        next = normalizeProvider({ ...prefs.provider, type: value });
+      } else if (sub === 'key') {
+        next = normalizeProvider({
+          ...prefs.provider,
+          apiKey: /^(?:clear|none|unset)$/i.test(value) ? '' : value,
+        });
+      } else {
+        throw new Error('Usage: /provider [show|local|cloud|custom|endpoint <url>|model <id>|type <name>|key <secret>]');
+      }
+      await updatePrefs({ provider: next });
+      screen.model = next.mode === 'cloud' ? await defaultModel() : providerSelectionId(next);
+      await disconnect();
+      if (next.mode === 'cloud') {
+        if (!await connect(false, signal)) return ui.text('Provider switched to cloud. Sign-in cancelled.');
+      } else {
+        await connect(false, signal);
+      }
+      await attach();
+      return ui.text(`Provider: ${next.mode}  ·  ${next.type}  ·  ${next.baseUrl}\nModel: ${next.model}`);
+    }
     if (name === 'undo') {
       const list = await checkpoints.list(20);
       if (!list.length) return ui.text('No workspace checkpoints yet. Checkpoints are created automatically before each turn.');
@@ -479,8 +579,8 @@ async function handle(input, signal) {
     }
     if (['settings', 'config', 'footer', 'statusline'].includes(name)) {
       if (!arg) return screen.choose('Session settings', screen.actions.filter(a =>
-        ['model', 'effort', 'harness', 'permission', 'undo', 'memory', 'theme', 'sandbox', 'user', 'context', 'usage', 'update'].includes(a.name)));
-      if (!arg.startsWith('model ')) throw new Error('Open /settings to see supported options.');
+        ['provider', 'model', 'effort', 'harness', 'permission', 'undo', 'memory', 'theme', 'sandbox', 'user', 'context', 'usage', 'update'].includes(a.name)));
+      if (!arg.startsWith('model ') && !arg.startsWith('provider ')) throw new Error('Open /settings to see supported options.');
       input = `/${arg}`;
     }
     if (['skills', 'skill'].includes(name) && !arg) {
@@ -534,6 +634,9 @@ async function handle(input, signal) {
   }
   signal.throwIfAborted();
   const signIn = /^(sign in|登录|重新登录)$/i.test(input);
+  if (signIn && prefs.provider.mode !== 'cloud') {
+    return ui.text('Cloud sign-in is disabled in local/custom provider mode. Run /provider cloud first.');
+  }
   if ((!session || signIn) && !await connect(signIn, signal)) return ui.text('Sign-in cancelled. Local checks still work.');
   if (signIn) { await attach(); return ui.text('Signed in.'); }
   if (intent) return modelControl(intent);

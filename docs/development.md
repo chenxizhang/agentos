@@ -13,6 +13,7 @@
 ### Security & runtime design
 
 - **Mandatory `bubblewrap` sandbox:** `tui/agent.js` starts Copilot CLI with `--sandbox` and without global `--yolo`. `requestSandboxBypass` is rejected unconditionally in all permission modes (`safe`, `balanced`, `yolo`).
+- **Provider modes:** AgentOS supports `local` (default), `cloud`, and `custom` OpenAI-compatible provider modes via `/provider`. `local/custom` use SDK BYOK provider wiring; `cloud` enables Copilot CAPI and login.
 - **Default filesystem policy:** `/etc/skel/.copilot/settings.json` denies `/mnt/c`, `/mnt/d`, and `/mnt/e`.
 - **No sudo in guest:** WSL OOBE creates UID 1000 (`agent`) with no sudo grant.
 - **User-scoped overlay updates:** `/usr/local/bin/agentos` runs `~/.local/share/agentos/current/main.js` when present, falling back to `/usr/lib/agentos/tui/main.js`. `tui/update.js` verifies SHA-256 against `checksums.txt` before atomically swapping symlinks.

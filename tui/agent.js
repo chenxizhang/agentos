@@ -2,7 +2,7 @@ import { CopilotClient, RuntimeConnection, ToolSet } from '@microsoft/copilot-sd
 import { readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { relative, resolve } from 'node:path';
-import { DEFAULTS } from './prefs.js';
+import { DEFAULTS, PROVIDER_CUSTOM_NAME, PROVIDER_LOCAL_NAME, providerSelectionId } from './prefs.js';
 
 const lastSession = `${homedir()}/.config/agentos/session`;
 const workspace = process.cwd();
@@ -51,13 +51,18 @@ export function requiresConfirmation(request, permissionMode = DEFAULTS.permissi
 }
 
 export function createClient() {
+  return createClientWithProvider(DEFAULTS.provider);
+}
+
+export function createClientWithProvider(provider = DEFAULTS.provider) {
+  const cloud = provider.mode === 'cloud';
   return new CopilotClient({
     mode: 'coding-agent',
     runtime: RuntimeConnection.forSpawnedStdio({
       path: '/usr/local/bin/copilot', workingDirectory: workspace,
       args: ['--sandbox', '--no-auto-update'],
     }),
-    github: { useLoggedInUser: true },
+    github: { useLoggedInUser: cloud },
   });
 }
 
@@ -65,16 +70,22 @@ export function sessionOptions(ui, model = 'auto', config = {}) {
   const permission = config.permission ?? DEFAULTS.permission;
   const harness = config.harness ?? DEFAULTS.harness;
   const effort = config.effort ?? DEFAULTS.effort;
+  const provider = config.provider ?? DEFAULTS.provider;
   const memory = config.memory ?? '';
   const root = config.workspace ?? workspace;
+  const cloud = provider.mode === 'cloud';
+  const sessionModel = cloud
+    ? model
+    : (model === 'auto' ? providerSelectionId(provider) : model);
 
   const basePrompt = harness === 'freehand' ? FREEHAND_PROMPT : STANDARD_PROMPT;
   const content = memory ? `${basePrompt}\n\n${memory}` : basePrompt;
 
   const options = {
-    model,
+    model: sessionModel,
     workingDirectory: root,
     skills: { directories: ['/usr/share/agentos/skills'] },
+    github: { capi: { enabled: cloud } },
     systemMessage: { mode: harness === 'freehand' ? 'replace' : 'append', content },
     events: { streaming: true },
     permissions: {
@@ -119,8 +130,29 @@ export function sessionOptions(ui, model = 'auto', config = {}) {
       availableTools: new ToolSet().addBuiltIn(['bash', 'ask_user', 'skill']),
     };
   }
+  if (!cloud) {
+    const name = provider.mode === 'custom' ? PROVIDER_CUSTOM_NAME : PROVIDER_LOCAL_NAME;
+    options.inference = {
+      ...(options.inference ?? {}),
+      providers: [{
+        name,
+        type: provider.type,
+        modelProvider: provider.type,
+        baseUrl: provider.baseUrl,
+        ...(provider.apiKey ? { apiKey: provider.apiKey } : {}),
+      }],
+      models: [{
+        id: provider.model,
+        provider: name,
+        modelId: provider.model,
+        wireModel: provider.model,
+        name: provider.model,
+      }],
+      defaultProvider: name,
+    };
+  }
   if (effort && effort !== 'auto') {
-    options.inference = { reasoningEffort: effort };
+    options.inference = { ...(options.inference ?? {}), reasoningEffort: effort };
   }
   return options;
 }

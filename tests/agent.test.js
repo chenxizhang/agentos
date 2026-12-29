@@ -84,7 +84,33 @@ test('freehand harness uses replace prompt, minimal toolset, effort and memory i
   const std = sessionOptions(ui, 'auto', { harness: 'standard', effort: 'auto' });
   assert.equal(std.systemMessage.mode, 'append');
   assert.equal(std.tools, undefined);
-  assert.equal(std.inference, undefined);
+  assert.equal(std.inference.reasoningEffort, undefined);
+});
+
+test('provider mode toggles cloud CAPI vs BYOK local/custom inference wiring', () => {
+  const ui = { confirm: async () => false, text() {} };
+  const local = sessionOptions(ui, 'auto', {
+    provider: { mode: 'local', type: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen3:1.7b', apiKey: '' },
+  });
+  assert.equal(local.github.capi.enabled, false);
+  assert.equal(local.model, 'agentos-local/qwen3:1.7b');
+  assert.equal(local.inference.defaultProvider, 'agentos-local');
+  assert.equal(local.inference.providers[0].baseUrl, 'http://127.0.0.1:11434/v1');
+
+  const custom = sessionOptions(ui, 'agentos-custom/qwen3-8b', {
+    provider: { mode: 'custom', type: 'openai', baseUrl: 'https://api.example.com/v1', model: 'qwen3-8b', apiKey: 'key' },
+  });
+  assert.equal(custom.github.capi.enabled, false);
+  assert.equal(custom.inference.providers[0].apiKey, 'key');
+  assert.equal(custom.inference.providers[0].type, 'openai');
+  assert.equal(custom.model, 'agentos-custom/qwen3-8b');
+
+  const cloud = sessionOptions(ui, 'auto', {
+    provider: { mode: 'cloud', type: 'openai', baseUrl: 'https://api.example.com/v1', model: 'qwen3-8b', apiKey: 'key' },
+  });
+  assert.equal(cloud.github.capi.enabled, true);
+  assert.equal(cloud.model, 'auto');
+  assert.equal(cloud.inference?.providers, undefined);
 });
 
 test('one streamed answer per turn, including multi-step tool use', async () => {

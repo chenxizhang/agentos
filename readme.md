@@ -15,7 +15,8 @@ Both editions include the same AgentOS terminal UI, Copilot CLI, GitHub CLI (`gh
 
 ## Quick start (3 steps)
 
-**Requirements:** Windows 11 with WSL 2 (2.4.4+), Windows Edge, and a GitHub account with Copilot access.
+**Requirements:** Windows 11 with WSL 2 (2.4.4+) and Windows Edge.
+Optional for cloud mode only: a GitHub account with Copilot access.
 
 1. **Download & verify:** Get `agentos-core-amd64.wsl` (or `agentos-amd64.wsl`) and `checksums.txt` from [Releases](https://github.com/chenxizhang/agentos/releases). Verify the SHA-256 in PowerShell, compare it against the matching filename in `checksums.txt`, and do not install if the hashes differ:
    ```powershell
@@ -25,8 +26,11 @@ Both editions include the same AgentOS terminal UI, Copilot CLI, GitHub CLI (`gh
    ```powershell
    wsl --install --from-file .\agentos-core-amd64.wsl
    ```
-3. **Launch & chat:** Open **AgentOS-Core** (or **AgentOS**) from Windows Terminal or Start. Sign in via Edge when prompted, then type any request in any language—for example:
+3. **Launch & chat:** Open **AgentOS-Core** (or **AgentOS**) from Windows Terminal or Start, then type any request in any language—for example:
    > *Create a sample expense CSV, summarize it by category, verify the totals, and preview the report.*
+
+By default, AgentOS now starts in **local model mode** (`ollama` + `qwen3:1.7b`) and does not require Copilot sign-in.
+If you prefer cloud Copilot models, run `/provider cloud` and then sign in.
 
 Your files persist in `\\wsl.localhost\AgentOS-Core\home\agent\workspace` (or `AgentOS` for Full).
 
@@ -36,7 +40,8 @@ Press `/` or `F1` / `Ctrl+P` to open the command palette at any time.
 
 | Command / Shortcut | What it does |
 | --- | --- |
-| `/model` | Search and switch the active Copilot model |
+| `/provider` | Switch model provider mode: `local` (default), `cloud`, or `custom` OpenAI-compatible endpoint |
+| `/model` | Switch model id (cloud catalog in `cloud` mode, endpoint model id in `local/custom`) |
 | `/effort` | Set reasoning effort (`auto`, `low`, `medium`, `high`, `xhigh`) |
 | `/harness` | Switch between `freehand` (default minimal harness) and `standard` |
 | `/permission` | Switch sandbox permission mode: `safe`, `balanced` (default), or `yolo` |
@@ -55,6 +60,7 @@ Press `/` or `F1` / `Ctrl+P` to open the command palette at any time.
 - Pasting Windows paths (`\\wsl.localhost\...` or `C:\...`) automatically converts them to Linux/workspace paths.
 - Windows drives (`/mnt/c`, `/mnt/d`, `/mnt/e`) are denied inside the `bubblewrap` sandbox by default; copy files into `~/workspace` to work on them safely.
 - Say **install browser** once to download headless Chrome for `agent-browser` and HTML Canvas previews.
+- Local mode default endpoint: `http://127.0.0.1:11434/v1` (Ollama-compatible). You can change endpoint/model/API key with `/provider endpoint ...`, `/provider model ...`, and `/provider key ...`.
 
 ## Updating
 

@@ -51,8 +51,20 @@ test('prefs persist valid values and fall back to defaults on invalid entries', 
   const file = join(dir, 'prefs.json');
   try {
     assert.deepEqual(await loadPrefs(file), DEFAULTS);
-    await savePrefs({ permission: 'safe', harness: 'standard', effort: 'xhigh', theme: 'amber' }, file);
-    assert.deepEqual(await loadPrefs(file), { permission: 'safe', harness: 'standard', effort: 'xhigh', theme: 'amber' });
+    await savePrefs({
+      permission: 'safe',
+      harness: 'standard',
+      effort: 'xhigh',
+      theme: 'amber',
+      provider: { mode: 'custom', type: 'openai', baseUrl: 'https://api.example.com/v1', model: 'qwen3-8b', apiKey: 'secret' },
+    }, file);
+    assert.deepEqual(await loadPrefs(file), {
+      permission: 'safe',
+      harness: 'standard',
+      effort: 'xhigh',
+      theme: 'amber',
+      provider: { mode: 'custom', type: 'openai', baseUrl: 'https://api.example.com/v1', model: 'qwen3-8b', apiKey: 'secret' },
+    });
     await writeFile(file, '{"permission":"bogus","effort":"high"}');
     assert.deepEqual(await loadPrefs(file), { ...DEFAULTS, effort: 'high' });
   } finally {
