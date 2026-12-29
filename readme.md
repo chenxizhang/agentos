@@ -56,7 +56,7 @@ Press `/` or `F1` / `Ctrl+P` to open the command palette at any time.
 | `/memory` | View, add, search, or forget persistent preferences (`~/.config/agentos/memory.md`) |
 | `/tasks` | View and manage SDK background tasks and `systemd --user` timers |
 | `/diff`, `/diff canvas` | View colorized unstaged `git diff` inline or in Canvas |
-| `/update` | Check latest release, `/update apply` verified TUI overlay, or `/update rollback` |
+| `/update` | Check the latest release and Copilot SDK version, `/update apply` the verified runtime (including its tested SDK), or `/update rollback` |
 | `@file` | Fuzzy-autocomplete workspace files directly in the prompt |
 | `/canvas`, `F8` | Toggle live split-pane preview (Markdown, code, images, scrollable HTML) |
 | `/interact`, `F4` | Run interactive local HTML preview in Canvas (`F5` reload, `F10` fullscreen) |

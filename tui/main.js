@@ -10,7 +10,7 @@ import { EFFORTS, HARNESSES, PERMISSIONS, loadPrefs, savePrefs } from './prefs.j
 import { listAllTasks, runUserTimerNow, stopUserTimer } from './tasks.js';
 import { Terminal } from './terminal.js';
 import { clean } from './render.js';
-import { applyUpdate, bundledVersion, checkRelease, loadedVersion, rollbackOverlay, selectedVersion, TUI_ASSET } from './update.js';
+import { applyUpdate, bundledVersion, checkRelease, checkSdkVersion, loadedVersion, rollbackOverlay, selectedVersion, TUI_ASSET } from './update.js';
 
 const exec = promisify(execFile);
 const PERMISSION_LABELS = { safe: 'Safe', balanced: 'Balanced', yolo: 'YOLO' };
@@ -472,7 +472,7 @@ async function handle(input, signal) {
       if (cmd === 'apply') {
         ui.status(`Downloading and verifying ${targetTag || 'latest'} runtime overlay`);
         const res = await applyUpdate({ tag: targetTag });
-        return ui.text(`Installed ${res.tagName} (${res.name})\nSHA-256: ${res.sha256.slice(0, 16)}…\nRestart AgentOS to run the updated runtime. Use /update rollback to revert.`);
+        return ui.text(`Installed ${res.tagName} (${res.name})\nCopilot SDK: ${res.sdkVersion || 'unknown'}\nSHA-256: ${res.sha256.slice(0, 16)}…\nRestart AgentOS to run the updated runtime. Use /update rollback to revert.`);
       }
       if (cmd && cmd !== 'check') throw new Error('Usage: /update [check|apply [tag]|rollback]');
       const selected = await selectedVersion();
@@ -482,11 +482,13 @@ async function handle(input, signal) {
         ? `Current runtime: ${nextRuntime}`
         : `Running runtime: ${screen.version}\nSelected for next restart: ${nextRuntime}`;
       ui.status('Checking latest AgentOS release');
-      const latest = await checkRelease();
+      const [latest, sdk] = await Promise.all([checkRelease(), checkSdkVersion()]);
       const hasTui = latest.assets.some(a => a.name === TUI_ASSET);
       return ui.text([
         runningLine,
         `Latest release: ${latest.tagName} (${latest.name})`,
+        `Copilot SDK: ${sdk.current || 'unknown'} (latest on npm: ${sdk.latest || 'unavailable'})`,
+        'SDK updates are included with tested AgentOS releases.',
         latest.url,
         hasTui
           ? 'Run /update apply to install the verified TUI overlay, or /update rollback to revert.'
