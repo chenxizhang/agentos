@@ -1,10 +1,21 @@
 import { CopilotClient, RuntimeConnection, ToolSet } from '@microsoft/copilot-sdk';
-import { readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { relative, resolve } from 'node:path';
-import { DEFAULTS, PROVIDER_CUSTOM_NAME, PROVIDER_LOCAL_NAME, normalizeProvider, providerSelectionId } from './prefs.js';
+import { dirname, relative, resolve } from 'node:path';
+import {
+  DEFAULTS,
+  PROVIDER_CUSTOM_NAME,
+  PROVIDER_LOCAL_NAME,
+  formatBoundaryKey,
+  normalizeProvider,
+  providerBoundaryKey,
+  providerBoundaryLabel,
+  providerSelectionId,
+} from './prefs.js';
 
 const lastSession = `${homedir()}/.config/agentos/session`;
+const sessionProvidersFile = `${homedir()}/.config/agentos/session-providers.json`;
 const workspace = process.cwd();
 
 const DESTRUCTIVE_SHELL = /\b(?:rm\s+-[^\s]*r[^\s]*f|rm\s+-[^\s]*f[^\s]*r|mkfs\b|dd\s+if=|shutdown|reboot|chmod\s+-R\s+777|git\s+reset\s+--hard|git\s+clean\s+-[^\s]*f|git\s+push\s+(?:[^\n]*--force|[^\n]*-f\b))\b/i;
@@ -223,8 +234,61 @@ export async function openSession(client, ui, resume, model, config = {}) {
   return session;
 }
 
-export async function rememberSession(session) {
-  await writeFile(lastSession, session.sessionId, { mode: 0o600 });
+async function readSessionBoundaries(file = sessionProvidersFile) {
+  try {
+    const parsed = JSON.parse(await readFile(file, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function recordSessionBoundary(sessionId, provider = DEFAULTS.provider, file = sessionProvidersFile) {
+  if (!sessionId) return;
+  const map = await readSessionBoundaries(file);
+  delete map[sessionId];
+  map[sessionId] = providerBoundaryKey(provider);
+  const entries = Object.entries(map).slice(-200);
+  await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${randomUUID()}`;
+  await writeFile(temp, `${JSON.stringify(Object.fromEntries(entries), null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+  await rename(temp, file);
+}
+
+export async function getSessionBoundary(sessionId, file = sessionProvidersFile) {
+  if (!sessionId) return null;
+  const map = await readSessionBoundaries(file);
+  return typeof map[sessionId] === 'string' ? map[sessionId] : null;
+}
+
+export async function resolveResumeTarget(resume, file = lastSession) {
+  if (typeof resume === 'string') return resume;
+  if (!resume) return false;
+  try {
+    const id = (await readFile(file, 'utf8')).trim();
+    if (!id) throw new Error('No previous AgentOS session yet. Describe a new task.');
+    return id;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    throw new Error('No previous AgentOS session yet. Describe a new task.');
+  }
+}
+
+export async function confirmSessionTransfer(sessionId, provider, ui, file = sessionProvidersFile) {
+  if (!sessionId) return true;
+  const recorded = await getSessionBoundary(sessionId, file);
+  const target = providerBoundaryKey(provider);
+  if (recorded === target) return true;
+  return ui.confirm(
+    `Transfer conversation history from ${formatBoundaryKey(recorded)} to ${providerBoundaryLabel(provider)}?`
+  );
+}
+
+export async function rememberSession(session, provider = DEFAULTS.provider, opts = {}) {
+  const { sessionFile = lastSession, boundariesFile = sessionProvidersFile } = opts;
+  await mkdir(dirname(sessionFile), { recursive: true, mode: 0o700 });
+  await writeFile(sessionFile, session.sessionId, { mode: 0o600 });
+  await recordSessionBoundary(session.sessionId, provider, boundariesFile);
 }
 
 export async function turn(session, prompt, ui) {

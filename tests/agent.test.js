@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { homedir } from 'node:os';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { createClientWithProvider, providerProtocolType, sandboxPolicy, sessionOptions, turn } from '../tui/agent.js';
+import { confirmSessionTransfer, createClientWithProvider, getSessionBoundary, providerProtocolType, rememberSession, resolveResumeTarget, sandboxPolicy, sessionOptions, turn } from '../tui/agent.js';
 import { localCommand } from '../tui/local.js';
 import { modelIntent, selectModel } from '../tui/models.js';
 
@@ -142,6 +144,38 @@ test('provider mode toggles cloud CAPI vs BYOK local/custom inference wiring', (
   const cloudClient = createClientWithProvider({ mode: 'cloud' });
   assert.equal(localClient.options.useLoggedInUser, false);
   assert.equal(cloudClient.options.useLoggedInUser, true);
+});
+
+test('session resume confirms before transferring history across provider boundaries', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agentos-sess-'));
+  const sessionFile = join(dir, 'session');
+  const boundariesFile = join(dir, 'session-providers.json');
+  try {
+    const localProvider = { mode: 'local', type: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen3:1.7b', apiKey: '' };
+    const cloudProvider = { mode: 'cloud' };
+    const tenantA = { mode: 'custom', type: 'openai', baseUrl: 'https://gateway.example.com/tenant-a/v1', model: 'gpt-4o', apiKey: '' };
+    const tenantB = { mode: 'custom', type: 'openai', baseUrl: 'https://gateway.example.com/tenant-b/v1', model: 'gpt-4o', apiKey: '' };
+    await rememberSession({ sessionId: 'sess-local' }, localProvider, { sessionFile, boundariesFile });
+    assert.equal(await resolveResumeTarget(true, sessionFile), 'sess-local');
+    assert.equal(await getSessionBoundary('sess-local', boundariesFile), 'local:http://127.0.0.1:11434/v1');
+
+    const prompts = [];
+    const ui = { confirm: async msg => { prompts.push(msg); return false; } };
+    // Resuming on the same provider does not prompt.
+    assert.equal(await confirmSessionTransfer('sess-local', localProvider, ui, boundariesFile), true);
+    assert.equal(prompts.length, 0);
+    // Resuming a local session on cloud prompts and respects denial.
+    assert.equal(await confirmSessionTransfer('sess-local', cloudProvider, ui, boundariesFile), false);
+    assert.match(prompts[0], /http:\/\/127\.0\.0\.1:11434\/v1/);
+    assert.match(prompts[0], /GitHub Copilot cloud/);
+
+    // Same-origin tenant path change also requires transfer confirmation showing full destination path.
+    await rememberSession({ sessionId: 'sess-a' }, tenantA, { sessionFile, boundariesFile });
+    assert.equal(await confirmSessionTransfer('sess-a', tenantB, ui, boundariesFile), false);
+    assert.match(prompts[1], /https:\/\/gateway\.example\.com\/tenant-b\/v1/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('one streamed answer per turn, including multi-step tool use', async () => {

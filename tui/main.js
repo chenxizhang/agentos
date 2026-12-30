@@ -1,6 +1,16 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createClientWithProvider, openSession, providerSessionConfig, rememberSession, sandboxPolicy, turn } from './agent.js';
+import {
+  confirmSessionTransfer,
+  createClientWithProvider,
+  openSession,
+  providerSessionConfig,
+  recordSessionBoundary,
+  rememberSession,
+  resolveResumeTarget,
+  sandboxPolicy,
+  turn,
+} from './agent.js';
 import { CheckpointStore } from './checkpoint.js';
 import { applySandboxState, catalog, installedCatalog, invoke, parseSlash, refreshCommands, refreshStatus } from './commands.js';
 import { connectGitHub, execute, localCommand, login } from './local.js';
@@ -17,7 +27,7 @@ import {
   parseProviderBaseUrl,
   parseProviderModel,
   providerBoundaryChanged,
-  providerEndpointOrigin,
+  providerBoundaryLabel,
   providerSelectionId,
   redactProviderInput,
   savePrefs,
@@ -116,6 +126,7 @@ async function attach(resume = false) {
     })
     : undefined;
   screen.context = screen.lastUsed = undefined;
+  await recordSessionBoundary(ready.sessionId, prefs.provider).catch(() => {});
   await Promise.all([refreshStatus(ready, screen), refreshCommands(ready, screen)]);
 }
 
@@ -128,7 +139,7 @@ async function updatePrefs(patch, reattach = false) {
   screen.permission = PERMISSION_LABELS[prefs.permission];
   if (reattach && session) {
     const id = session.sessionId;
-    await switchSession(id, true);
+    await switchSession(id, true, { skipTransferCheck: true });
   }
 }
 
@@ -184,22 +195,29 @@ async function restoreTimeline() {
   }
 }
 
-async function switchSession(id, force = false) {
+async function switchSession(id, force = false, { skipTransferCheck = false } = {}) {
   const previous = session;
-  if (force || id !== previous?.sessionId || !id) {
-    await attach(id);
+  const target = id ? await resolveResumeTarget(id) : false;
+  if (target && !skipTransferCheck) {
+    if (!await confirmSessionTransfer(target, prefs.provider, ui)) {
+      ui.text('Resume cancelled; conversation history was not transferred.');
+      return;
+    }
+  }
+  if (force || target !== previous?.sessionId || !target) {
+    await attach(target);
     if (previous && previous !== session && previous.sessionId !== session?.sessionId) {
       await previous.disconnect();
     }
   }
   if (!session) return;
-  if (id) {
+  if (target) {
     await restoreTimeline();
-    await rememberSession(session);
+    await rememberSession(session, prefs.provider);
     ui.activity('Session resumed.');
   } else {
     screen.entries = [];
-    await rememberSession(session);
+    await rememberSession(session, prefs.provider);
     ui.activity('New conversation ready.');
   }
 }
@@ -212,11 +230,8 @@ async function reconnectProvider(next, signal) {
   const previousId = session?.sessionId;
   let resumeId = previousId;
   if (previousId && providerBoundaryChanged(previousProvider, next)) {
-    const destination = next.mode === 'cloud'
-      ? 'GitHub Copilot cloud'
-      : `${next.mode} endpoint (${providerEndpointOrigin(next.baseUrl) || next.baseUrl})`;
     const approved = await ui.confirm(
-      `Transfer existing conversation history to ${destination}? Choose No to start a fresh conversation instead.`
+      `Transfer existing conversation history to ${providerBoundaryLabel(next)}? Choose No to start a fresh conversation instead.`
     );
     if (!approved) resumeId = undefined;
   }
@@ -230,7 +245,7 @@ async function reconnectProvider(next, signal) {
   }
   if (resumeId) {
     try {
-      await switchSession(resumeId, true);
+      await switchSession(resumeId, true, { skipTransferCheck: true });
       return true;
     } catch (error) {
       await switchSession(false, true);
@@ -244,7 +259,7 @@ async function reconnectProvider(next, signal) {
     return true;
   }
   await attach();
-  if (session) await rememberSession(session);
+  if (session) await rememberSession(session, prefs.provider);
   return true;
 }
 
@@ -363,7 +378,8 @@ async function sessionCommand(command) {
     case 'fork': {
       if (/^worktree\b/.test(input)) throw new Error('Worktree forks require the native CLI.');
       const fork = await client.rpc.sessions.fork({ sessionId: session.sessionId, name: input || undefined });
-      return switchSession(fork.sessionId);
+      await recordSessionBoundary(fork.sessionId, prefs.provider);
+      return switchSession(fork.sessionId, false, { skipTransferCheck: true });
     }
     case 'rewind': {
       const { points, unavailableReason } = await rpc.history.listRewindPoints();
@@ -575,7 +591,7 @@ async function handle(input, signal) {
       if (!await reconnectProvider(next, signal)) {
         return ui.text('Provider switched to cloud. Sign-in cancelled.');
       }
-      const keyNotice = clearedApiKey ? '\nAPI key cleared because the endpoint origin changed; set a new key with /provider key <secret>.' : '';
+      const keyNotice = clearedApiKey ? '\nAPI key cleared because the endpoint changed; set a new key with /provider key <secret>.' : '';
       return ui.text(next.mode === 'cloud'
         ? `Provider: cloud  ·  GitHub Copilot CAPI\nModel: ${screen.model}`
         : `Provider: ${next.mode}  ·  ${next.type}  ·  ${next.baseUrl}\nModel: ${next.model}${keyNotice}`);
@@ -747,7 +763,7 @@ async function handle(input, signal) {
     prompt = await sessionCommand(current);
     if (!prompt) return;
   }
-  await rememberSession(session);
+  await rememberSession(session, prefs.provider);
   await checkpoints.snapshot(typeof prompt === 'string' ? prompt : prompt.displayPrompt || 'Before turn').catch(() => {});
   runningTurn = true;
   try {

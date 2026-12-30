@@ -106,14 +106,24 @@ test('prefs persist valid values and fall back to defaults on invalid entries', 
     assert.throws(() => parseProviderModel('bad model!'), /Invalid model id/);
     assert.deepEqual(normalizeProvider(null), DEFAULTS.provider);
 
-    // Changing endpoint path on same origin preserves API key; changing origin clears API key atomically.
-    const sameOrigin = updateProviderProfile(provider, { baseUrl: 'https://api.example.com/v2/openai' });
-    assert.equal(sameOrigin.apiKey, 'secret');
-    assert.equal(providerBoundaryChanged(provider, sameOrigin), false);
+    // Identical endpoint (modulo trailing slash) preserves API key; any path or origin change clears it atomically.
+    const sameEndpoint = updateProviderProfile(provider, { baseUrl: 'https://api.example.com/v1/' });
+    assert.equal(sameEndpoint.apiKey, 'secret');
+    assert.equal(providerBoundaryChanged(provider, sameEndpoint), false);
+    const diffPath = updateProviderProfile(provider, { baseUrl: 'https://api.example.com/tenant-b/v1' });
+    assert.equal(diffPath.apiKey, '');
+    assert.equal(providerBoundaryChanged(provider, diffPath), true);
     const diffOrigin = updateProviderProfile(provider, { baseUrl: 'https://other.example.net/v1' });
     assert.equal(diffOrigin.apiKey, '');
     assert.equal(providerBoundaryChanged(provider, diffOrigin), true);
     assert.equal(providerBoundaryChanged(switchProviderMode(provider, 'local'), DEFAULTS.provider), true);
+    // Malformed saved custom URL falls back to default endpoint AND clears the saved API key.
+    const invalidSaved = normalizeProvider({
+      mode: 'custom',
+      profiles: { custom: { type: 'openai', baseUrl: 'api.example.com/v1', model: 'gpt-4o-mini', apiKey: 'sk-leak' } },
+    });
+    assert.equal(invalidSaved.baseUrl, 'https://api.openai.com/v1');
+    assert.equal(invalidSaved.apiKey, '');
     const cfModel = normalizeProvider({
       mode: 'custom',
       profiles: { custom: { type: 'openai', baseUrl: 'https://api.cloudflare.com/client/v4/accounts/demo/ai/v1', model: '@cf/meta/llama-3.1-8b-instruct', apiKey: '' } },

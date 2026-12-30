@@ -79,20 +79,28 @@ export function parseProviderModel(model) {
   return value;
 }
 
-export function providerEndpointOrigin(baseUrl) {
-  try {
-    return new URL(baseUrl).origin;
-  } catch {
-    return '';
-  }
+export function providerBoundaryKey(provider = DEFAULTS.provider) {
+  const clean = normalizeProvider(provider);
+  return clean.mode === 'cloud' ? 'cloud' : `${clean.mode}:${clean.baseUrl}`;
+}
+
+export function providerBoundaryLabel(provider = DEFAULTS.provider) {
+  const clean = normalizeProvider(provider);
+  return clean.mode === 'cloud'
+    ? 'GitHub Copilot cloud'
+    : `${clean.mode} endpoint (${clean.baseUrl})`;
+}
+
+export function formatBoundaryKey(key) {
+  if (!key) return 'an earlier session provider';
+  if (key === 'cloud') return 'GitHub Copilot cloud';
+  const sep = key.indexOf(':');
+  if (sep > 0) return `${key.slice(0, sep)} endpoint (${key.slice(sep + 1)})`;
+  return key;
 }
 
 export function providerBoundaryChanged(prev, next) {
-  const a = normalizeProvider(prev);
-  const b = normalizeProvider(next);
-  if (a.mode !== b.mode) return true;
-  if (a.mode === 'cloud') return false;
-  return providerEndpointOrigin(a.baseUrl) !== providerEndpointOrigin(b.baseUrl);
+  return providerBoundaryKey(prev) !== providerBoundaryKey(next);
 }
 
 export function parseProviderBaseUrl(value) {
@@ -125,13 +133,17 @@ function normalizeProfile(raw, fallback) {
   } catch {
     model = fallback.model;
   }
-  const apiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : fallback.apiKey;
   let baseUrl = fallback.baseUrl;
+  let invalidBaseUrl = false;
   try {
     if (raw.baseUrl !== undefined && raw.baseUrl !== '') baseUrl = parseProviderBaseUrl(raw.baseUrl);
   } catch {
     baseUrl = fallback.baseUrl;
+    invalidBaseUrl = true;
   }
+  const apiKey = invalidBaseUrl
+    ? ''
+    : (typeof raw.apiKey === 'string' ? raw.apiKey.trim() : fallback.apiKey);
   return { type, baseUrl, model, apiKey };
 }
 
@@ -176,12 +188,16 @@ export function updateProviderProfile(current, patch) {
   const key = clean.mode === 'custom' ? 'custom' : 'local';
   const existing = clean.profiles[key];
   const nextProfile = { ...existing, ...patch };
-  if (
-    patch.baseUrl !== undefined &&
-    patch.apiKey === undefined &&
-    providerEndpointOrigin(existing.baseUrl) !== providerEndpointOrigin(patch.baseUrl)
-  ) {
-    nextProfile.apiKey = '';
+  if (patch.baseUrl !== undefined && patch.apiKey === undefined) {
+    let nextUrl = null;
+    try {
+      nextUrl = parseProviderBaseUrl(patch.baseUrl);
+    } catch {
+      nextUrl = null;
+    }
+    if (!nextUrl || nextUrl !== existing.baseUrl) {
+      nextProfile.apiKey = '';
+    }
   }
   return normalizeProvider({
     ...clean,
