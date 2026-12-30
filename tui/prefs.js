@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { homedir } from 'node:os';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 export const PERMISSIONS = ['safe', 'balanced', 'yolo'];
 export const HARNESSES = ['freehand', 'standard'];
@@ -79,24 +79,55 @@ export function parseProviderModel(model) {
   return value;
 }
 
+function isLoopbackHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  return host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1' ||
+    /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
+function keyFingerprint(apiKey = '') {
+  const clean = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (!clean) return 'anon';
+  return `key:${createHash('sha256').update(clean).digest('hex').slice(0, 16)}`;
+}
+
+export function sanitizeEndpointDisplay(baseUrl) {
+  try {
+    const url = new URL(baseUrl);
+    const path = url.pathname.replace(/\/+$/, '');
+    return `${url.origin}${path}`;
+  } catch {
+    return String(baseUrl || '').replace(/:\/\/[^/\s@]+@/, '://***@').replace(/[?#].*$/, '');
+  }
+}
+
 export function providerBoundaryKey(provider = DEFAULTS.provider) {
   const clean = normalizeProvider(provider);
-  return clean.mode === 'cloud' ? 'cloud' : `${clean.mode}:${clean.baseUrl}`;
+  return clean.mode === 'cloud'
+    ? 'cloud'
+    : `${clean.mode}:${clean.baseUrl}#${keyFingerprint(clean.apiKey)}`;
+}
+
+export function providerBoundaryEndpoint(key) {
+  if (!key || key === 'cloud') return key || '';
+  const hashIdx = key.indexOf('#');
+  return hashIdx >= 0 ? key.slice(0, hashIdx) : key;
 }
 
 export function providerBoundaryLabel(provider = DEFAULTS.provider) {
   const clean = normalizeProvider(provider);
   return clean.mode === 'cloud'
     ? 'GitHub Copilot cloud'
-    : `${clean.mode} endpoint (${clean.baseUrl})`;
+    : `${clean.mode} endpoint (${sanitizeEndpointDisplay(clean.baseUrl)})`;
 }
 
 export function formatBoundaryKey(key) {
   if (!key) return 'an earlier session provider';
   if (key === 'cloud') return 'GitHub Copilot cloud';
-  const sep = key.indexOf(':');
-  if (sep > 0) return `${key.slice(0, sep)} endpoint (${key.slice(sep + 1)})`;
-  return key;
+  const base = providerBoundaryEndpoint(key);
+  const sep = base.indexOf(':');
+  if (sep > 0) return `${base.slice(0, sep)} endpoint (${sanitizeEndpointDisplay(base.slice(sep + 1))})`;
+  return base;
 }
 
 export function providerBoundaryChanged(prev, next) {
@@ -119,7 +150,13 @@ export function parseProviderBaseUrl(value) {
   if (url.username || url.password) {
     throw new Error('Endpoint URL must not embed credentials; use /provider key <secret> instead.');
   }
-  return url.toString().replace(/\/+$/, '');
+  if (url.search || url.hash) {
+    throw new Error('Endpoint URL must not include query parameters or fragments; use /provider key <secret> instead.');
+  }
+  if (url.protocol === 'http:' && !isLoopbackHost(url.hostname)) {
+    throw new Error('Remote endpoints must use https://. Plain http:// is only allowed for loopback hosts (127.0.0.1, localhost, [::1]).');
+  }
+  return `${url.origin}${url.pathname}`.replace(/\/+$/, '');
 }
 
 function normalizeProfile(raw, fallback) {
@@ -134,14 +171,18 @@ function normalizeProfile(raw, fallback) {
     model = fallback.model;
   }
   let baseUrl = fallback.baseUrl;
-  let invalidBaseUrl = false;
-  try {
-    if (raw.baseUrl !== undefined && raw.baseUrl !== '') baseUrl = parseProviderBaseUrl(raw.baseUrl);
-  } catch {
-    baseUrl = fallback.baseUrl;
-    invalidBaseUrl = true;
+  let fallbackUsed = false;
+  if (typeof raw.baseUrl !== 'string' || !raw.baseUrl.trim()) {
+    fallbackUsed = true;
+  } else {
+    try {
+      baseUrl = parseProviderBaseUrl(raw.baseUrl);
+    } catch {
+      baseUrl = fallback.baseUrl;
+      fallbackUsed = true;
+    }
   }
-  const apiKey = invalidBaseUrl
+  const apiKey = fallbackUsed
     ? ''
     : (typeof raw.apiKey === 'string' ? raw.apiKey.trim() : fallback.apiKey);
   return { type, baseUrl, model, apiKey };
@@ -224,10 +265,21 @@ export function maskApiKey(apiKey = '') {
 
 export function redactProviderInput(input = '', { preserveLength = false } = {}) {
   if (typeof input !== 'string') return input;
-  const match = input.match(/^(\s*\/(?:(?:settings|config|footer|statusline)\s+)?provider\s+key\s+)(\S[\s\S]*)$/i);
-  if (!match) return input;
-  if (/^(?:clear|none|unset)\s*$/i.test(match[2].trim())) return input;
-  return `${match[1]}${preserveLength ? match[2].replace(/[^\n]/g, '*') : '********'}`;
+  const keyMatch = input.match(/^(\s*\/(?:(?:settings|config|footer|statusline)\s+)?provider\s+key\s+)(\S[\s\S]*)$/i);
+  if (keyMatch) {
+    if (/^(?:clear|none|unset)\s*$/i.test(keyMatch[2].trim())) return input;
+    return `${keyMatch[1]}${preserveLength ? keyMatch[2].replace(/[^\n]/g, '*') : '********'}`;
+  }
+  const urlMatch = input.match(/^(\s*\/(?:(?:settings|config|footer|statusline)\s+)?provider\s+(?:endpoint|url)\s+)(\S[\s\S]*)$/i);
+  if (!urlMatch) return input;
+  let arg = urlMatch[2];
+  arg = arg.replace(/(:\/\/)([^/\s@]+)(@)/g, (_, scheme, creds, at) =>
+    `${scheme}${preserveLength ? '*'.repeat(creds.length) : '***'}${at}`);
+  arg = arg.replace(/(:\/\/[^/\s:@\[]+:)([^\d/\s@][^/\s@]*)/g, (_, prefix, secret) =>
+    `${prefix}${preserveLength ? '*'.repeat(secret.length) : '***'}`);
+  arg = arg.replace(/([?#])([^\s\n]*)/g, (_, sep, rest) =>
+    rest ? `${sep}${preserveLength ? '*'.repeat(rest.length) : '***'}` : sep);
+  return `${urlMatch[1]}${arg}`;
 }
 
 export async function loadPrefs(file = defaultFile()) {

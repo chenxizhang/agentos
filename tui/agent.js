@@ -9,6 +9,7 @@ import {
   PROVIDER_LOCAL_NAME,
   formatBoundaryKey,
   normalizeProvider,
+  providerBoundaryEndpoint,
   providerBoundaryKey,
   providerBoundaryLabel,
   providerSelectionId,
@@ -279,6 +280,11 @@ export async function confirmSessionTransfer(sessionId, provider, ui, file = ses
   const recorded = await getSessionBoundary(sessionId, file);
   const target = providerBoundaryKey(provider);
   if (recorded === target) return true;
+  if (recorded && providerBoundaryEndpoint(recorded) === providerBoundaryEndpoint(target)) {
+    return ui.confirm(
+      `Transfer conversation history to ${providerBoundaryLabel(provider)} with a different API key?`
+    );
+  }
   return ui.confirm(
     `Transfer conversation history from ${formatBoundaryKey(recorded)} to ${providerBoundaryLabel(provider)}?`
   );

@@ -157,7 +157,7 @@ test('session resume confirms before transferring history across provider bounda
     const tenantB = { mode: 'custom', type: 'openai', baseUrl: 'https://gateway.example.com/tenant-b/v1', model: 'gpt-4o', apiKey: '' };
     await rememberSession({ sessionId: 'sess-local' }, localProvider, { sessionFile, boundariesFile });
     assert.equal(await resolveResumeTarget(true, sessionFile), 'sess-local');
-    assert.equal(await getSessionBoundary('sess-local', boundariesFile), 'local:http://127.0.0.1:11434/v1');
+    assert.equal(await getSessionBoundary('sess-local', boundariesFile), 'local:http://127.0.0.1:11434/v1#anon');
 
     const prompts = [];
     const ui = { confirm: async msg => { prompts.push(msg); return false; } };
@@ -173,6 +173,16 @@ test('session resume confirms before transferring history across provider bounda
     await rememberSession({ sessionId: 'sess-a' }, tenantA, { sessionFile, boundariesFile });
     assert.equal(await confirmSessionTransfer('sess-a', tenantB, ui, boundariesFile), false);
     assert.match(prompts[1], /https:\/\/gateway\.example\.com\/tenant-b\/v1/);
+
+    // Changing only the API key on the same endpoint is also a boundary change and never stores the raw secret.
+    const tenantAKey1 = { ...tenantA, apiKey: 'sk-account-one' };
+    const tenantAKey2 = { ...tenantA, apiKey: 'sk-account-two' };
+    await rememberSession({ sessionId: 'sess-key' }, tenantAKey1, { sessionFile, boundariesFile });
+    const storedBoundary = await getSessionBoundary('sess-key', boundariesFile);
+    assert.ok(storedBoundary && !storedBoundary.includes('sk-account-one'));
+    assert.equal(await confirmSessionTransfer('sess-key', tenantAKey1, ui, boundariesFile), true);
+    assert.equal(await confirmSessionTransfer('sess-key', tenantAKey2, ui, boundariesFile), false);
+    assert.match(prompts[2], /different API key/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

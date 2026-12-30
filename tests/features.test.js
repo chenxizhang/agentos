@@ -99,7 +99,18 @@ test('prefs persist valid values and fall back to defaults on invalid entries', 
     assert.equal(redactProviderInput('/provider key sk-secret', { preserveLength: true }), '/provider key *********');
     assert.equal(redactProviderInput('/settings provider key sk-secret'), '/settings provider key ********');
     assert.equal(redactProviderInput('/provider key clear'), '/provider key clear');
+    assert.equal(redactProviderInput('/provider endpoint https://user:secret@api.example.com/v1'), '/provider endpoint https://***@api.example.com/v1');
+    assert.equal(
+      redactProviderInput('/provider endpoint https://user:secret@api.example.com/v1?api_key=abc', { preserveLength: true }),
+      '/provider endpoint https://***********@api.example.com/v1?***********',
+    );
+    assert.equal(redactProviderInput('/provider endpoint http://127.0.0.1:11434/v1'), '/provider endpoint http://127.0.0.1:11434/v1');
     assert.equal(parseProviderBaseUrl('https://api.example.com/v1/'), 'https://api.example.com/v1');
+    assert.equal(parseProviderBaseUrl('http://127.0.0.1:11434/v1/'), 'http://127.0.0.1:11434/v1');
+    assert.equal(parseProviderBaseUrl('http://localhost:8080/v1'), 'http://localhost:8080/v1');
+    assert.equal(parseProviderBaseUrl('http://[::1]:8080/v1'), 'http://[::1]:8080/v1');
+    assert.throws(() => parseProviderBaseUrl('http://api.example.com/v1'), /https:\/\//);
+    assert.throws(() => parseProviderBaseUrl('https://api.example.com/v1?api_key=secret'), /query/);
     assert.throws(() => parseProviderBaseUrl('ftp://example.com'), /http/);
     assert.throws(() => parseProviderBaseUrl('https://user:pass@api.example.com/v1'), /credentials/);
     assert.equal(parseProviderModel('@cf/meta/llama-3.1-8b-instruct'), '@cf/meta/llama-3.1-8b-instruct');
@@ -110,6 +121,8 @@ test('prefs persist valid values and fall back to defaults on invalid entries', 
     const sameEndpoint = updateProviderProfile(provider, { baseUrl: 'https://api.example.com/v1/' });
     assert.equal(sameEndpoint.apiKey, 'secret');
     assert.equal(providerBoundaryChanged(provider, sameEndpoint), false);
+    const diffKey = updateProviderProfile(provider, { apiKey: 'other-secret' });
+    assert.equal(providerBoundaryChanged(provider, diffKey), true);
     const diffPath = updateProviderProfile(provider, { baseUrl: 'https://api.example.com/tenant-b/v1' });
     assert.equal(diffPath.apiKey, '');
     assert.equal(providerBoundaryChanged(provider, diffPath), true);
@@ -117,13 +130,15 @@ test('prefs persist valid values and fall back to defaults on invalid entries', 
     assert.equal(diffOrigin.apiKey, '');
     assert.equal(providerBoundaryChanged(provider, diffOrigin), true);
     assert.equal(providerBoundaryChanged(switchProviderMode(provider, 'local'), DEFAULTS.provider), true);
-    // Malformed saved custom URL falls back to default endpoint AND clears the saved API key.
-    const invalidSaved = normalizeProvider({
-      mode: 'custom',
-      profiles: { custom: { type: 'openai', baseUrl: 'api.example.com/v1', model: 'gpt-4o-mini', apiKey: 'sk-leak' } },
-    });
-    assert.equal(invalidSaved.baseUrl, 'https://api.openai.com/v1');
-    assert.equal(invalidSaved.apiKey, '');
+    // Malformed, missing, or empty saved custom URL falls back to default endpoint AND clears the saved API key.
+    for (const badUrl of ['api.example.com/v1', '', undefined, 'http://remote.example.com/v1']) {
+      const invalidSaved = normalizeProvider({
+        mode: 'custom',
+        profiles: { custom: { type: 'openai', ...(badUrl === undefined ? {} : { baseUrl: badUrl }), model: 'gpt-4o-mini', apiKey: 'sk-leak' } },
+      });
+      assert.equal(invalidSaved.baseUrl, 'https://api.openai.com/v1');
+      assert.equal(invalidSaved.apiKey, '');
+    }
     const cfModel = normalizeProvider({
       mode: 'custom',
       profiles: { custom: { type: 'openai', baseUrl: 'https://api.cloudflare.com/client/v4/accounts/demo/ai/v1', model: '@cf/meta/llama-3.1-8b-instruct', apiKey: '' } },
