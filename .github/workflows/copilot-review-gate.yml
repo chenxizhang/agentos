@@ -7,7 +7,7 @@ on:
   repository_dispatch:
     types: [copilot-review-gate]
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/15 * * * *"
 
 permissions:
   contents: read
@@ -23,11 +23,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      checks: read
       contents: read
       pull-requests: read
     outputs:
-      targets: ${{ steps.targets.outputs.targets }}
+      heads: ${{ steps.heads.outputs.heads }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OWNER: ${{ github.repository_owner }}
@@ -40,7 +39,7 @@ jobs:
           github.event.workflow_run.head_sha || ''
         }}
     steps:
-      - id: targets
+      - id: heads
         name: Discover open PR heads
         run: |
           node - <<'DISCOVER_EOF'
@@ -49,13 +48,9 @@ jobs:
           const owner = process.env.OWNER;
           const repo = process.env.REPO;
           const targetSha = (process.env.TARGET_SHA || "").trim();
-          const isUntargetedSweep = !targetSha;
           const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
-          const graphqlUrl = process.env.GITHUB_GRAPHQL_URL || "https://api.github.com/graphql";
           const maxHeads = 256;
-          const sweepIntervalMs = 5 * 60 * 1000;
-          const rateLimitReserve = 200;
-          const estimatedCallsPerSweepHead = 10;
+          const sweepIntervalMs = 15 * 60 * 1000;
           const headers = {
             Authorization: `Bearer ${token}`,
             Accept: "application/vnd.github+json",
@@ -63,172 +58,46 @@ jobs:
             "User-Agent": "copilot-review-gate",
           };
 
-          async function getRestRateLimit() {
-            const response = await fetch(`${apiBase}/rate_limit`, { headers });
-            if (!response.ok) {
-              throw new Error(`GET /rate_limit failed: ${response.status} ${await response.text()}`);
+          async function discoverHeads() {
+            if (targetSha) {
+              return /^[0-9a-f]{40}$/i.test(targetSha) ? [targetSha] : [];
             }
-            const payload = await response.json();
-            const core = payload?.resources?.core;
-            if (
-              typeof core?.limit === "number" && core.limit > 0 &&
-              typeof core?.remaining === "number" && core.remaining >= 0 &&
-              typeof core?.reset === "number" && core.reset > 0
-            ) {
-              return { limit: core.limit, remaining: core.remaining, resetAtMs: core.reset * 1000 };
-            }
-            return null;
-          }
-
-          async function getOpenPullHeadStatuses() {
-            const query = `
-              query($owner: String!, $repo: String!, $cursor: String) {
-                repository(owner: $owner, name: $repo) {
-                  pullRequests(states: OPEN, first: 100, after: $cursor, orderBy: { field: UPDATED_AT, direction: DESC }) {
-                    pageInfo { hasNextPage endCursor }
-                    nodes {
-                      isDraft
-                      headRefOid
-                      commits(last: 1) {
-                        nodes {
-                          commit {
-                            statusCheckRollup {
-                              contexts(first: 100) {
-                                pageInfo { hasNextPage }
-                                nodes {
-                                  ... on CheckRun {
-                                    databaseId
-                                    name
-                                    status
-                                    conclusion
-                                    completedAt
-                                  }
-                                }
-                              }
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            `;
-            const bySha = new Map();
-            let cursor = null;
-            while (true) {
-              const response = await fetch(graphqlUrl, {
-                method: "POST",
-                headers: { ...headers, "Content-Type": "application/json" },
-                body: JSON.stringify({ query, variables: { owner, repo, cursor } }),
-              });
-              if (!response.ok) {
-                throw new Error(`GraphQL discovery failed: ${response.status} ${await response.text()}`);
-              }
-              const payload = await response.json();
-              if (payload.errors?.length) {
-                throw new Error(`GraphQL discovery errors: ${JSON.stringify(payload.errors)}`);
-              }
-              const connection = payload.data.repository.pullRequests;
-              for (const pull of connection.nodes || []) {
-                const sha = pull.headRefOid;
-                if (pull.isDraft || !sha || !/^[0-9a-f]{40}$/i.test(sha)) continue;
-                if (targetSha && sha !== targetSha) continue;
-                const contexts = pull.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts;
-                const gateRuns = (contexts?.nodes || [])
-                  .filter((node) => node?.name === "copilot-review-gate")
-                  .sort((a, b) => (b.databaseId || 0) - (a.databaseId || 0));
-                const latestGate = gateRuns[0] || null;
-                const truncated = Boolean(contexts?.pageInfo?.hasNextPage);
-                const latestIsPassing = Boolean(
-                  latestGate?.status === "COMPLETED" && latestGate?.conclusion === "SUCCESS"
-                );
-                const hasPassingGate = latestIsPassing || (truncated && !latestGate);
-                const observedCheckId = latestIsPassing && latestGate?.databaseId ? String(latestGate.databaseId) : "";
-                const observedCompletedAt = latestIsPassing && latestGate?.completedAt ? String(latestGate.completedAt) : "";
-                const prev = bySha.get(sha);
-                bySha.set(sha, {
-                  head_sha: sha,
-                  hasPassingGate: Boolean(prev?.hasPassingGate || hasPassingGate),
-                  expected_check_id: prev?.expected_check_id || observedCheckId,
-                  expected_completed_at: prev?.expected_completed_at || observedCompletedAt,
-                });
-              }
-              if (!connection.pageInfo?.hasNextPage) break;
-              cursor = connection.pageInfo.endCursor;
-            }
-            return [...bySha.values()];
-          }
-
-          async function discoverTargets() {
-            const heads = await getOpenPullHeadStatuses();
-            if (heads.length === 0) return [];
-            const now = Date.now();
-            let headBudget = maxHeads;
-            if (isUntargetedSweep) {
-              const rateLimit = await getRestRateLimit();
-              if (rateLimit && rateLimit.resetAtMs > now) {
-                const reserve = Math.min(rateLimitReserve, Math.floor(rateLimit.limit * 0.2));
-                if (rateLimit.remaining <= reserve) {
-                  headBudget = 0;
-                  console.log(
-                    `Shared REST rate-limit remaining (${rateLimit.remaining}/${rateLimit.limit}) reached reserve; limiting untargeted sweep to stale-success invalidation.`
-                  );
-                } else {
-                  const remainingSweeps = Math.max(1, Math.ceil((rateLimit.resetAtMs - now) / sweepIntervalMs));
-                  const headroom = rateLimit.remaining - reserve;
-                  const perSweepCallBudget = Math.floor(headroom / remainingSweeps);
-                  headBudget = Math.min(maxHeads, Math.floor(perSweepCallBudget / estimatedCallsPerSweepHead));
-                  if (headBudget < 1) {
-                    headBudget = 0;
-                    console.log(
-                      `Shared REST rate-limit headroom (${headroom} across ${remainingSweeps} remaining sweep window(s)) is below one full head; limiting untargeted sweep to stale-success invalidation.`
-                    );
-                  }
-                }
-              }
-            }
-
-            const fullShas = new Set();
-            const fullTargets = [];
-            if (headBudget > 0) {
-              if (heads.length > headBudget) {
-                const offset = (Math.floor(now / sweepIntervalMs) * headBudget) % heads.length;
-                for (let i = 0; i < headBudget; i++) {
-                  const entry = heads[(offset + i) % heads.length];
-                  fullShas.add(entry.head_sha);
-                  fullTargets.push({ head_sha: entry.head_sha, mode: "full", expected_check_id: "", expected_completed_at: "" });
-                }
-              } else {
-                for (const entry of heads) {
-                  fullShas.add(entry.head_sha);
-                  fullTargets.push({ head_sha: entry.head_sha, mode: "full", expected_check_id: "", expected_completed_at: "" });
-                }
-              }
-            }
-
-            const invalidateTargets = [];
-            for (const entry of heads) {
-              if (fullShas.has(entry.head_sha) || !entry.hasPassingGate) continue;
-              invalidateTargets.push({
-                head_sha: entry.head_sha,
-                mode: "invalidate",
-                expected_check_id: entry.expected_check_id || "",
-                expected_completed_at: entry.expected_completed_at || "",
-              });
-            }
-
-            const combined = [...fullTargets, ...invalidateTargets].slice(0, maxHeads);
-            if (invalidateTargets.length > 0 || combined.length < heads.length) {
-              console.log(
-                `Selected ${fullTargets.length} full and ${invalidateTargets.length} stale-success invalidation target(s) across ${heads.length} open PR head(s).`
+            const pulls = [];
+            for (let page = 1; ; page++) {
+              const response = await fetch(
+                `${apiBase}/repos/${owner}/${repo}/pulls?state=open&sort=updated&direction=desc&per_page=100&page=${page}`,
+                { headers }
               );
+              if (!response.ok) {
+                throw new Error(`GET pulls failed: ${response.status} ${await response.text()}`);
+              }
+              const batch = await response.json();
+              pulls.push(...batch);
+              if (batch.length < 100) break;
             }
-            return combined;
+            const heads = [];
+            const seen = new Set();
+            for (const pull of pulls) {
+              const sha = pull.head?.sha;
+              if (pull.draft || !sha || !/^[0-9a-f]{40}$/i.test(sha)) continue;
+              if (seen.has(sha)) continue;
+              seen.add(sha);
+              heads.push(sha);
+            }
+            if (heads.length > maxHeads) {
+              const offset = (Math.floor(Date.now() / sweepIntervalMs) * maxHeads) % heads.length;
+              const rotated = [];
+              for (let i = 0; i < maxHeads; i++) {
+                rotated.push(heads[(offset + i) % heads.length]);
+              }
+              console.log(`Selected ${rotated.length}/${heads.length} open PR heads for matrix cap (offset=${offset}).`);
+              return rotated;
+            }
+            return heads;
           }
 
-          discoverTargets().then((targets) => {
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `targets=${JSON.stringify(targets)}\n`);
+          discoverHeads().then((heads) => {
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `heads=${JSON.stringify(heads)}\n`);
           }).catch((error) => {
             console.error(error.stack || error.message);
             process.exit(1);
@@ -237,7 +106,7 @@ jobs:
 
   reconcile-copilot-review-gate:
     needs: discover
-    if: ${{ needs.discover.outputs.targets != '[]' && needs.discover.outputs.targets != '' }}
+    if: ${{ needs.discover.outputs.heads != '[]' && needs.discover.outputs.heads != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -248,19 +117,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJson(needs.discover.outputs.targets) }}
+        head_sha: ${{ fromJson(needs.discover.outputs.heads) }}
     concurrency:
-      group: copilot-review-gate-sha-${{ matrix.target.head_sha }}
+      group: copilot-review-gate-sha-${{ matrix.head_sha }}
       cancel-in-progress: false
       queue: max
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OWNER: ${{ github.repository_owner }}
       REPO: ${{ github.event.repository.name }}
-      TARGET_SHA: ${{ matrix.target.head_sha }}
-      GATE_MODE: ${{ matrix.target.mode }}
-      EXPECTED_CHECK_ID: ${{ matrix.target.expected_check_id }}
-      EXPECTED_COMPLETED_AT: ${{ matrix.target.expected_completed_at }}
+      TARGET_SHA: ${{ matrix.head_sha }}
       POLL_PENDING: >-
         ${{
           github.event_name == 'workflow_run' &&
@@ -276,10 +142,7 @@ jobs:
           const owner = process.env.OWNER;
           const repo = process.env.REPO;
           const targetSha = (process.env.TARGET_SHA || "").trim() || null;
-          const gateMode = (process.env.GATE_MODE || "full").trim();
-          const expectedCheckId = (process.env.EXPECTED_CHECK_ID || "").trim();
-          const expectedCompletedAt = (process.env.EXPECTED_COMPLETED_AT || "").trim();
-          const pollPending = gateMode === "full" && Boolean(targetSha) && process.env.POLL_PENDING === "1";
+          const pollPending = Boolean(targetSha) && process.env.POLL_PENDING === "1";
           const pollTimeoutMs = Number(process.env.POLL_TIMEOUT_MS) || 25 * 60 * 1000;
           const fastPollWindowMs = 3 * 60 * 1000;
           const fastPollIntervalMs = 30_000;
@@ -556,18 +419,6 @@ jobs:
 
           async function reconcileHead(headSha, deadline = Date.now() + pollTimeoutMs) {
             let gateCheck = await getLatestGateCheck(headSha);
-            if (gateMode === "invalidate") {
-              if (gateCheck?.status === "completed" && gateCheck.conclusion === "success") {
-                const matchesObserved = !expectedCheckId || (
-                  String(gateCheck.id) === expectedCheckId &&
-                  (!expectedCompletedAt || gateCheck.completed_at === expectedCompletedAt)
-                );
-                if (matchesObserved) {
-                  await markGateInProgress(gateCheck);
-                }
-              }
-              return true;
-            }
             if (gateCheck?.status === "completed" && gateCheck.conclusion === "success") {
               gateCheck = await markGateInProgress(gateCheck);
             }
