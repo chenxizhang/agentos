@@ -96,7 +96,7 @@ test('freehand harness uses replace prompt, minimal toolset, effort and memory i
   const std = sessionOptions(ui, 'auto', { harness: 'standard', effort: 'auto' });
   assert.equal(std.systemMessage.mode, 'append');
   assert.equal(std.tools, undefined);
-  assert.equal(std.inference, undefined);
+  assert.deepEqual(std.inference, { defaultProvider: null });
   assert.ok(std.permissions.sandbox.userPolicy.filesystem.platforms.linux.deniedPaths.includes(`${homedir()}/.config/agentos`));
   assert.ok(sandboxPolicy(null).userPolicy.filesystem.platforms.linux.deniedPaths.includes(`${homedir()}/.config/agentos`));
 });
@@ -135,7 +135,8 @@ test('provider mode toggles cloud CAPI vs BYOK local/custom inference wiring', (
   });
   assert.equal(cloud.github.capi.enabled, true);
   assert.equal(cloud.model, 'auto');
-  assert.equal(cloud.inference?.providers, undefined);
+  assert.equal(cloud.inference.defaultProvider, null);
+  assert.equal(cloud.inference.providers, undefined);
 
   const localClient = createClientWithProvider({ mode: 'local' });
   const cloudClient = createClientWithProvider({ mode: 'cloud' });

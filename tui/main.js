@@ -16,6 +16,8 @@ import {
   maskApiKey,
   parseProviderBaseUrl,
   parseProviderModel,
+  providerBoundaryChanged,
+  providerEndpointOrigin,
   providerSelectionId,
   redactProviderInput,
   savePrefs,
@@ -186,7 +188,9 @@ async function switchSession(id, force = false) {
   const previous = session;
   if (force || id !== previous?.sessionId || !id) {
     await attach(id);
-    if (previous && previous !== session) await previous.disconnect();
+    if (previous && previous !== session && previous.sessionId !== session?.sessionId) {
+      await previous.disconnect();
+    }
   }
   if (!session) return;
   if (id) {
@@ -204,7 +208,18 @@ async function reconnectProvider(next, signal) {
   await warming;
   warming = undefined;
   signal.throwIfAborted();
+  const previousProvider = prefs.provider;
   const previousId = session?.sessionId;
+  let resumeId = previousId;
+  if (previousId && providerBoundaryChanged(previousProvider, next)) {
+    const destination = next.mode === 'cloud'
+      ? 'GitHub Copilot cloud'
+      : `${next.mode} endpoint (${providerEndpointOrigin(next.baseUrl) || next.baseUrl})`;
+    const approved = await ui.confirm(
+      `Transfer existing conversation history to ${destination}? Choose No to start a fresh conversation instead.`
+    );
+    if (!approved) resumeId = undefined;
+  }
   await updatePrefs({ provider: next });
   screen.model = next.mode === 'cloud' ? await defaultModel() : providerSelectionId(next);
   await disconnect();
@@ -213,14 +228,20 @@ async function reconnectProvider(next, signal) {
   } else {
     await connect(false, signal);
   }
-  if (previousId) {
+  if (resumeId) {
     try {
-      await switchSession(previousId, true);
+      await switchSession(resumeId, true);
       return true;
-    } catch {
+    } catch (error) {
       await switchSession(false, true);
+      ui.text(`Could not resume previous conversation (${error.message}); started a new conversation.`);
       return true;
     }
+  }
+  if (previousId) {
+    await switchSession(false, true);
+    ui.text('Started a new conversation without transferring previous messages.');
+    return true;
   }
   await attach();
   if (session) await rememberSession(session);
@@ -524,6 +545,7 @@ async function handle(input, signal) {
         ].join('\n'));
       }
       let next = prefs.provider;
+      let clearedApiKey = false;
       if (PROVIDER_MODES.includes(sub)) {
         next = switchProviderMode(prefs.provider, sub);
         if (sub === prefs.provider.mode) {
@@ -532,7 +554,9 @@ async function handle(input, signal) {
             : `Provider already set to ${next.mode}  ·  ${next.type}  ·  ${next.baseUrl}\nModel: ${next.model}`);
         }
       } else if (sub === 'endpoint' || sub === 'url') {
+        const hadKey = Boolean(prefs.provider.apiKey);
         next = updateProviderProfile(prefs.provider, { baseUrl: parseProviderBaseUrl(value) });
+        clearedApiKey = hadKey && !next.apiKey;
       } else if (sub === 'model') {
         next = updateProviderProfile(prefs.provider, { model: parseProviderModel(value) });
       } else if (sub === 'type') {
@@ -551,9 +575,10 @@ async function handle(input, signal) {
       if (!await reconnectProvider(next, signal)) {
         return ui.text('Provider switched to cloud. Sign-in cancelled.');
       }
+      const keyNotice = clearedApiKey ? '\nAPI key cleared because the endpoint origin changed; set a new key with /provider key <secret>.' : '';
       return ui.text(next.mode === 'cloud'
         ? `Provider: cloud  ·  GitHub Copilot CAPI\nModel: ${screen.model}`
-        : `Provider: ${next.mode}  ·  ${next.type}  ·  ${next.baseUrl}\nModel: ${next.model}`);
+        : `Provider: ${next.mode}  ·  ${next.type}  ·  ${next.baseUrl}\nModel: ${next.model}${keyNotice}`);
     }
     if (name === 'undo') {
       const list = await checkpoints.list(20);

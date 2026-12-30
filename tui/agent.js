@@ -76,7 +76,10 @@ export function providerSessionConfig(rawProvider = DEFAULTS.provider) {
   const provider = normalizeProvider(rawProvider);
   const cloud = provider.mode === 'cloud';
   if (cloud) {
-    return { github: { capi: { enabled: true } } };
+    return {
+      github: { capi: { enabled: true } },
+      inference: { defaultProvider: null },
+    };
   }
   const name = provider.mode === 'custom' ? PROVIDER_CUSTOM_NAME : PROVIDER_LOCAL_NAME;
   return {

@@ -73,10 +73,26 @@ export function normalizePrefs(raw = {}) {
 export function parseProviderModel(model) {
   if (typeof model !== 'string') throw new Error('Usage: /provider model <id>');
   const value = model.trim();
-  if (!value || !/^[\w./:-]+$/.test(value)) {
-    throw new Error('Invalid model id. Use letters, digits, ".", "_", "/", ":", or "-".');
+  if (!value || !/^[\w.@/:-]+$/.test(value)) {
+    throw new Error('Invalid model id. Use letters, digits, ".", "_", "@", "/", ":", or "-".');
   }
   return value;
+}
+
+export function providerEndpointOrigin(baseUrl) {
+  try {
+    return new URL(baseUrl).origin;
+  } catch {
+    return '';
+  }
+}
+
+export function providerBoundaryChanged(prev, next) {
+  const a = normalizeProvider(prev);
+  const b = normalizeProvider(next);
+  if (a.mode !== b.mode) return true;
+  if (a.mode === 'cloud') return false;
+  return providerEndpointOrigin(a.baseUrl) !== providerEndpointOrigin(b.baseUrl);
 }
 
 export function parseProviderBaseUrl(value) {
@@ -158,11 +174,20 @@ export function updateProviderProfile(current, patch) {
     throw new Error('Switch to /provider local or /provider custom before changing endpoint settings.');
   }
   const key = clean.mode === 'custom' ? 'custom' : 'local';
+  const existing = clean.profiles[key];
+  const nextProfile = { ...existing, ...patch };
+  if (
+    patch.baseUrl !== undefined &&
+    patch.apiKey === undefined &&
+    providerEndpointOrigin(existing.baseUrl) !== providerEndpointOrigin(patch.baseUrl)
+  ) {
+    nextProfile.apiKey = '';
+  }
   return normalizeProvider({
     ...clean,
     profiles: {
       ...clean.profiles,
-      [key]: { ...clean.profiles[key], ...patch },
+      [key]: nextProfile,
     },
   });
 }

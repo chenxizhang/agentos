@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CheckpointStore } from '../tui/checkpoint.js';
 import { addMemory, clearMemory, forgetMemory, loadEntries, memoryPrompt, searchMemory } from '../tui/memory.js';
 import { normalizeWindowsPaths } from '../tui/paths.js';
-import { DEFAULTS, loadPrefs, maskApiKey, normalizeProvider, parseProviderBaseUrl, parseProviderModel, redactProviderInput, savePrefs, switchProviderMode, updateProviderProfile } from '../tui/prefs.js';
+import { DEFAULTS, loadPrefs, maskApiKey, normalizeProvider, parseProviderBaseUrl, parseProviderModel, providerBoundaryChanged, redactProviderInput, savePrefs, switchProviderMode, updateProviderProfile } from '../tui/prefs.js';
 import { listAllTasks, stopUserTimer } from '../tui/tasks.js';
 import { Terminal } from '../tui/terminal.js';
 import { appVersion, applyUpdate, bundledVersion, checkSdkVersion, currentVersion, installOverlayFromTarball, loadedVersion, parseChecksums, rollbackOverlay, sdkVersion, selectedVersion, verifySha256 } from '../tui/update.js';
@@ -102,8 +102,23 @@ test('prefs persist valid values and fall back to defaults on invalid entries', 
     assert.equal(parseProviderBaseUrl('https://api.example.com/v1/'), 'https://api.example.com/v1');
     assert.throws(() => parseProviderBaseUrl('ftp://example.com'), /http/);
     assert.throws(() => parseProviderBaseUrl('https://user:pass@api.example.com/v1'), /credentials/);
+    assert.equal(parseProviderModel('@cf/meta/llama-3.1-8b-instruct'), '@cf/meta/llama-3.1-8b-instruct');
     assert.throws(() => parseProviderModel('bad model!'), /Invalid model id/);
     assert.deepEqual(normalizeProvider(null), DEFAULTS.provider);
+
+    // Changing endpoint path on same origin preserves API key; changing origin clears API key atomically.
+    const sameOrigin = updateProviderProfile(provider, { baseUrl: 'https://api.example.com/v2/openai' });
+    assert.equal(sameOrigin.apiKey, 'secret');
+    assert.equal(providerBoundaryChanged(provider, sameOrigin), false);
+    const diffOrigin = updateProviderProfile(provider, { baseUrl: 'https://other.example.net/v1' });
+    assert.equal(diffOrigin.apiKey, '');
+    assert.equal(providerBoundaryChanged(provider, diffOrigin), true);
+    assert.equal(providerBoundaryChanged(switchProviderMode(provider, 'local'), DEFAULTS.provider), true);
+    const cfModel = normalizeProvider({
+      mode: 'custom',
+      profiles: { custom: { type: 'openai', baseUrl: 'https://api.cloudflare.com/client/v4/accounts/demo/ai/v1', model: '@cf/meta/llama-3.1-8b-instruct', apiKey: '' } },
+    });
+    assert.equal(cfModel.model, '@cf/meta/llama-3.1-8b-instruct');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
