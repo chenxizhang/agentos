@@ -13,7 +13,8 @@
 ### Security & runtime design
 
 - **Mandatory `bubblewrap` sandbox:** `tui/agent.js` starts Copilot CLI with `--sandbox` and without global `--yolo`. `requestSandboxBypass` is rejected unconditionally in all permission modes (`safe`, `balanced`, `yolo`).
-- **Default filesystem policy:** `/etc/skel/.copilot/settings.json` denies `/mnt/c`, `/mnt/d`, and `/mnt/e`.
+- **Provider modes:** AgentOS supports `cloud` (default, Copilot CAPI + GitHub login), `local` (Ollama/llama.cpp preset at `http://127.0.0.1:11434/v1` + `qwen3:1.7b`), and `custom` OpenAI-compatible/Anthropic/Azure endpoints via `/provider`, with separate persisted `local` and `custom` profiles.
+- **Default filesystem policy:** `/etc/skel/.copilot/settings.json` denies `/mnt/c`, `/mnt/d`, and `/mnt/e`, and every SDK session sandbox also denies `~/.config/agentos` so sandboxed agent commands cannot read saved provider API keys or preferences.
 - **No sudo in guest:** WSL OOBE creates UID 1000 (`agent`) with no sudo grant.
 - **User-scoped overlay updates:** `/usr/local/bin/agentos` runs `~/.local/share/agentos/current/main.js` when present, falling back to `/usr/lib/agentos/tui/main.js`. `tui/update.js` verifies SHA-256 against `checksums.txt` before atomically swapping symlinks. Release overlays include the lockfile-pinned dependencies needed by AgentOS, including the Copilot SDK; update and test the SDK pin when preparing releases. AgentOS uses the spawned-stdio SDK transport and requires the installed Copilot CLI; the overlay does not support the SDK's in-process transport or its optional native Koffi package.
 - **Canvas preview limits:** Bounded to 80 directories, 1,500 entries, and 100 recent files; text/code up to 64 KiB; images up to 12 MiB / 16 MP; interactive HTML runs in a sandboxed loopback iframe without network access.

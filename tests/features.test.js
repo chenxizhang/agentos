@@ -8,9 +8,9 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CheckpointStore } from '../tui/checkpoint.js';
-import { addMemory, clearMemory, forgetMemory, loadEntries, memoryPrompt, searchMemory } from '../tui/memory.js';
+import { addMemory, clearMemory, forgetMemory, loadEntries, memoryFile, memoryPrompt, searchMemory } from '../tui/memory.js';
 import { normalizeWindowsPaths } from '../tui/paths.js';
-import { DEFAULTS, loadPrefs, savePrefs } from '../tui/prefs.js';
+import { DEFAULTS, loadPrefs, maskApiKey, normalizeProvider, parseProviderBaseUrl, parseProviderModel, providerBoundaryChanged, redactProviderInput, savePrefs, switchProviderMode, updateProviderProfile } from '../tui/prefs.js';
 import { listAllTasks, stopUserTimer } from '../tui/tasks.js';
 import { Terminal } from '../tui/terminal.js';
 import { appVersion, applyUpdate, bundledVersion, checkSdkVersion, currentVersion, installOverlayFromTarball, loadedVersion, parseChecksums, rollbackOverlay, sdkVersion, selectedVersion, verifySha256 } from '../tui/update.js';
@@ -50,16 +50,114 @@ test('CheckpointStore snapshots and restores modified, deleted, and newly create
 test('prefs persist valid values and fall back to defaults on invalid entries', async () => {
   assert.equal(DEFAULTS.permission, 'yolo');
   assert.equal(DEFAULTS.harness, 'freehand');
+  assert.equal(DEFAULTS.provider.mode, 'cloud');
   const dir = await mkdtemp(join(tmpdir(), 'agentos-prefs-'));
   const file = join(dir, 'prefs.json');
   try {
     assert.deepEqual(await loadPrefs(file), DEFAULTS);
-    await savePrefs({ permission: 'safe', harness: 'standard', effort: 'xhigh', theme: 'amber' }, file);
-    assert.deepEqual(await loadPrefs(file), { permission: 'safe', harness: 'standard', effort: 'xhigh', theme: 'amber' });
-    await writeFile(file, '{"permission":"bogus","effort":"high"}');
+    // Existing prefs files without provider stay on cloud mode when upgraded.
+    await writeFile(file, '{"permission":"balanced","effort":"high"}');
+    assert.equal((await loadPrefs(file)).provider.mode, 'cloud');
+
+    let provider = switchProviderMode(DEFAULTS.provider, 'custom');
+    provider = updateProviderProfile(provider, {
+      type: 'anthropic',
+      baseUrl: 'https://api.example.com/v1',
+      model: 'Qwen/Qwen3-8B',
+      apiKey: 'secret',
+    });
+    // Switching modes preserves both custom and local profiles independently.
+    provider = switchProviderMode(provider, 'local');
+    provider = updateProviderProfile(provider, { baseUrl: 'http://127.0.0.1:8080/v1', model: 'qwen3:4b' });
+    assert.equal(switchProviderMode(provider, 'local').baseUrl, 'http://127.0.0.1:8080/v1');
+    provider = switchProviderMode(provider, 'custom');
+    assert.equal(provider.type, 'anthropic');
+    assert.equal(provider.baseUrl, 'https://api.example.com/v1');
+    assert.equal(provider.model, 'Qwen/Qwen3-8B');
+    assert.equal(provider.apiKey, 'secret');
+    assert.equal(provider.profiles.local.baseUrl, 'http://127.0.0.1:8080/v1');
+    assert.throws(() => updateProviderProfile(DEFAULTS.provider, { model: 'x' }), /Switch to \/provider local/);
+
+    const saved = await savePrefs({
+      permission: 'safe',
+      harness: 'standard',
+      effort: 'xhigh',
+      theme: 'amber',
+      provider,
+    }, file);
+    assert.deepEqual(await loadPrefs(file), saved);
+    await writeFile(file, '{"permission":"bogus","effort":"high","provider":null}');
     assert.deepEqual(await loadPrefs(file), { ...DEFAULTS, permission: 'safe', effort: 'high' });
     await writeFile(file, '{corrupt json');
     assert.deepEqual(await loadPrefs(file), { ...DEFAULTS, permission: 'safe' });
+
+    assert.equal(maskApiKey(''), '(not set)');
+    assert.equal(maskApiKey('test'), '****');
+    assert.equal(maskApiKey('123456'), '******');
+    assert.equal(maskApiKey('sk-secret-1234'), '**********1234');
+    assert.equal(redactProviderInput('/provider key sk-secret'), '/provider key ********');
+    assert.equal(redactProviderInput('/provider key sk-secret', { preserveLength: true }), '/provider key *********');
+    assert.equal(redactProviderInput('/settings provider key sk-secret'), '/settings provider key ********');
+    assert.equal(redactProviderInput('/provider key clear'), '/provider key clear');
+    for (const secretEndpoint of [
+      '/provider endpoint https://user:secret@api.example.com/v1',
+      '/provider endpoint https:\\\\user:my-secret@api.example.com/v1',
+      '/provider endpoint https:/user:my-secret@api.example.com/v1',
+      '/provider endpoint https:///user:my-secret@api.example.com/v1',
+      '/provider endpoint https://user:p@ss@api.example.com/v1',
+      '/provider endpoint https://user:123abc',
+      '/provider endpoint https://api.example.com/v1?api_key=abc',
+    ]) {
+      assert.equal(redactProviderInput(secretEndpoint), '/provider endpoint ********');
+      const maskedDraft = redactProviderInput(secretEndpoint, { preserveLength: true });
+      assert.equal(maskedDraft.length, secretEndpoint.length);
+      assert.ok(!maskedDraft.includes('secret') && !maskedDraft.includes('abc') && !maskedDraft.includes('p@ss'));
+    }
+    assert.equal(redactProviderInput('/provider endpoint http://127.0.0.1:11434/v1'), '/provider endpoint http://127.0.0.1:11434/v1');
+    assert.equal(redactProviderInput('/provider endpoint https://api.example.com/v1'), '/provider endpoint https://api.example.com/v1');
+    assert.equal(redactProviderInput('/provider endpoint http://[::1]:8080/v1'), '/provider endpoint http://[::1]:8080/v1');
+    assert.equal(parseProviderBaseUrl('https://api.example.com/v1/'), 'https://api.example.com/v1');
+    assert.equal(parseProviderBaseUrl('http://127.0.0.1:11434/v1/'), 'http://127.0.0.1:11434/v1');
+    assert.equal(parseProviderBaseUrl('http://localhost:8080/v1'), 'http://localhost:8080/v1');
+    assert.equal(parseProviderBaseUrl('http://localhost.:8080/v1'), 'http://localhost.:8080/v1');
+    assert.equal(parseProviderBaseUrl('http://[::1]:8080/v1'), 'http://[::1]:8080/v1');
+    assert.equal(parseProviderBaseUrl('http://[::ffff:127.0.0.1]:8080/v1'), 'http://[::ffff:7f00:1]:8080/v1');
+    assert.throws(() => parseProviderBaseUrl('http://0.0.0.0:8080/v1'), /https:\/\//);
+    assert.throws(() => parseProviderBaseUrl('http://api.example.com/v1'), /https:\/\//);
+    assert.throws(() => parseProviderBaseUrl('https://api.example.com/v1?api_key=secret'), /query/);
+    assert.throws(() => parseProviderBaseUrl('ftp://example.com'), /http/);
+    assert.throws(() => parseProviderBaseUrl('https://user:pass@api.example.com/v1'), /credentials/);
+    assert.equal(parseProviderModel('@cf/meta/llama-3.1-8b-instruct'), '@cf/meta/llama-3.1-8b-instruct');
+    assert.throws(() => parseProviderModel('bad model!'), /Invalid model id/);
+    assert.deepEqual(normalizeProvider(null), DEFAULTS.provider);
+
+    // Identical endpoint (modulo trailing slash) preserves API key; any path or origin change clears it atomically.
+    const sameEndpoint = updateProviderProfile(provider, { baseUrl: 'https://api.example.com/v1/' });
+    assert.equal(sameEndpoint.apiKey, 'secret');
+    assert.equal(providerBoundaryChanged(provider, sameEndpoint), false);
+    const diffKey = updateProviderProfile(provider, { apiKey: 'other-secret' });
+    assert.equal(providerBoundaryChanged(provider, diffKey), true);
+    const diffPath = updateProviderProfile(provider, { baseUrl: 'https://api.example.com/tenant-b/v1' });
+    assert.equal(diffPath.apiKey, '');
+    assert.equal(providerBoundaryChanged(provider, diffPath), true);
+    const diffOrigin = updateProviderProfile(provider, { baseUrl: 'https://other.example.net/v1' });
+    assert.equal(diffOrigin.apiKey, '');
+    assert.equal(providerBoundaryChanged(provider, diffOrigin), true);
+    assert.equal(providerBoundaryChanged(switchProviderMode(provider, 'local'), DEFAULTS.provider), true);
+    // Malformed, missing, or empty saved custom URL falls back to default endpoint AND clears the saved API key.
+    for (const badUrl of ['api.example.com/v1', '', undefined, 'http://remote.example.com/v1']) {
+      const invalidSaved = normalizeProvider({
+        mode: 'custom',
+        profiles: { custom: { type: 'openai', ...(badUrl === undefined ? {} : { baseUrl: badUrl }), model: 'gpt-4o-mini', apiKey: 'sk-leak' } },
+      });
+      assert.equal(invalidSaved.baseUrl, 'https://api.openai.com/v1');
+      assert.equal(invalidSaved.apiKey, '');
+    }
+    const cfModel = normalizeProvider({
+      mode: 'custom',
+      profiles: { custom: { type: 'openai', baseUrl: 'https://api.cloudflare.com/client/v4/accounts/demo/ai/v1', model: '@cf/meta/llama-3.1-8b-instruct', apiKey: '' } },
+    });
+    assert.equal(cfModel.model, '@cf/meta/llama-3.1-8b-instruct');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -79,6 +177,16 @@ test('memory supports add, deduplication, search, forget, clear and prompt forma
     assert.deepEqual(await loadEntries(file), ['Use English in code comments']);
     await clearMemory(file);
     assert.deepEqual(await loadEntries(file), []);
+
+    // Memory files are isolated per provider boundary while cloud preserves memory.md.
+    const cloudMem = memoryFile({ mode: 'cloud' }, dir);
+    const localMem = memoryFile({ mode: 'local', baseUrl: 'http://127.0.0.1:11434/v1' }, dir);
+    const customMemA = memoryFile({ mode: 'custom', baseUrl: 'https://api.example.com/a/v1', apiKey: 'k1' }, dir);
+    const customMemB = memoryFile({ mode: 'custom', baseUrl: 'https://api.example.com/a/v1', apiKey: 'k2' }, dir);
+    assert.equal(cloudMem, join(dir, 'memory.md'));
+    assert.notEqual(cloudMem, localMem);
+    assert.notEqual(localMem, customMemA);
+    assert.notEqual(customMemA, customMemB);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

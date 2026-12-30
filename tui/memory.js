@@ -1,10 +1,19 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { DEFAULTS, providerBoundaryKey } from './prefs.js';
 
 const MAX_PROMPT_BYTES = 8192;
-const defaultFile = () => `${homedir()}/.config/agentos/memory.md`;
+const defaultDir = () => `${homedir()}/.config/agentos`;
+const defaultFile = () => join(defaultDir(), 'memory.md');
+
+export function memoryFile(provider = DEFAULTS.provider, baseDir = defaultDir()) {
+  const key = providerBoundaryKey(provider);
+  if (key === 'cloud') return join(baseDir, 'memory.md');
+  const hash = createHash('sha256').update(key).digest('hex').slice(0, 16);
+  return join(baseDir, `memory-${hash}.md`);
+}
 
 export async function loadEntries(file = defaultFile()) {
   try {

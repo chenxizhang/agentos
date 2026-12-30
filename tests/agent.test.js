@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { sessionOptions, turn } from '../tui/agent.js';
+import { confirmSessionTransfer, createClientWithProvider, getSessionBoundary, providerProtocolType, rememberSession, resolveResumeTarget, sandboxPolicy, sessionOptions, turn } from '../tui/agent.js';
 import { localCommand } from '../tui/local.js';
 import { modelIntent, selectModel } from '../tui/models.js';
 
@@ -95,7 +98,96 @@ test('freehand harness uses replace prompt, minimal toolset, effort and memory i
   const std = sessionOptions(ui, 'auto', { harness: 'standard', effort: 'auto' });
   assert.equal(std.systemMessage.mode, 'append');
   assert.equal(std.tools, undefined);
-  assert.equal(std.inference, undefined);
+  assert.deepEqual(std.inference, { defaultProvider: null });
+  assert.ok(std.permissions.sandbox.userPolicy.filesystem.platforms.linux.deniedPaths.includes(`${homedir()}/.config/agentos`));
+  assert.ok(sandboxPolicy(null).userPolicy.filesystem.platforms.linux.deniedPaths.includes(`${homedir()}/.config/agentos`));
+});
+
+test('provider mode toggles cloud CAPI vs BYOK local/custom inference wiring', () => {
+  const ui = { confirm: async () => false, text() {} };
+  const local = sessionOptions(ui, 'auto', {
+    provider: { mode: 'local', type: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen3:1.7b', apiKey: '' },
+  });
+  assert.equal(local.github.capi.enabled, false);
+  assert.equal(local.model, 'agentos-local/qwen3:1.7b');
+  assert.equal(local.inference.defaultProvider, 'agentos-local');
+  assert.equal(local.inference.providers[0].type, 'openai');
+  assert.equal(local.inference.providers[0].modelProvider, 'ollama');
+  assert.equal(local.inference.providers[0].baseUrl, 'http://127.0.0.1:11434/v1');
+  assert.equal(local.inference.providers[0].apiKey, undefined);
+
+  const azure = sessionOptions(ui, 'auto', {
+    provider: { mode: 'custom', type: 'azure_openai', baseUrl: 'https://example.openai.azure.com', model: 'gpt-4o', apiKey: 'key' },
+  });
+  assert.equal(azure.inference.providers[0].type, 'azure');
+  assert.equal(azure.inference.providers[0].modelProvider, 'azure_openai');
+  assert.equal(providerProtocolType('anthropic'), 'anthropic');
+  assert.equal(providerProtocolType('llama_cpp'), 'openai');
+
+  const custom = sessionOptions(ui, 'agentos-custom/qwen3-8b', {
+    provider: { mode: 'custom', type: 'openai', baseUrl: 'https://api.example.com/v1', model: 'qwen3-8b', apiKey: 'key' },
+  });
+  assert.equal(custom.github.capi.enabled, false);
+  assert.equal(custom.inference.providers[0].apiKey, 'key');
+  assert.equal(custom.inference.providers[0].type, 'openai');
+  assert.equal(custom.model, 'agentos-custom/qwen3-8b');
+
+  const cloud = sessionOptions(ui, 'auto', {
+    provider: { mode: 'cloud', type: 'openai', baseUrl: 'https://api.example.com/v1', model: 'qwen3-8b', apiKey: 'key' },
+  });
+  assert.equal(cloud.github.capi.enabled, true);
+  assert.equal(cloud.model, 'auto');
+  assert.equal(cloud.inference.defaultProvider, null);
+  assert.equal(cloud.inference.providers, undefined);
+
+  const localClient = createClientWithProvider({ mode: 'local' });
+  const cloudClient = createClientWithProvider({ mode: 'cloud' });
+  assert.equal(localClient.options.useLoggedInUser, false);
+  assert.equal(cloudClient.options.useLoggedInUser, true);
+});
+
+test('session resume confirms before transferring history across provider boundaries', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agentos-sess-'));
+  const sessionFile = join(dir, 'session');
+  const boundariesDir = join(dir, 'session-providers');
+  try {
+    const localProvider = { mode: 'local', type: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen3:1.7b', apiKey: '' };
+    const cloudProvider = { mode: 'cloud' };
+    const tenantA = { mode: 'custom', type: 'openai', baseUrl: 'https://gateway.example.com/tenant-a/v1', model: 'gpt-4o', apiKey: '' };
+    const tenantB = { mode: 'custom', type: 'openai', baseUrl: 'https://gateway.example.com/tenant-b/v1', model: 'gpt-4o', apiKey: '' };
+    await rememberSession({ sessionId: 'sess-local' }, localProvider, { sessionFile, boundariesDir });
+    assert.equal(await resolveResumeTarget(true, sessionFile), 'sess-local');
+    assert.equal(await getSessionBoundary('sess-local', boundariesDir), 'local:http://127.0.0.1:11434/v1#anon');
+
+    const prompts = [];
+    const ui = { confirm: async msg => { prompts.push(msg); return false; } };
+    // Resuming on the same provider does not prompt.
+    assert.equal(await confirmSessionTransfer('sess-local', localProvider, ui, boundariesDir), true);
+    assert.equal(prompts.length, 0);
+    // Resuming a local session on cloud prompts and respects denial.
+    assert.equal(await confirmSessionTransfer('sess-local', cloudProvider, ui, boundariesDir), false);
+    assert.match(prompts[0], /http:\/\/127\.0\.0\.1:11434\/v1/);
+    assert.match(prompts[0], /GitHub Copilot cloud/);
+
+    // Same-origin tenant path change also requires transfer confirmation showing full destination path.
+    await rememberSession({ sessionId: 'sess-a' }, tenantA, { sessionFile, boundariesDir });
+    assert.equal(await confirmSessionTransfer('sess-a', tenantB, ui, boundariesDir), false);
+    assert.match(prompts[1], /https:\/\/gateway\.example\.com\/tenant-b\/v1/);
+    // Independent per-session files ensure recording sess-a never overwrites sess-local.
+    assert.equal(await getSessionBoundary('sess-local', boundariesDir), 'local:http://127.0.0.1:11434/v1#anon');
+
+    // Changing only the API key on the same endpoint is also a boundary change and never stores the raw secret.
+    const tenantAKey1 = { ...tenantA, apiKey: 'sk-account-one' };
+    const tenantAKey2 = { ...tenantA, apiKey: 'sk-account-two' };
+    await rememberSession({ sessionId: 'sess-key' }, tenantAKey1, { sessionFile, boundariesDir });
+    const storedBoundary = await getSessionBoundary('sess-key', boundariesDir);
+    assert.ok(storedBoundary && !storedBoundary.includes('sk-account-one'));
+    assert.equal(await confirmSessionTransfer('sess-key', tenantAKey1, ui, boundariesDir), true);
+    assert.equal(await confirmSessionTransfer('sess-key', tenantAKey2, ui, boundariesDir), false);
+    assert.match(prompts[2], /different API key/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('one streamed answer per turn, including multi-step tool use', async () => {

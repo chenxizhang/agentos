@@ -1,10 +1,22 @@
 import { CopilotClient, RuntimeConnection, ToolSet } from '@microsoft/copilot-sdk';
-import { readFile, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { relative, resolve } from 'node:path';
-import { DEFAULTS } from './prefs.js';
+import { dirname, join, relative, resolve } from 'node:path';
+import {
+  DEFAULTS,
+  PROVIDER_CUSTOM_NAME,
+  PROVIDER_LOCAL_NAME,
+  formatBoundaryKey,
+  normalizeProvider,
+  providerBoundaryEndpoint,
+  providerBoundaryKey,
+  providerBoundaryLabel,
+  providerSelectionId,
+} from './prefs.js';
 
 const lastSession = `${homedir()}/.config/agentos/session`;
+const sessionProvidersDir = `${homedir()}/.config/agentos/session-providers`;
 const workspace = process.cwd();
 
 const DESTRUCTIVE_SHELL = /\b(?:rm\s+-[^\s]*r[^\s]*f|rm\s+-[^\s]*f[^\s]*r|mkfs\b|dd\s+if=|shutdown|reboot|chmod\s+-R\s+777|git\s+reset\s+--hard|git\s+clean\s+-[^\s]*f|git\s+push\s+(?:[^\n]*--force|[^\n]*-f\b))\b/i;
@@ -50,14 +62,74 @@ export function requiresConfirmation(request, permissionMode = DEFAULTS.permissi
   return false;
 }
 
-export function createClient() {
+export function sandboxPolicy(auth = { gh: true, git: true }) {
+  return {
+    enabled: true,
+    ...(auth ? { auth } : {}),
+    userPolicy: {
+      filesystem: {
+        platforms: {
+          linux: {
+            deniedPaths: ['/mnt/c', '/mnt/d', '/mnt/e', `${homedir()}/.config/agentos`],
+          },
+        },
+      },
+    },
+  };
+}
+
+export function providerProtocolType(type) {
+  if (type === 'anthropic') return 'anthropic';
+  if (type === 'azure_openai') return 'azure';
+  return 'openai';
+}
+
+export function providerSessionConfig(rawProvider = DEFAULTS.provider) {
+  const provider = normalizeProvider(rawProvider);
+  const cloud = provider.mode === 'cloud';
+  if (cloud) {
+    return {
+      github: { capi: { enabled: true } },
+      inference: { defaultProvider: null },
+    };
+  }
+  const name = provider.mode === 'custom' ? PROVIDER_CUSTOM_NAME : PROVIDER_LOCAL_NAME;
+  return {
+    github: { capi: { enabled: false } },
+    inference: {
+      providers: [{
+        name,
+        type: providerProtocolType(provider.type),
+        modelProvider: provider.type,
+        baseUrl: provider.baseUrl,
+        ...(provider.apiKey ? { apiKey: provider.apiKey } : {}),
+      }],
+      models: [{
+        id: provider.model,
+        provider: name,
+        modelId: provider.model,
+        wireModel: provider.model,
+        name: provider.model,
+      }],
+      defaultProvider: name,
+    },
+  };
+}
+
+export function createClient(provider = DEFAULTS.provider) {
+  return createClientWithProvider(provider);
+}
+
+export function createClientWithProvider(rawProvider = DEFAULTS.provider) {
+  const provider = normalizeProvider(rawProvider);
+  const cloud = provider.mode === 'cloud';
   return new CopilotClient({
     mode: 'coding-agent',
     runtime: RuntimeConnection.forSpawnedStdio({
       path: '/usr/local/bin/copilot', workingDirectory: workspace,
       args: ['--sandbox', '--no-auto-update'],
     }),
-    github: { useLoggedInUser: true },
+    github: { useLoggedInUser: cloud },
   });
 }
 
@@ -73,8 +145,14 @@ export function sessionOptions(ui, model = 'auto', config = {}) {
   const permission = config.permission ?? DEFAULTS.permission;
   const harness = config.harness ?? DEFAULTS.harness;
   const effort = config.effort ?? DEFAULTS.effort;
+  const provider = normalizeProvider(config.provider);
   const memory = config.memory ?? '';
   const root = config.workspace ?? workspace;
+  const cloud = provider.mode === 'cloud';
+  const sessionModel = cloud
+    ? model
+    : (model === 'auto' ? providerSelectionId(provider) : model);
+  const providerConfig = providerSessionConfig(provider);
 
   const basePrompt = harness === 'freehand'
     ? FREEHAND_PROMPT.replace('Workspace: ~/workspace', () => `Workspace: ${displayWorkspace(root)}`)
@@ -82,16 +160,15 @@ export function sessionOptions(ui, model = 'auto', config = {}) {
   const content = memory ? `${basePrompt}\n\n${memory}` : basePrompt;
 
   const options = {
-    model,
+    model: sessionModel,
     workingDirectory: root,
     skills: { directories: ['/usr/share/agentos/skills'] },
+    github: providerConfig.github,
     systemMessage: { mode: harness === 'freehand' ? 'replace' : 'append', content },
     events: { streaming: true },
     permissions: {
       mode: permission === 'yolo' ? 'allow-all' : 'manual',
-      sandbox: { enabled: true, auth: { gh: true, git: true }, userPolicy: { filesystem: {
-        platforms: { linux: { deniedPaths: ['/mnt/c', '/mnt/d', '/mnt/e'] } },
-      } } },
+      sandbox: sandboxPolicy(),
       async onRequest(request) {
         if (request.requestSandboxBypass || request.requestSandboxPermissive) {
           ui.text('Sandbox bypass blocked.');
@@ -129,8 +206,11 @@ export function sessionOptions(ui, model = 'auto', config = {}) {
       availableTools: new ToolSet().addBuiltIn(['bash', 'ask_user', 'skill']),
     };
   }
+  if (providerConfig.inference) {
+    options.inference = { ...(options.inference ?? {}), ...providerConfig.inference };
+  }
   if (effort && effort !== 'auto') {
-    options.inference = { reasoningEffort: effort };
+    options.inference = { ...(options.inference ?? {}), reasoningEffort: effort };
   }
   return options;
 }
@@ -155,8 +235,63 @@ export async function openSession(client, ui, resume, model, config = {}) {
   return session;
 }
 
-export async function rememberSession(session) {
-  await writeFile(lastSession, session.sessionId, { mode: 0o600 });
+function sessionBoundaryPath(sessionId, dir = sessionProvidersDir) {
+  const hash = createHash('sha256').update(String(sessionId)).digest('hex');
+  return join(dir, `${hash}.txt`);
+}
+
+export async function recordSessionBoundary(sessionId, provider = DEFAULTS.provider, dir = sessionProvidersDir) {
+  if (!sessionId) return;
+  const target = sessionBoundaryPath(sessionId, dir);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const temp = `${target}.${randomUUID()}`;
+  await writeFile(temp, `${providerBoundaryKey(provider)}\n`, { mode: 0o600, flag: 'wx' });
+  await rename(temp, target);
+}
+
+export async function getSessionBoundary(sessionId, dir = sessionProvidersDir) {
+  if (!sessionId) return null;
+  try {
+    const value = (await readFile(sessionBoundaryPath(sessionId, dir), 'utf8')).trim();
+    return value || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveResumeTarget(resume, file = lastSession) {
+  if (typeof resume === 'string') return resume;
+  if (!resume) return false;
+  try {
+    const id = (await readFile(file, 'utf8')).trim();
+    if (!id) throw new Error('No previous AgentOS session yet. Describe a new task.');
+    return id;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    throw new Error('No previous AgentOS session yet. Describe a new task.');
+  }
+}
+
+export async function confirmSessionTransfer(sessionId, provider, ui, dir = sessionProvidersDir) {
+  if (!sessionId) return true;
+  const recorded = await getSessionBoundary(sessionId, dir);
+  const target = providerBoundaryKey(provider);
+  if (recorded === target) return true;
+  if (recorded && providerBoundaryEndpoint(recorded) === providerBoundaryEndpoint(target)) {
+    return ui.confirm(
+      `Transfer conversation history to ${providerBoundaryLabel(provider)} with a different API key?`
+    );
+  }
+  return ui.confirm(
+    `Transfer conversation history from ${formatBoundaryKey(recorded)} to ${providerBoundaryLabel(provider)}?`
+  );
+}
+
+export async function rememberSession(session, provider = DEFAULTS.provider, opts = {}) {
+  const { sessionFile = lastSession, boundariesDir = sessionProvidersDir } = opts;
+  await mkdir(dirname(sessionFile), { recursive: true, mode: 0o700 });
+  await writeFile(sessionFile, session.sessionId, { mode: 0o600 });
+  await recordSessionBoundary(session.sessionId, provider, boundariesDir);
 }
 
 export async function turn(session, prompt, ui) {

@@ -1,12 +1,39 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createClient, openSession, rememberSession, turn } from './agent.js';
+import {
+  confirmSessionTransfer,
+  createClientWithProvider,
+  openSession,
+  providerSessionConfig,
+  recordSessionBoundary,
+  rememberSession,
+  resolveResumeTarget,
+  sandboxPolicy,
+  turn,
+} from './agent.js';
 import { CheckpointStore } from './checkpoint.js';
 import { applySandboxState, catalog, installedCatalog, invoke, parseSlash, refreshCommands, refreshStatus } from './commands.js';
 import { connectGitHub, execute, localCommand, login } from './local.js';
-import { addMemory, clearMemory, forgetMemory, loadEntries, memoryPrompt, searchMemory } from './memory.js';
+import { addMemory, clearMemory, forgetMemory, loadEntries, memoryFile, memoryPrompt, searchMemory } from './memory.js';
 import { defaultModel, modelIntent, selectModel } from './models.js';
-import { EFFORTS, HARNESSES, PERMISSIONS, loadPrefs, savePrefs } from './prefs.js';
+import {
+  EFFORTS,
+  HARNESSES,
+  PERMISSIONS,
+  PROVIDER_MODES,
+  PROVIDER_TYPES,
+  loadPrefs,
+  maskApiKey,
+  parseProviderBaseUrl,
+  parseProviderModel,
+  providerBoundaryChanged,
+  providerBoundaryLabel,
+  providerSelectionId,
+  redactProviderInput,
+  savePrefs,
+  switchProviderMode,
+  updateProviderProfile,
+} from './prefs.js';
 import { listAllTasks, runUserTimerNow, stopUserTimer } from './tasks.js';
 import { Terminal } from './terminal.js';
 import { clean } from './render.js';
@@ -24,7 +51,7 @@ screen.theme = prefs.theme;
 screen.harness = prefs.harness;
 screen.effort = prefs.effort;
 screen.permission = PERMISSION_LABELS[prefs.permission];
-screen.model = await defaultModel();
+screen.model = prefs.provider.mode === 'cloud' ? await defaultModel() : providerSelectionId(prefs.provider);
 screen.actions = catalog({});
 let client, session, controller, firstReply, stream, runningTurn, offSessionEvents;
 let pending = Promise.resolve();
@@ -79,11 +106,12 @@ async function disconnect() {
 
 async function attach(resume = false) {
   const current = client;
-  const memory = await memoryPrompt().catch(() => '');
+  const memory = await memoryPrompt(memoryFile(prefs.provider)).catch(() => '');
   const ready = await openSession(current, ui, resume, screen.model, {
     permission: prefs.permission,
     harness: prefs.harness,
     effort: prefs.effort,
+    provider: prefs.provider,
     memory,
   });
   if (current !== client || screen.closed) return;
@@ -98,6 +126,7 @@ async function attach(resume = false) {
     })
     : undefined;
   screen.context = screen.lastUsed = undefined;
+  await recordSessionBoundary(ready.sessionId, prefs.provider).catch(() => {});
   await Promise.all([refreshStatus(ready, screen), refreshCommands(ready, screen)]);
 }
 
@@ -110,32 +139,44 @@ async function updatePrefs(patch, reattach = false) {
   screen.permission = PERMISSION_LABELS[prefs.permission];
   if (reattach && session) {
     const id = session.sessionId;
-    await switchSession(id);
+    await switchSession(id, true, { skipTransferCheck: true });
   }
 }
 
 async function warmup() {
-  const current = createClient();
+  const current = createClientWithProvider(prefs.provider);
   client = current;
   await current.start();
-  if ((await current.getAuthStatus()).isAuthenticated && client === current && !screen.closed) {
-    current.listModels().catch(error => {
-      if (current === client && !screen.closed) screen.add('error', `Model catalog: ${error.message}`);
-    });
+  const cloud = prefs.provider.mode === 'cloud';
+  const shouldAttach = !cloud || (await current.getAuthStatus()).isAuthenticated;
+  if (shouldAttach && client === current && !screen.closed) {
+    if (cloud) {
+      current.listModels().catch(error => {
+        if (current === client && !screen.closed) screen.add('error', `Model catalog: ${error.message}`);
+      });
+    }
     await attach();
   }
 }
 
 async function connect(force, signal) {
+  if (prefs.provider.mode !== 'cloud') {
+    ui.status(`Connecting to ${prefs.provider.mode} model provider`);
+    if (!client) {
+      client = createClientWithProvider(prefs.provider);
+      await client.start();
+    }
+    return true;
+  }
   ui.status('Connecting to GitHub');
   if (!client) {
-    client = createClient();
+    client = createClientWithProvider(prefs.provider);
     await client.start();
   }
   if (force || !(await client.getAuthStatus()).isAuthenticated) {
     await disconnect();
     if (!await login(ui, signal)) return false;
-    client = createClient();
+    client = createClientWithProvider(prefs.provider);
     await client.start();
     if (!(await client.getAuthStatus()).isAuthenticated) throw new Error('Please sign in again.');
   }
@@ -154,20 +195,73 @@ async function restoreTimeline() {
   }
 }
 
-async function switchSession(id) {
+async function switchSession(id, force = false, { skipTransferCheck = false } = {}) {
   const previous = session;
-  if (id !== previous?.sessionId || !id) {
-    await attach(id);
-    await previous?.disconnect();
+  const target = id ? await resolveResumeTarget(id) : false;
+  if (target && !skipTransferCheck) {
+    if (!await confirmSessionTransfer(target, prefs.provider, ui)) {
+      ui.text('Resume cancelled; conversation history was not transferred.');
+      return;
+    }
   }
-  if (id) {
+  if (force || target !== previous?.sessionId || !target) {
+    await attach(target);
+    if (previous && previous !== session && previous.sessionId !== session?.sessionId) {
+      await previous.disconnect();
+    }
+  }
+  if (!session) return;
+  if (target) {
     await restoreTimeline();
-    await rememberSession(session);
+    if (screen.entries.length) await rememberSession(session, prefs.provider);
     ui.activity('Session resumed.');
   } else {
     screen.entries = [];
     ui.activity('New conversation ready.');
   }
+}
+
+async function reconnectProvider(next, signal) {
+  await warming;
+  warming = undefined;
+  signal.throwIfAborted();
+  const previousProvider = prefs.provider;
+  const previousId = session?.sessionId;
+  let resumeId = previousId;
+  if (previousId && providerBoundaryChanged(previousProvider, next)) {
+    const approved = await ui.confirm(
+      `Transfer existing conversation history to ${providerBoundaryLabel(next)}? Choose No to start a fresh conversation instead.`
+    );
+    if (!approved) resumeId = undefined;
+  }
+  await updatePrefs({ provider: next });
+  screen.model = next.mode === 'cloud' ? await defaultModel() : providerSelectionId(next);
+  await disconnect();
+  if (next.mode === 'cloud') {
+    if (!await connect(false, signal)) {
+      if (previousId) screen.entries = [];
+      return false;
+    }
+  } else {
+    await connect(false, signal);
+  }
+  if (resumeId) {
+    try {
+      await switchSession(resumeId, true, { skipTransferCheck: true });
+      return true;
+    } catch (error) {
+      await switchSession(false, true);
+      ui.text(`Could not resume previous conversation (${error.message}); started a new conversation.`);
+      return true;
+    }
+  }
+  if (previousId) {
+    await switchSession(false, true);
+    ui.text('Started a new conversation without transferring previous messages.');
+    return true;
+  }
+  await attach();
+  return true;
 }
 
 function chooseActions(skillsOnly = false) {
@@ -186,7 +280,23 @@ async function copyReply() {
   ui.activity('Copied Markdown to Windows.');
 }
 
-async function modelControl(intent) {
+async function modelControl(intent, signal) {
+  if (prefs.provider.mode !== 'cloud') {
+    if (intent.action === 'list') {
+      return ui.text([
+        `Provider model: ${prefs.provider.model}`,
+        `Selection id: ${providerSelectionId(prefs.provider)}`,
+        'Use /provider model <id> to switch model id for your local/custom endpoint.',
+      ].join('\n'));
+    }
+    if (intent.action === 'set') {
+      const model = parseProviderModel(intent.name);
+      const next = updateProviderProfile(prefs.provider, { model });
+      await reconnectProvider(next, signal);
+      return ui.text(`Provider model: ${next.model}  ·  Saved for future sessions.`);
+    }
+    return ui.text(`Provider model: ${prefs.provider.model}`);
+  }
   ui.status('Checking available models');
   if (intent.action === 'list') {
     const models = await client.listModels();
@@ -235,8 +345,10 @@ async function sessionCommand(command) {
       const prompt = input || await ui.ask('What prompt should I improve?');
       if (!prompt) return;
       const draft = await client.createSession({
-        model: screen.model, tools: { availableTools: [] },
-        permissions: { mode: 'manual', sandbox: { enabled: true }, onRequest: () => ({ kind: 'reject' }) },
+        model: screen.model,
+        ...providerSessionConfig(prefs.provider),
+        tools: { availableTools: [] },
+        permissions: { mode: 'manual', sandbox: sandboxPolicy(null), onRequest: () => ({ kind: 'reject' }) },
       });
       const stop = () => draft.abort().catch(error => screen.add('error', error.message));
       controller.signal.addEventListener('abort', stop, { once: true });
@@ -267,7 +379,8 @@ async function sessionCommand(command) {
     case 'fork': {
       if (/^worktree\b/.test(input)) throw new Error('Worktree forks require the native CLI.');
       const fork = await client.rpc.sessions.fork({ sessionId: session.sessionId, name: input || undefined });
-      return switchSession(fork.sessionId);
+      await recordSessionBoundary(fork.sessionId, prefs.provider);
+      return switchSession(fork.sessionId, false, { skipTransferCheck: true });
     }
     case 'rewind': {
       const { points, unavailableReason } = await rpc.history.listRewindPoints();
@@ -409,6 +522,81 @@ async function handle(input, signal) {
       await updatePrefs({ effort: arg }, true);
       return ui.text(`Reasoning effort: ${arg}  ·  Saved for future sessions.`);
     }
+    if (['model', 'models'].includes(name) && prefs.provider.mode !== 'cloud') {
+      if (!arg) return modelControl({ action: 'list' }, signal);
+      return modelControl({ action: 'set', name: arg }, signal);
+    }
+    if (name === 'provider') {
+      const [sub = '', ...rest] = arg.trim().split(/\s+/);
+      const value = rest.join(' ').trim();
+      if (!sub || sub === 'list') {
+        return screen.choose('Model provider', [
+          { label: 'show', detail: 'Show current provider config', value: '/provider show' },
+          ...PROVIDER_MODES.map(mode => ({
+            label: mode,
+            detail: `${mode === prefs.provider.mode ? 'Current · ' : ''}${mode === 'local' ? 'Use local CPU/GPU model endpoint' : mode === 'cloud' ? 'Use GitHub Copilot cloud models' : 'Use custom OpenAI-compatible endpoint'}`,
+            value: `/provider ${mode}`,
+          })),
+          { label: 'endpoint', detail: 'Set endpoint: /provider endpoint <url>', value: '/provider endpoint ', insert: true },
+          { label: 'model', detail: 'Set model id: /provider model <id>', value: '/provider model ', insert: true },
+          { label: 'type', detail: `Set provider type (${PROVIDER_TYPES.join(', ')})`, value: '/provider type ', insert: true },
+          { label: 'key', detail: 'Set API key: /provider key <secret>', value: '/provider key ', insert: true },
+        ]);
+      }
+      if (sub === 'show') {
+        const cloud = prefs.provider.mode === 'cloud';
+        return ui.text([
+          `Mode: ${prefs.provider.mode}`,
+          ...(cloud
+            ? [
+              'Endpoint: GitHub Copilot cloud (CAPI)',
+              `Model: ${screen.model}`,
+            ]
+            : [
+              `Type: ${prefs.provider.type}`,
+              `Endpoint: ${prefs.provider.baseUrl}`,
+              `Model: ${prefs.provider.model}`,
+              `API key: ${maskApiKey(prefs.provider.apiKey)}`,
+              `Selection id: ${providerSelectionId(prefs.provider)}`,
+            ]),
+        ].join('\n'));
+      }
+      let next = prefs.provider;
+      let clearedApiKey = false;
+      if (PROVIDER_MODES.includes(sub)) {
+        next = switchProviderMode(prefs.provider, sub);
+        if (sub === prefs.provider.mode) {
+          return ui.text(next.mode === 'cloud'
+            ? `Provider already set to cloud  ·  Model: ${screen.model}`
+            : `Provider already set to ${next.mode}  ·  ${next.type}  ·  ${next.baseUrl}\nModel: ${next.model}`);
+        }
+      } else if (sub === 'endpoint' || sub === 'url') {
+        const hadKey = Boolean(prefs.provider.apiKey);
+        next = updateProviderProfile(prefs.provider, { baseUrl: parseProviderBaseUrl(value) });
+        clearedApiKey = hadKey && !next.apiKey;
+      } else if (sub === 'model') {
+        next = updateProviderProfile(prefs.provider, { model: parseProviderModel(value) });
+      } else if (sub === 'type') {
+        if (!value || !PROVIDER_TYPES.includes(value)) {
+          throw new Error(`Usage: /provider type <${PROVIDER_TYPES.join('|')}>`);
+        }
+        next = updateProviderProfile(prefs.provider, { type: value });
+      } else if (sub === 'key') {
+        if (!value) throw new Error('Usage: /provider key <secret|clear>');
+        next = updateProviderProfile(prefs.provider, {
+          apiKey: /^(?:clear|none|unset)$/i.test(value) ? '' : value,
+        });
+      } else {
+        throw new Error('Usage: /provider [show|local|cloud|custom|endpoint <url>|model <id>|type <name>|key <secret|clear>]');
+      }
+      if (!await reconnectProvider(next, signal)) {
+        return ui.text('Provider switched to cloud. Sign-in cancelled.');
+      }
+      const keyNotice = clearedApiKey ? '\nAPI key cleared because the endpoint changed; set a new key with /provider key <secret>.' : '';
+      return ui.text(next.mode === 'cloud'
+        ? `Provider: cloud  ·  GitHub Copilot CAPI\nModel: ${screen.model}`
+        : `Provider: ${next.mode}  ·  ${next.type}  ·  ${next.baseUrl}\nModel: ${next.model}${keyNotice}`);
+    }
     if (name === 'undo') {
       const list = await checkpoints.list(20);
       if (!list.length) return ui.text('No workspace checkpoints yet. Checkpoints are created automatically before each turn.');
@@ -433,35 +621,36 @@ async function handle(input, signal) {
     if (name === 'memory') {
       const [sub = '', ...rest] = arg.trim().split(/\s+/);
       const value = rest.join(' ').trim();
+      const memPath = memoryFile(prefs.provider);
       if (!sub || sub === 'list') {
-        const entries = await loadEntries();
+        const entries = await loadEntries(memPath);
         if (!entries.length) return ui.text('No saved memories yet. Use /memory add <fact> to store a preference.');
         return ui.text(entries.map((item, i) => `${i + 1}. ${item}`).join('\n'));
       }
       if (sub === 'canvas') {
-        const entries = await loadEntries();
+        const entries = await loadEntries(memPath);
         screen.canvas.showVirtual('memory.md', entries.length ? entries.map((e, i) => `${i + 1}. ${e}`).join('\n') : 'No memories saved.', '.md');
         return;
       }
       if (sub === 'add') {
-        const res = await addMemory(value);
-        if (session) await switchSession(session.sessionId);
+        const res = await addMemory(value, memPath);
+        if (session) await switchSession(session.sessionId, true, { skipTransferCheck: true });
         return ui.text(res.added ? `Remembered (${res.entries.length} total).` : 'Already in memory.');
       }
       if (sub === 'search') {
-        const hits = await searchMemory(value);
+        const hits = await searchMemory(value, memPath);
         return ui.text(hits.length ? hits.map(h => `${h.index}. ${h.text}`).join('\n') : 'No matching memories.');
       }
       if (sub === 'forget') {
-        const res = await forgetMemory(value);
-        if (session) await switchSession(session.sessionId);
+        const res = await forgetMemory(value, memPath);
+        if (session) await switchSession(session.sessionId, true, { skipTransferCheck: true });
         return ui.text(`Removed ${res.removed.length} memory item(s). ${res.remaining} remaining.`);
       }
       if (sub === 'clear') {
-        if (!await ui.confirm('Clear all saved AgentOS memories?')) return;
-        await clearMemory();
-        if (session) await switchSession(session.sessionId);
-        return ui.text('All AgentOS memories cleared.');
+        if (!await ui.confirm('Clear all saved AgentOS memories for this provider?')) return;
+        await clearMemory(memPath);
+        if (session) await switchSession(session.sessionId, true, { skipTransferCheck: true });
+        return ui.text('All AgentOS memories cleared for this provider.');
       }
       throw new Error('Usage: /memory [list|canvas|add <fact>|search <query>|forget <#|query>|clear]');
     }
@@ -503,9 +692,9 @@ async function handle(input, signal) {
     }
     if (['settings', 'config', 'footer', 'statusline'].includes(name)) {
       if (!arg) return screen.choose('Session settings', screen.actions.filter(a =>
-        ['model', 'effort', 'harness', 'permission', 'undo', 'memory', 'theme', 'sandbox', 'user', 'context', 'usage', 'update'].includes(a.name)));
-      if (!arg.startsWith('model ')) throw new Error('Open /settings to see supported options.');
-      input = `/${arg}`;
+        ['provider', 'model', 'effort', 'harness', 'permission', 'undo', 'memory', 'theme', 'sandbox', 'user', 'context', 'usage', 'update'].includes(a.name)));
+      if (/^(?:provider|model)(?:\s|$)/.test(arg)) return handle(`/${arg}`, signal);
+      throw new Error('Open /settings to see supported options.');
     }
     if (['skills', 'skill'].includes(name) && !arg) {
       await discovery;
@@ -559,9 +748,12 @@ async function handle(input, signal) {
   }
   signal.throwIfAborted();
   const signIn = /^(sign in|登录|重新登录)$/i.test(input);
+  if (signIn && prefs.provider.mode !== 'cloud') {
+    return ui.text('Cloud sign-in is disabled in local/custom provider mode. Run /provider cloud first.');
+  }
   if ((!session || signIn) && !await connect(signIn, signal)) return ui.text('Sign-in cancelled. Local checks still work.');
   if (signIn) { await attach(); return ui.text('Signed in.'); }
-  if (intent) return modelControl(intent);
+  if (intent) return modelControl(intent, signal);
   if (/^(resume last session|继续上次会话|继续上次的工作)$/i.test(input)) return switchSession(true);
   if (/^(new conversation|新对话|开始新对话|\/new|\/clear)$/i.test(input)) return switchSession(false);
   if (!session) await attach();
@@ -573,7 +765,7 @@ async function handle(input, signal) {
     prompt = await sessionCommand(current);
     if (!prompt) return;
   }
-  await rememberSession(session);
+  await rememberSession(session, prefs.provider);
   await checkpoints.snapshot(typeof prompt === 'string' ? prompt : prompt.displayPrompt || 'Before turn').catch(() => {});
   runningTurn = true;
   try {
@@ -607,7 +799,7 @@ try {
     if (screen.closed || /^(exit|quit|退出|关闭会话|\/exit|\/quit)$/i.test(input)) break;
     controller = new AbortController();
     firstReply = stream = undefined;
-    screen.begin(input);
+    screen.begin(redactProviderInput(input));
     try {
       await handle(input, controller.signal);
     } catch (error) {
