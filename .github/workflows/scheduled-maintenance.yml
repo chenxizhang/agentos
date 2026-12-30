@@ -127,6 +127,9 @@ jobs:
               { encoding: "utf8", timeout: 60_000 }
             );
             if (result.error) throw result.error;
+            if (result.status !== 0 && result.status !== 1) {
+              throw new Error(`npm audit exited with unexpected status ${String(result.status)}`);
+            }
             const raw = (result.stdout || "").trim();
             if (!raw) throw new Error(`npm audit produced no JSON output (status=${result.status})`);
             const parsed = JSON.parse(raw);
@@ -137,9 +140,26 @@ jobs:
             if (!counts || typeof counts !== "object") {
               throw new Error("npm audit output missing metadata.vulnerabilities");
             }
-            const critical = Number(counts.critical) || 0;
-            const high = Number(counts.high) || 0;
-            const moderate = Number(counts.moderate) || 0;
+            const severityCounts = {};
+            for (const severity of ["critical", "high", "moderate"]) {
+              if (counts[severity] === undefined) {
+                throw new Error(`npm audit output missing ${severity} vulnerability count`);
+              }
+              if (!Number.isInteger(counts[severity]) || counts[severity] < 0) {
+                throw new Error(`npm audit has invalid ${severity} vulnerability count`);
+              }
+              severityCounts[severity] = counts[severity];
+            }
+            for (const severity of ["low", "info"]) {
+              if (counts[severity] === undefined) continue;
+              if (!Number.isInteger(counts[severity]) || counts[severity] < 0) {
+                throw new Error(`npm audit has invalid ${severity} vulnerability count`);
+              }
+              severityCounts[severity] = counts[severity];
+            }
+            const critical = severityCounts.critical || 0;
+            const high = severityCounts.high || 0;
+            const moderate = severityCounts.moderate || 0;
             if (critical + high + moderate === 0) return null;
             return {
               area: "TUI security (`tui/package-lock.json`)",
