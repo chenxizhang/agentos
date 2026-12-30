@@ -31,7 +31,6 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OWNER: ${{ github.repository_owner }}
       REPO: ${{ github.event.repository.name }}
-      IS_SCHEDULE: ${{ github.event_name == 'schedule' && '1' || '' }}
       TARGET_SHA: >-
         ${{
           github.event_name == 'workflow_run' &&
@@ -48,10 +47,11 @@ jobs:
           const token = process.env.GH_TOKEN;
           const owner = process.env.OWNER;
           const repo = process.env.REPO;
-          const isSchedule = process.env.IS_SCHEDULE === "1";
           const targetSha = (process.env.TARGET_SHA || "").trim();
+          const isUntargetedSweep = !targetSha;
           const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
           const maxHeads = 256;
+          const sweepIntervalMs = 5 * 60 * 1000;
           const rateLimitReserve = 200;
           const estimatedCallsPerSweepHead = 10;
           const headers = {
@@ -90,18 +90,24 @@ jobs:
             }
             const now = Date.now();
             let headBudget = maxHeads;
-            if (isSchedule && rateLimit && rateLimit.resetAtMs > now) {
+            if (isUntargetedSweep && rateLimit && rateLimit.resetAtMs > now) {
               const reserve = Math.min(rateLimitReserve, Math.floor(rateLimit.limit * 0.2));
               if (rateLimit.remaining <= reserve) {
                 console.log(
-                  `Shared REST rate-limit remaining (${rateLimit.remaining}/${rateLimit.limit}) reached reserve; skipping scheduled sweep.`
+                  `Shared REST rate-limit remaining (${rateLimit.remaining}/${rateLimit.limit}) reached reserve; skipping untargeted sweep.`
                 );
                 return [];
               }
-              headBudget = Math.min(
-                maxHeads,
-                Math.max(1, Math.floor((rateLimit.remaining - reserve) / estimatedCallsPerSweepHead))
-              );
+              const remainingSweeps = Math.max(1, Math.ceil((rateLimit.resetAtMs - now) / sweepIntervalMs));
+              const headroom = rateLimit.remaining - reserve;
+              const perSweepCallBudget = Math.floor(headroom / remainingSweeps);
+              headBudget = Math.min(maxHeads, Math.floor(perSweepCallBudget / estimatedCallsPerSweepHead));
+              if (headBudget < 1) {
+                console.log(
+                  `Shared REST rate-limit headroom (${headroom} across ${remainingSweeps} remaining sweep window(s)) is below one head; skipping untargeted sweep.`
+                );
+                return [];
+              }
             }
             const heads = [];
             const seen = new Set();
@@ -114,7 +120,7 @@ jobs:
               heads.push(sha);
             }
             if (heads.length > headBudget) {
-              const offset = (Math.floor(now / (5 * 60 * 1000)) * headBudget) % heads.length;
+              const offset = (Math.floor(now / sweepIntervalMs) * headBudget) % heads.length;
               const rotated = [];
               for (let i = 0; i < headBudget; i++) {
                 rotated.push(heads[(offset + i) % heads.length]);
@@ -150,6 +156,7 @@ jobs:
     concurrency:
       group: copilot-review-gate-sha-${{ matrix.head_sha }}
       cancel-in-progress: false
+      queue: max
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OWNER: ${{ github.repository_owner }}
@@ -365,29 +372,37 @@ jobs:
           }
 
           async function createGateCheck(headSha) {
-            return apiRequest(`/repos/${owner}/${repo}/check-runs`, {
+            const startedAtIso = new Date().toISOString();
+            const created = await apiRequest(`/repos/${owner}/${repo}/check-runs`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 name: "copilot-review-gate",
                 head_sha: headSha,
                 status: "in_progress",
-                started_at: new Date().toISOString(),
+                started_at: startedAtIso,
               }),
             });
+            return {
+              ...created,
+              status: "in_progress",
+              conclusion: null,
+              started_at: created.started_at || startedAtIso,
+            };
           }
 
           async function markGateInProgress(gateCheck) {
             if (gateCheck.status === "in_progress") return gateCheck;
+            const startedAtIso = new Date().toISOString();
             await apiRequest(`/repos/${owner}/${repo}/check-runs/${gateCheck.id}`, {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 status: "in_progress",
-                started_at: new Date().toISOString(),
+                started_at: startedAtIso,
               }),
             });
-            return { ...gateCheck, status: "in_progress", conclusion: null };
+            return { ...gateCheck, status: "in_progress", conclusion: null, started_at: startedAtIso };
           }
 
           async function completeGateCheck(gateCheck, conclusion, summary) {
@@ -438,108 +453,140 @@ jobs:
           }
 
           async function reconcileHead(headSha, deadline = Date.now() + pollTimeoutMs) {
-            let pulls = await getActivePullsForHead(headSha);
-            if (pulls.length === 0) return true;
-            let lastPullRefreshAt = Date.now();
-
             let gateCheck = await getLatestGateCheck(headSha);
-            if (!gateCheck) {
-              gateCheck = await createGateCheck(headSha);
-              gateCheck = { ...gateCheck, status: "in_progress", conclusion: null };
-            }
+            try {
+              let pulls = await getActivePullsForHead(headSha);
+              if (pulls.length === 0) return true;
+              let lastPullRefreshAt = Date.now();
 
-            const startedAt = Date.now();
-            let lastReviewer = null;
-
-            while (true) {
-              const loopNow = Date.now();
-              if ((loopNow - lastPullRefreshAt) >= pullRefreshIntervalMs) {
-                pulls = await getActivePullsForHead(headSha);
-                lastPullRefreshAt = Date.now();
-                if (pulls.length === 0) return true;
+              if (!gateCheck) {
+                gateCheck = await createGateCheck(headSha);
               }
 
-              const [latest] = await getTrustedReviewerChecks(headSha);
-              lastReviewer = latest || null;
-              if (latest?.status === "completed" && latest.conclusion !== "success") {
-                if (lastPullRefreshAt < loopNow) {
+              const startedAt = Date.now();
+              const parsedStartedAt = gateCheck.started_at ? Date.parse(gateCheck.started_at) : Number.NaN;
+              let waitStartedAt = Number.isFinite(parsedStartedAt) ? parsedStartedAt : startedAt;
+              let effectiveDeadline = Math.min(deadline, waitStartedAt + pollTimeoutMs);
+              let lastReviewer = null;
+
+              async function ensureGateInProgress() {
+                if (gateCheck.status === "in_progress") return;
+                gateCheck = await markGateInProgress(gateCheck);
+                const reopenedAt = gateCheck.started_at ? Date.parse(gateCheck.started_at) : Number.NaN;
+                waitStartedAt = Number.isFinite(reopenedAt) ? reopenedAt : Date.now();
+                effectiveDeadline = Math.min(deadline, waitStartedAt + pollTimeoutMs);
+              }
+
+              while (true) {
+                const loopNow = Date.now();
+                if ((loopNow - lastPullRefreshAt) >= pullRefreshIntervalMs) {
                   pulls = await getActivePullsForHead(headSha);
                   lastPullRefreshAt = Date.now();
                   if (pulls.length === 0) return true;
                 }
-                const summary = `Trusted Copilot reviewer completed with conclusion=${latest.conclusion}.`;
-                gateCheck = await completeGateCheck(gateCheck, "failure", summary);
-                return false;
-              }
-              if (latest?.status === "completed" && latest.conclusion === "success") {
-                if (lastPullRefreshAt < loopNow) {
-                  pulls = await getActivePullsForHead(headSha);
-                  lastPullRefreshAt = Date.now();
-                  if (pulls.length === 0) return true;
-                }
-                const results = [];
-                for (const pull of pulls) {
-                  results.push(await evaluatePullRequest(pull.number, headSha));
-                }
-                const summary = results.map((result) => result.summary).join("\n");
-                if (results.some((result) => result.state === "failure")) {
+
+                const [latest] = await getTrustedReviewerChecks(headSha);
+                lastReviewer = latest || null;
+                if (latest?.status === "completed" && latest.conclusion !== "success") {
+                  if (lastPullRefreshAt < loopNow) {
+                    pulls = await getActivePullsForHead(headSha);
+                    lastPullRefreshAt = Date.now();
+                    if (pulls.length === 0) return true;
+                  }
+                  const summary = `Trusted Copilot reviewer completed with conclusion=${latest.conclusion}.`;
                   gateCheck = await completeGateCheck(gateCheck, "failure", summary);
                   return false;
                 }
-                if (results.every((result) => result.state === "success")) {
-                  const currentPulls = await getActivePullsForHead(headSha);
-                  const [currentLatest] = await getTrustedReviewerChecks(headSha);
-                  lastReviewer = currentLatest || null;
-                  const prevIds = pulls.map((pull) => pull.number).sort((a, b) => a - b);
-                  const currIds = currentPulls.map((pull) => pull.number).sort((a, b) => a - b);
-                  const samePulls = currIds.length === prevIds.length &&
-                    currIds.every((num, idx) => num === prevIds[idx]);
-                  const sameReviewer = currentLatest?.id === latest.id &&
-                    currentLatest?.status === "completed" &&
-                    currentLatest?.conclusion === "success";
-                  if (samePulls && sameReviewer) {
-                    gateCheck = await completeGateCheck(gateCheck, "success", summary);
-                    return true;
+                if (latest?.status === "completed" && latest.conclusion === "success") {
+                  if (lastPullRefreshAt < loopNow) {
+                    pulls = await getActivePullsForHead(headSha);
+                    lastPullRefreshAt = Date.now();
+                    if (pulls.length === 0) return true;
                   }
-                  console.log(`PR or reviewer state changed on ${headSha} before publishing success; re-evaluating.`);
-                  if (currentPulls.length === 0) return true;
-                  if (currentLatest?.status === "completed" && currentLatest.conclusion !== "success") {
-                    const failureSummary = `Trusted Copilot reviewer completed with conclusion=${currentLatest.conclusion}.`;
-                    gateCheck = await completeGateCheck(gateCheck, "failure", failureSummary);
+                  const results = [];
+                  for (const pull of pulls) {
+                    results.push(await evaluatePullRequest(pull.number, headSha));
+                  }
+                  const summary = results.map((result) => result.summary).join("\n");
+                  if (results.some((result) => result.state === "failure")) {
+                    gateCheck = await completeGateCheck(gateCheck, "failure", summary);
                     return false;
                   }
-                  pulls = currentPulls;
-                  lastPullRefreshAt = Date.now();
-                  gateCheck = await markGateInProgress(gateCheck);
-                  if (!pollPending) return true;
-                  if (Date.now() >= deadline) {
-                    console.log(`Deadline reached while revalidating ${headSha}; leaving gate pending for next sweep.`);
-                    return true;
+                  if (results.every((result) => result.state === "success")) {
+                    const currentPulls = await getActivePullsForHead(headSha);
+                    const [currentLatest] = await getTrustedReviewerChecks(headSha);
+                    lastReviewer = currentLatest || null;
+                    const prevIds = pulls.map((pull) => pull.number).sort((a, b) => a - b);
+                    const currIds = currentPulls.map((pull) => pull.number).sort((a, b) => a - b);
+                    const samePulls = currIds.length === prevIds.length &&
+                      currIds.every((num, idx) => num === prevIds[idx]);
+                    const sameReviewer = currentLatest?.id === latest.id &&
+                      currentLatest?.status === "completed" &&
+                      currentLatest?.conclusion === "success";
+                    if (samePulls && sameReviewer) {
+                      gateCheck = await completeGateCheck(gateCheck, "success", summary);
+                      return true;
+                    }
+                    console.log(`PR or reviewer state changed on ${headSha} before publishing success; re-evaluating.`);
+                    if (currentPulls.length === 0) return true;
+                    if (currentLatest?.status === "completed" && currentLatest.conclusion !== "success") {
+                      const failureSummary = `Trusted Copilot reviewer completed with conclusion=${currentLatest.conclusion}.`;
+                      gateCheck = await completeGateCheck(gateCheck, "failure", failureSummary);
+                      return false;
+                    }
+                    pulls = currentPulls;
+                    lastPullRefreshAt = Date.now();
+                    await ensureGateInProgress();
+                    if (!pollPending) return true;
+                    if (Date.now() >= effectiveDeadline) {
+                      console.log(`Deadline reached while revalidating ${headSha}; leaving gate pending for next sweep.`);
+                      return true;
+                    }
+                    continue;
                   }
-                  continue;
                 }
+                const reviewerActive = Boolean(lastReviewer && lastReviewer.status !== "completed");
+                if (
+                  !reviewerActive &&
+                  Date.now() >= effectiveDeadline &&
+                  gateCheck.conclusion !== "success" &&
+                  (!pollPending || gateCheck.status === "in_progress")
+                ) {
+                  const summary = `Timed out waiting for Copilot review on ${headSha}.`;
+                  gateCheck = await completeGateCheck(gateCheck, "failure", summary);
+                  return false;
+                }
+                await ensureGateInProgress();
+                console.log(`Waiting for trusted Copilot checks and reviews on ${headSha}.`);
+                if (!pollPending) return true;
+                const action = computePollAction(startedAt, effectiveDeadline, Date.now());
+                if (action.stop === "deadline") break;
+                if (action.stop === "budget") {
+                  console.log(
+                    `Shared REST rate-limit remaining (${rateLimit.remaining}/${rateLimit.limit}) reached reserve on ${headSha}; leaving gate pending for next sweep.`
+                  );
+                  return true;
+                }
+                await sleep(action.delayMs);
               }
-              gateCheck = await markGateInProgress(gateCheck);
-              console.log(`Waiting for trusted Copilot checks and reviews on ${headSha}.`);
-              if (!pollPending) return true;
-              const action = computePollAction(startedAt, deadline, Date.now());
-              if (action.stop === "deadline") break;
-              if (action.stop === "budget") {
-                console.log(
-                  `Shared REST rate-limit remaining (${rateLimit.remaining}/${rateLimit.limit}) reached reserve on ${headSha}; leaving gate pending for next sweep.`
-                );
+
+              if (lastReviewer && lastReviewer.status !== "completed") {
+                console.log(`Trusted Copilot reviewer is still ${lastReviewer.status} on ${headSha}; leaving gate pending for next sweep.`);
                 return true;
               }
-              await sleep(action.delayMs);
+              const summary = `Timed out waiting for Copilot review on ${headSha}.`;
+              gateCheck = await completeGateCheck(gateCheck, "failure", summary);
+              return false;
+            } catch (error) {
+              if (gateCheck?.status === "completed" && gateCheck.conclusion === "success") {
+                try {
+                  gateCheck = await markGateInProgress(gateCheck);
+                } catch (invalidateError) {
+                  console.error(`${headSha}: failed to invalidate stale success gate: ${invalidateError.message}`);
+                }
+              }
+              throw error;
             }
-
-            if (lastReviewer && lastReviewer.status !== "completed") {
-              console.log(`Trusted Copilot reviewer is still ${lastReviewer.status} on ${headSha}; leaving gate pending for next sweep.`);
-              return true;
-            }
-            const summary = `Timed out waiting for Copilot review on ${headSha}.`;
-            gateCheck = await completeGateCheck(gateCheck, "failure", summary);
-            return false;
           }
 
           async function main() {
