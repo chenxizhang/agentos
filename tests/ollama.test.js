@@ -1,21 +1,23 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
+import { EventEmitter } from 'node:events';
+import { lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { zstdCompressSync } from 'node:zlib';
 import {
   OLLAMA_CHECKSUMS_ASSET,
   OLLAMA_LINUX_ASSET,
   extractVerifiedZstdTarball,
+  findOllamaBinary,
   installOllama,
   isLoopbackOllamaUrl,
   ollamaEndpointInfo,
   ollamaStatus,
+  ollamaVersion,
   parseOllamaChecksums,
   parseOllamaCommand,
   parseOllamaModel,
@@ -25,6 +27,27 @@ import {
 } from '../tui/ollama.js';
 
 const exec = promisify(execFile);
+
+function makeRawZstdFrame(data) {
+  const frameHeader = Buffer.alloc(9);
+  Buffer.from([0x28, 0xb5, 0x2f, 0xfd]).copy(frameHeader);
+  frameHeader[4] = 0xa0;
+  frameHeader.writeUInt32LE(data.length, 5);
+  const blocks = [frameHeader];
+  for (let offset = 0; offset < data.length;) {
+    const end = Math.min(offset + 128 * 1024, data.length);
+    const chunk = data.subarray(offset, end);
+    const last = end === data.length;
+    const blockHeader = Buffer.alloc(3);
+    const blockValue = (chunk.length << 3) | (last ? 1 : 0);
+    blockHeader[0] = blockValue & 0xff;
+    blockHeader[1] = (blockValue >>> 8) & 0xff;
+    blockHeader[2] = (blockValue >>> 16) & 0xff;
+    blocks.push(blockHeader, chunk);
+    offset = end;
+  }
+  return Buffer.concat(blocks);
+}
 
 test('parseOllamaModel, ollamaEndpointInfo, and parseOllamaCommand validate strictly', () => {
   assert.equal(parseOllamaModel('qwen3:1.7b'), 'qwen3:1.7b');
@@ -39,6 +62,12 @@ test('parseOllamaModel, ollamaEndpointInfo, and parseOllamaCommand validate stri
     host: '127.0.0.1:11434',
   });
   assert.equal(ollamaEndpointInfo('http://localhost.:8080/v1').host, 'localhost:8080');
+  assert.deepEqual(ollamaEndpointInfo('http://localhost.:80/v1'), {
+    baseUrl: 'http://localhost/v1',
+    origin: 'http://localhost',
+    host: 'localhost:80',
+  });
+  assert.equal(ollamaEndpointInfo('http://[::1]/v1').host, '[::1]:80');
   assert.equal(isLoopbackOllamaUrl('http://[::1]:11434/v1'), true);
   assert.equal(isLoopbackOllamaUrl('https://api.openai.com/v1'), false);
   assert.equal(isLoopbackOllamaUrl('http://0.0.0.0:11434/v1'), false);
@@ -62,6 +91,55 @@ test('parseOllamaModel, ollamaEndpointInfo, and parseOllamaCommand validate stri
   assert.equal(sums.get('other.tgz'), 'b'.repeat(64));
 });
 
+test('probeOllama validates tags responses and normalizes localhost origins', async () => {
+  const requests = [];
+  const good = await probeOllama('http://localhost.:8080/v1', {
+    fetchFn: async url => {
+      requests.push(url);
+      return { ok: true, json: async () => ({ models: [] }) };
+    },
+  });
+  assert.deepEqual(good, { running: true, origin: 'http://localhost:8080', models: [] });
+  assert.deepEqual(requests, ['http://localhost:8080/api/tags']);
+
+  for (const json of [async () => '<html>ok</html>', async () => ({ status: 'ok' }), async () => null]) {
+    const result = await probeOllama('http://127.0.0.1:11434/v1', {
+      fetchFn: async () => ({ ok: true, json }),
+    });
+    assert.equal(result.running, false);
+    assert.deepEqual(result.models, []);
+  }
+});
+
+test('findOllamaBinary rejects binaries outside the protected runtime or unsafe system paths', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-bin-'));
+  try {
+    const baseDir = join(root, 'config');
+    const installDir = join(baseDir, 'runtime');
+    const runtimeBin = join(installDir, 'bin', 'ollama');
+    const outsideBin = join(root, 'workspace', 'ollama');
+    await mkdir(join(installDir, 'bin'), { recursive: true });
+    await mkdir(join(root, 'workspace'), { recursive: true });
+    await writeFile(runtimeBin, '#!/bin/sh\n', { mode: 0o755 });
+    assert.equal(await findOllamaBinary({ paths: { baseDir, installDir }, candidates: [] }), runtimeBin);
+
+    await rm(runtimeBin);
+    await writeFile(outsideBin, '#!/bin/sh\n', { mode: 0o755 });
+    await symlink(outsideBin, runtimeBin);
+    assert.equal(await findOllamaBinary({ paths: { baseDir, installDir }, candidates: [] }), null);
+    assert.equal(await findOllamaBinary({ paths: { baseDir, installDir }, candidates: [outsideBin] }), null);
+
+    const linkBase = join(root, 'linked-config');
+    await symlink(baseDir, linkBase);
+    assert.equal(await findOllamaBinary({
+      paths: { baseDir: linkBase, installDir: join(linkBase, 'runtime') },
+      candidates: [],
+    }), null);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('installOllama verifies SHA-256, decompresses native zstd tarballs, and rejects tampering', async () => {
   const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-inst-'));
   try {
@@ -73,7 +151,7 @@ test('installOllama verifies SHA-256, decompresses native zstd tarballs, and rej
 
     const rawTar = join(root, 'ollama.tar');
     await exec('/usr/bin/tar', ['-cf', rawTar, '-C', src, 'bin', 'lib']);
-    const zstBytes = zstdCompressSync(await readFile(rawTar));
+    const zstBytes = makeRawZstdFrame(await readFile(rawTar));
     const expectedSha = createHash('sha256').update(zstBytes).digest('hex');
 
     const paths = {
@@ -93,7 +171,9 @@ test('installOllama verifies SHA-256, decompresses native zstd tarballs, and rej
     await assert.rejects(lstat(paths.installDir));
 
     // Full installOllama with mocked GitHub release + streaming zstd body.
+    const fetchCalls = [];
     const mockFetch = async url => {
+      fetchCalls.push(url);
       if (url.includes('/releases/latest')) {
         return {
           ok: true,
@@ -129,12 +209,54 @@ test('installOllama verifies SHA-256, decompresses native zstd tarballs, and rej
       };
     };
 
-    const installed = await installOllama({ fetchFn: mockFetch, paths, platform: 'linux', arch: 'x64' });
-    assert.equal(installed.tag, 'v0.40.26');
-    assert.equal(installed.sha256, expectedSha);
-    assert.equal(await readlink(paths.binLink), join(paths.installDir, 'bin', 'ollama'));
-    assert.equal((await stat(installed.bin)).mode & 0o111, 0o111);
-    assert.equal(await readFile(join(paths.installDir, 'lib', 'ollama', 'libtest.so'), 'utf8'), 'dummy');
+    const { createZstdDecompress } = await import('node:zlib');
+    if (typeof createZstdDecompress !== 'function') {
+      await assert.rejects(
+        installOllama({ fetchFn: mockFetch, paths, platform: 'linux', arch: 'x64' }),
+        /Node.js version with native zstd support/,
+      );
+      assert.equal(fetchCalls.length, 2);
+      await assert.rejects(
+        extractVerifiedZstdTarball(badArchive, expectedSha, paths.installDir, paths.binLink),
+        /Node.js version with native zstd support/,
+      );
+      await assert.rejects(lstat(paths.installDir));
+    } else {
+      fetchCalls.length = 0;
+      const installed = await installOllama({ fetchFn: mockFetch, paths, platform: 'linux', arch: 'x64' });
+      assert.equal(fetchCalls.length, 3);
+      assert.equal(installed.tag, 'v0.40.26');
+      assert.equal(installed.sha256, expectedSha);
+      assert.equal(await readlink(paths.binLink), join(paths.installDir, 'bin', 'ollama'));
+      assert.equal((await stat(installed.bin)).mode & 0o111, 0o111);
+      assert.equal(await readFile(join(paths.installDir, 'lib', 'ollama', 'libtest.so'), 'utf8'), 'dummy');
+
+      const userBinLink = join(root, 'home', '.local', 'bin', 'custom-ollama');
+      await mkdir(join(root, 'home', '.local', 'bin'), { recursive: true });
+      await writeFile(userBinLink, '#!/bin/sh\necho user wrapper\n', { mode: 0o755 });
+      const separateInstallDir = join(root, 'separate-runtime');
+      await extractVerifiedZstdTarball(badArchive, expectedSha, separateInstallDir, userBinLink);
+      assert.equal(await readFile(userBinLink, 'utf8'), '#!/bin/sh\necho user wrapper\n');
+      assert.equal(await readlink(paths.binLink), join(paths.installDir, 'bin', 'ollama'));
+
+      const existingInstallDir = join(root, 'existing-runtime');
+      await mkdir(existingInstallDir);
+      await writeFile(join(existingInstallDir, 'sentinel'), 'keep runtime');
+      await assert.rejects(
+        extractVerifiedZstdTarball(badArchive, expectedSha, existingInstallDir, null, {
+          renameFn: async (from, to) => {
+            if (from === existingInstallDir) {
+              const error = new Error('simulated backup failure');
+              error.code = 'ENOSPC';
+              throw error;
+            }
+            return rename(from, to);
+          },
+        }),
+        /simulated backup failure/,
+      );
+      assert.equal(await readFile(join(existingInstallDir, 'sentinel'), 'utf8'), 'keep runtime');
+    }
 
     // Rejects unexpected download origin, path traversal, and disallowed redirect hops.
     const evilFetch = async () => ({
@@ -177,6 +299,8 @@ test('installOllama verifies SHA-256, decompresses native zstd tarballs, and rej
 
 test('startOllama, ollamaStatus, and stopOllama manage a real loopback process with PID identity checks', async () => {
   const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-proc-'));
+  const previousProxy = process.env.HTTPS_PROXY;
+  const previousModels = process.env.OLLAMA_MODELS;
   try {
     // Pick a free ephemeral loopback port.
     const probeServer = createServer();
@@ -188,6 +312,13 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
     const mockScript = join(root, 'mock-ollama.mjs');
     await writeFile(mockScript, `
       import { createServer } from 'node:http';
+      import { mkdirSync, writeFileSync } from 'node:fs';
+      mkdirSync(process.env.HOME, { recursive: true });
+      writeFileSync(process.env.HOME + '/environment.json', JSON.stringify({
+        home: process.env.HOME,
+        models: process.env.OLLAMA_MODELS || '',
+        httpsProxy: process.env.HTTPS_PROXY || '',
+      }));
       const [host, p] = (process.env.OLLAMA_HOST || '127.0.0.1:${port}').split(':');
       const server = createServer((req, res) => {
         if (req.url === '/api/tags') {
@@ -208,6 +339,55 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
       stateDir: join(root, 'config', 'ollama', 'state'),
       logFile: join(root, 'config', 'ollama', 'server.log'),
     };
+    const modelsDir = join(paths.baseDir, 'models');
+    await mkdir(modelsDir, { recursive: true });
+    process.env.HTTPS_PROXY = 'http://proxy.example:3128';
+    process.env.OLLAMA_MODELS = modelsDir;
+
+    const outsideModels = join(root, 'workspace-models');
+    process.env.OLLAMA_MODELS = outsideModels;
+    let versionEnv;
+    assert.equal(
+      await ollamaVersion(process.execPath, async (_bin, _args, options) => {
+        versionEnv = options.env;
+        return { stdout: 'ollama version 0.0.0', stderr: '' };
+      }, { paths }),
+      'ollama version 0.0.0',
+    );
+    assert.equal(versionEnv.HOME, join(paths.baseDir, 'home'));
+    assert.equal(versionEnv.OLLAMA_MODELS, undefined);
+
+    process.env.OLLAMA_MODELS = outsideModels;
+    await assert.rejects(
+      startOllama(baseUrl, { paths, binOverride: process.execPath }),
+      /OLLAMA_MODELS must be an existing directory inside the protected AgentOS data directory/,
+    );
+    process.env.OLLAMA_MODELS = modelsDir;
+
+    const hugeLogPath = join(root, 'huge-server.log');
+    const fakeSpawn = () => {
+      const child = new EventEmitter();
+      child.pid = process.pid;
+      child.unref = () => {};
+      setImmediate(async () => {
+        await writeFile(hugeLogPath, `${'x'.repeat(1024 * 1024)}\nfinal log line\n`);
+        child.emit('exit', 1);
+      });
+      return child;
+    };
+    await assert.rejects(
+      startOllama(baseUrl, {
+        paths: { ...paths, logFile: hugeLogPath },
+        binOverride: process.execPath,
+        spawnFn: fakeSpawn,
+      }),
+      error => {
+        assert.match(error.message, /final log line/);
+        assert.ok(error.message.length < 9000);
+        assert.doesNotMatch(error.message, /^x/);
+        return true;
+      },
+    );
 
     // Spawn error (ENOENT) rejects cleanly instead of crashing the process.
     await assert.rejects(
@@ -224,6 +404,11 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
     assert.equal(started.alreadyRunning, false);
     assert.equal(started.managed, true);
     assert.equal(started.models[0].name, 'qwen3:1.7b');
+    assert.deepEqual(JSON.parse(await readFile(join(paths.baseDir, 'home', 'environment.json'), 'utf8')), {
+      home: join(paths.baseDir, 'home'),
+      models: modelsDir,
+      httpsProxy: 'http://proxy.example:3128',
+    });
 
     // Second start is idempotent and does not spawn a duplicate process.
     const again = await startOllama(baseUrl, { paths, binOverride: process.execPath, serveArgs: [mockScript], matchArgv: mockScript });
@@ -255,6 +440,10 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
     assert.match(stale.message, /stale PID/);
     await assert.rejects(lstat(explicitPaths.stateFile));
   } finally {
+    if (previousProxy === undefined) delete process.env.HTTPS_PROXY;
+    else process.env.HTTPS_PROXY = previousProxy;
+    if (previousModels === undefined) delete process.env.OLLAMA_MODELS;
+    else process.env.OLLAMA_MODELS = previousModels;
     await rm(root, { recursive: true, force: true });
   }
 });

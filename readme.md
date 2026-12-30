@@ -71,6 +71,7 @@ Press `/` or `F1` / `Ctrl+P` to open the command palette at any time.
 - Windows drives (`/mnt/c`, `/mnt/d`, `/mnt/e`) are denied inside the `bubblewrap` sandbox by default; copy files into `~/workspace` to work on them safely.
 - Say **install browser** once to download headless Chrome for `agent-browser` and HTML Canvas previews.
 - Local mode defaults to `http://127.0.0.1:11434/v1` and model `qwen3:1.7b`. Run `/local install` (or type `install ollama`), `/local start` (or `ollama serve`), and `/local pull qwen3:1.7b` right inside AgentOS (no `sudo`, SHA-256 verified), then switch with `/provider local`. You can customize endpoint/model/API key with `/provider endpoint ...`, `/provider model ...`, and `/provider key ...`.
+- Ollama's registry key and default model files stay under the sandbox-protected `~/.config/agentos/ollama/home`. If `OLLAMA_MODELS` is set, it must name an existing directory under `~/.config/agentos/ollama`; external custom stores are unsupported.
 - For security, plain `http://` endpoints are restricted to loopback hosts (`127.0.0.1`, `localhost`, `[::1]`); remote endpoints (including a non-loopback Windows host IP under WSL NAT) must use `https://` (or WSL mirrored networking / a local loopback tunnel). Persistent `/memory` entries are isolated per provider boundary.
 
 ## Updating

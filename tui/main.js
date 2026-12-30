@@ -66,6 +66,9 @@ screen.model = prefs.provider.mode === 'cloud' ? await defaultModel() : provider
 screen.actions = catalog({});
 let client, session, controller, firstReply, stream, runningTurn, offSessionEvents;
 let sessionHasTurns = false;
+let sessionEpoch = 0;
+let sessionConversationRevision = 0;
+let sessionRememberWrite = Promise.resolve();
 let pending = Promise.resolve();
 const elapsed = () => ((performance.now() - screen.started) / 1000).toFixed(1);
 const ui = {
@@ -109,6 +112,7 @@ async function disconnect() {
   const previous = client;
   offSessionEvents?.();
   offSessionEvents = undefined;
+  sessionEpoch += 1;
   screen.sandboxAttachment = (screen.sandboxAttachment ?? 0) + 1;
   sessionHasTurns = false;
   session = client = screen.lastUsed = screen.context = screen.sandboxIncarnation = screen.sandboxRevision = undefined;
@@ -129,6 +133,7 @@ async function attach(resume = false) {
   });
   if (current !== client || screen.closed) return;
   offSessionEvents?.();
+  const epoch = ++sessionEpoch;
   screen.sandboxAttachment = (screen.sandboxAttachment ?? 0) + 1;
   session = ready;
   if (!resume) sessionHasTurns = false;
@@ -137,6 +142,13 @@ async function attach(resume = false) {
   offSessionEvents = typeof ready.on === 'function'
     ? ready.on(event => {
       if (event.type === 'session.sandbox_state_changed') applySandboxState(screen, event.data);
+      if (session === ready && sessionEpoch === epoch && isConversationEvent(event)) {
+        sessionConversationRevision += 1;
+        if (!sessionHasTurns) {
+          sessionHasTurns = true;
+          rememberActiveSession(ready, epoch, prefs.provider);
+        }
+      }
     })
     : undefined;
   screen.context = screen.lastUsed = undefined;
@@ -146,6 +158,30 @@ async function attach(resume = false) {
 
 function hasConversation() {
   return Boolean(session && sessionHasTurns);
+}
+
+function isConversationEvent(event) {
+  return Boolean(event && !event.agentId && event.ephemeral !== true && ['user.message', 'assistant.message'].includes(event.type));
+}
+
+function rememberActiveSession(activeSession, epoch, provider) {
+  sessionRememberWrite = sessionRememberWrite
+    .catch(() => {})
+    .then(() => {
+      if (session !== activeSession || sessionEpoch !== epoch) return;
+      return rememberSession(activeSession, provider);
+    })
+    .catch(() => {});
+  return sessionRememberWrite;
+}
+
+async function reconcileConversationState(activeSession) {
+  try {
+    const events = await activeSession.getEvents();
+    return events.some(event => isConversationEvent(event));
+  } catch {
+    return undefined;
+  }
 }
 
 async function updatePrefs(patch, reattach = false) {
@@ -205,10 +241,13 @@ async function connect(force, signal) {
 }
 
 async function restoreTimeline() {
-  const events = await session.getEvents();
+  const activeSession = session;
+  const epoch = sessionEpoch;
+  const events = await activeSession.getEvents();
+  if (session !== activeSession || sessionEpoch !== epoch) return;
   screen.entries = [];
-  for (const { type, data, agentId, timestamp } of events) {
-    if (agentId || !['user.message', 'assistant.message'].includes(type)) continue;
+  for (const { type, data, agentId, timestamp, ephemeral } of events) {
+    if (agentId || ephemeral === true || !['user.message', 'assistant.message'].includes(type)) continue;
     const text = data.displayPrompt ?? data.content;
     if (!text) continue;
     screen.add(type === 'user.message' ? 'user' : 'agent', text);
@@ -233,9 +272,14 @@ async function switchSession(id, force = false, { skipTransferCheck = false } = 
   }
   if (!session) return;
   if (target) {
+    const activeSession = session;
+    const epoch = sessionEpoch;
+    const revision = sessionConversationRevision;
     await restoreTimeline();
-    sessionHasTurns = screen.entries.some(e => e.kind === 'user' || e.kind === 'agent');
-    if (sessionHasTurns) await rememberSession(session, prefs.provider);
+    if (session !== activeSession || sessionEpoch !== epoch) return;
+    const turns = screen.entries.some(e => e.kind === 'user' || e.kind === 'agent');
+    if (turns || sessionConversationRevision === revision) sessionHasTurns = turns;
+    if (sessionHasTurns) await rememberActiveSession(activeSession, epoch, prefs.provider);
     ui.activity('Session resumed.');
   } else {
     sessionHasTurns = false;
@@ -297,7 +341,7 @@ function modelInstalled(models, target) {
 }
 
 async function localProviderHint(provider, signal) {
-  if (provider.mode !== 'local' || !isLoopbackOllamaUrl(provider.baseUrl)) return '';
+  if (provider.mode !== 'local' || provider.type !== 'ollama' || !isLoopbackOllamaUrl(provider.baseUrl)) return '';
   const st = await ollamaStatus(provider.baseUrl, { signal }).catch(() => null);
   if (!st) return '';
   if (!st.running) {
@@ -531,6 +575,8 @@ async function sessionCommand(command) {
       return switchSession(fork.sessionId, false, { skipTransferCheck: true });
     }
     case 'rewind': {
+      const activeSession = session;
+      const epoch = sessionEpoch;
       const { points, unavailableReason } = await rpc.history.listRewindPoints();
       if (!points.length) return ui.text(unavailableReason || 'Nothing to rewind.');
       if (!input) return screen.choose('Rewind conversation', points.map(p => ({
@@ -539,9 +585,12 @@ async function sessionCommand(command) {
       const point = points.find(p => p.eventId === input);
       if (!point) throw new Error('Choose a turn from /rewind.');
       if (!await ui.confirm(`Remove this turn and later messages? Files will not change.\n${point.userMessage}`)) return;
+      if (session !== activeSession || sessionEpoch !== epoch) return;
       const result = await rpc.history.rewind({ eventId: input, mode: 'conversation' });
       if (result.error) throw new Error(result.error);
+      if (session !== activeSession || sessionEpoch !== epoch) return;
       await restoreTimeline();
+      if (session !== activeSession || sessionEpoch !== epoch) return;
       sessionHasTurns = screen.entries.some(e => e.kind === 'user' || e.kind === 'agent');
       return ui.text(result.outcome);
     }
@@ -929,14 +978,25 @@ async function handle(input, signal) {
   }
   await checkpoints.snapshot(typeof prompt === 'string' ? prompt : prompt.displayPrompt || 'Before turn').catch(() => {});
   runningTurn = true;
+  const activeSession = session;
+  const epoch = sessionEpoch;
   try {
-    screen.lastUsed = await turn(session, prompt, ui);
-    sessionHasTurns = true;
-    await rememberSession(session, prefs.provider);
+    screen.lastUsed = await turn(activeSession, prompt, ui);
+    const revision = sessionConversationRevision;
+    const turns = await reconcileConversationState(activeSession);
+    if (session === activeSession && sessionEpoch === epoch && turns !== undefined
+      && (turns || sessionConversationRevision === revision)) {
+      sessionHasTurns = turns;
+      if (turns) await rememberActiveSession(activeSession, epoch, prefs.provider);
+    }
   } catch (error) {
-    const events = await session.getEvents().catch(() => []);
-    sessionHasTurns = events.some(e => !e.agentId && (e.type === 'user.message' || e.type === 'assistant.message'));
-    if (sessionHasTurns) await rememberSession(session, prefs.provider).catch(() => {});
+    const revision = sessionConversationRevision;
+    const turns = await reconcileConversationState(activeSession);
+    if (session === activeSession && sessionEpoch === epoch && turns !== undefined
+      && (turns || sessionConversationRevision === revision)) {
+      sessionHasTurns = turns;
+      if (turns) await rememberActiveSession(activeSession, epoch, prefs.provider);
+    }
     throw error;
   } finally {
     runningTurn = false;

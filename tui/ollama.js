@@ -1,14 +1,13 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, createWriteStream } from 'node:fs';
-import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { createZstdDecompress } from 'node:zlib';
 import { parseProviderBaseUrl } from './prefs.js';
 import { clean } from './render.js';
 
@@ -23,6 +22,7 @@ const ALLOWED_DOWNLOAD_HOSTS = new Set([
   'release-assets.githubusercontent.com',
   'github-releases.githubusercontent.com',
 ]);
+const OLLAMA_PROXY_ENV = ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy'];
 
 export function defaultOllamaPaths(home = homedir()) {
   // Keep runtime, downloads, logs, and PID records inside ~/.config/agentos,
@@ -31,6 +31,7 @@ export function defaultOllamaPaths(home = homedir()) {
   return {
     baseDir,
     installDir: join(baseDir, 'runtime'),
+    homeDir: join(baseDir, 'home'),
     binLink: join(home, '.local', 'bin', 'ollama'),
     stateDir: join(baseDir, 'state'),
     logFile: join(baseDir, 'server.log'),
@@ -54,17 +55,15 @@ export function parseOllamaModel(model) {
 }
 
 export function ollamaEndpointInfo(baseUrl = 'http://127.0.0.1:11434/v1') {
-  const normalized = parseProviderBaseUrl(baseUrl);
-  const url = new URL(normalized);
+  const url = new URL(parseProviderBaseUrl(baseUrl));
   if (url.protocol !== 'http:') {
     throw new Error('Local Ollama management requires a loopback http:// endpoint (for example http://127.0.0.1:11434/v1).');
   }
-  const port = url.port || '80';
-  const hostName = url.hostname.replace(/\.$/, '');
+  url.hostname = url.hostname.replace(/\.$/, '');
   return {
-    baseUrl: normalized,
+    baseUrl: url.toString(),
     origin: url.origin,
-    host: `${hostName}:${port}`,
+    host: `${url.hostname}:${url.port || '80'}`,
   };
 }
 
@@ -159,29 +158,59 @@ export function formatBytes(bytes) {
 
 export async function findOllamaBinary(opts = {}) {
   const paths = opts.paths ?? defaultOllamaPaths();
-  // Only trust the sandbox-protected install tree or root-owned system locations.
-  const candidates = opts.candidates ?? [
-    join(paths.installDir, 'bin', 'ollama'),
-    '/usr/local/bin/ollama',
-    '/usr/bin/ollama',
-  ];
+  const runtimeCandidate = join(paths.installDir, 'bin', 'ollama');
+  const candidates = [runtimeCandidate, ...(opts.candidates ?? ['/usr/local/bin/ollama', '/usr/bin/ollama'])];
+  const baseDir = paths.baseDir ?? dirname(paths.installDir);
+  const runtimeRoot = await realpath(paths.installDir).catch(() => null);
+  const protectedRoot = await realpath(baseDir).catch(() => null);
   for (const candidate of candidates) {
     try {
       await access(candidate, constants.X_OK);
       const resolved = await realpath(candidate);
       const info = await lstat(resolved);
-      if (info.isFile()) return resolved;
+      if (!info.isFile()) continue;
+      if (resolve(candidate) === resolve(runtimeCandidate)) {
+        const baseInfo = await lstat(baseDir);
+        if (
+          baseInfo.isDirectory()
+          && !baseInfo.isSymbolicLink()
+          && runtimeRoot
+          && protectedRoot
+          && protectedRoot === resolve(baseDir)
+          && isPathWithin(protectedRoot, runtimeRoot)
+          && isPathWithin(runtimeRoot, resolved)
+        ) return resolved;
+        continue;
+      }
+      if (await isRootOwnedSystemPath(resolved)) return resolved;
     } catch {}
   }
   return null;
 }
 
-export async function ollamaVersion(bin, execFn = exec) {
+function isPathWithin(parent, child) {
+  const rel = relative(resolve(parent), resolve(child));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`));
+}
+
+async function isRootOwnedSystemPath(path) {
+  let current = path;
+  while (true) {
+    const info = await lstat(current);
+    if (info.isSymbolicLink() || info.uid !== 0 || (info.mode & 0o022) !== 0) return false;
+    if (current === '/') return true;
+    current = dirname(current);
+  }
+}
+
+export async function ollamaVersion(bin, execFn = exec, opts = {}) {
   if (!bin) return '';
+  const paths = opts.paths ?? defaultOllamaPaths();
+  const env = await ollamaChildEnvironment(paths, bin, '127.0.0.1:11434', { includeModels: false });
   try {
     const { stdout, stderr } = await execFn(bin, ['--version'], {
       timeout: 5000,
-      env: { HOME: process.env.HOME || homedir(), PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8' },
+      env,
     });
     return clean(`${stdout} ${stderr}`).replace(/\s+/g, ' ').trim();
   } catch {
@@ -189,11 +218,61 @@ export async function ollamaVersion(bin, execFn = exec) {
   }
 }
 
+async function ollamaChildEnvironment(paths, bin, host, { includeModels = true } = {}) {
+  const baseDir = paths.baseDir ?? dirname(paths.installDir);
+  const managedHomePath = paths.homeDir ?? join(baseDir, 'home');
+  await mkdir(managedHomePath, { recursive: true, mode: 0o700 });
+  const protectedBase = await realpath(baseDir).catch(() => null);
+  if (!protectedBase || protectedBase !== resolve(baseDir)) {
+    throw new Error('Ollama managed home must not depend on symlinked AgentOS data directories.');
+  }
+  const homeInfo = await lstat(managedHomePath);
+  if (!homeInfo.isDirectory() || homeInfo.isSymbolicLink()) {
+    throw new Error('Ollama managed home must be a regular directory inside the protected AgentOS data directory.');
+  }
+  await chmod(managedHomePath, 0o700);
+  const managedHome = await realpath(managedHomePath);
+  if (!isPathWithin(protectedBase, managedHome)) {
+    throw new Error('Ollama managed home resolves outside the protected AgentOS data directory.');
+  }
+  const env = {
+    HOME: managedHome,
+    PATH: `${dirname(bin)}:/usr/local/bin:/usr/bin:/bin`,
+    OLLAMA_HOST: host,
+    LANG: 'C.UTF-8',
+  };
+  for (const name of OLLAMA_PROXY_ENV) {
+    if (process.env[name]) env[name] = process.env[name];
+  }
+
+  const configuredModels = includeModels ? process.env.OLLAMA_MODELS : '';
+  if (configuredModels) {
+    const configuredPath = resolve(configuredModels);
+    if (!isPathWithin(protectedBase, configuredPath)) {
+      throw new Error(`OLLAMA_MODELS must be an existing directory inside the protected AgentOS data directory: ${configuredModels}`);
+    }
+    const resolvedModels = await realpath(configuredPath).catch(() => null);
+    const modelsInfo = resolvedModels ? await lstat(resolvedModels).catch(() => null) : null;
+    if (
+      !resolvedModels
+      || !modelsInfo?.isDirectory()
+      || modelsInfo.isSymbolicLink()
+      || !isPathWithin(protectedBase, resolvedModels)
+    ) {
+      throw new Error(`OLLAMA_MODELS does not resolve to an existing directory inside the protected AgentOS data directory: ${configuredModels}`);
+    }
+    env.OLLAMA_MODELS = resolvedModels;
+  }
+  return env;
+}
+
 export async function probeOllama(baseUrl = 'http://127.0.0.1:11434/v1', opts = {}) {
   const { fetchFn = globalThis.fetch, timeoutMs = 2500, signal } = opts;
   let origin;
   try {
-    origin = new URL(parseProviderBaseUrl(baseUrl)).origin;
+    const url = new URL(parseProviderBaseUrl(baseUrl));
+    url.hostname = url.hostname.replace(/\.$/, '');
+    origin = url.origin;
   } catch {
     return { running: false, origin: '', models: [] };
   }
@@ -205,12 +284,13 @@ export async function probeOllama(baseUrl = 'http://127.0.0.1:11434/v1', opts = 
       signal: reqSignal,
     });
     if (!res.ok) return { running: false, origin, models: [] };
-    const data = await res.json().catch(() => ({}));
-    const models = Array.isArray(data.models)
-      ? data.models
-        .filter(m => m && typeof m.name === 'string')
-        .map(m => ({ name: m.name, size: Number(m.size) || 0 }))
-      : [];
+    const data = await res.json().catch(() => null);
+    if (!data || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.models)) {
+      return { running: false, origin, models: [] };
+    }
+    const models = data.models
+      .filter(m => m && typeof m.name === 'string')
+      .map(m => ({ name: m.name, size: Number(m.size) || 0 }));
     return { running: true, origin, models };
   } catch {
     return { running: false, origin, models: [] };
@@ -323,7 +403,11 @@ async function readLogTail(logFile, maxLines = 8) {
     handle = await open(logFile, constants.O_RDONLY | constants.O_NOFOLLOW);
     const info = await handle.stat();
     if (!info.isFile()) return '';
-    const text = clean(await handle.readFile('utf8')).trim();
+    const maxBytes = 8192;
+    const length = Math.min(info.size, maxBytes);
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, Math.max(0, info.size - length));
+    const text = clean(buffer.subarray(0, bytesRead).toString('utf8')).trim();
     if (!text) return '';
     return text.split('\n').slice(-maxLines).join('\n');
   } catch {
@@ -333,8 +417,16 @@ async function readLogTail(logFile, maxLines = 8) {
   }
 }
 
+async function requireNativeZstd() {
+  const { createZstdDecompress } = await import('node:zlib');
+  if (typeof createZstdDecompress !== 'function') {
+    throw new Error('Ollama installation requires a Node.js version with native zstd support (Node.js 22.15 or newer).');
+  }
+  return createZstdDecompress;
+}
+
 export async function extractVerifiedZstdTarball(archivePath, expectedSha, installDir, binLink, opts = {}) {
-  const { signal, onStatus, onBeforeSwap } = opts;
+  const { signal, onStatus, onBeforeSwap, renameFn = rename } = opts;
   // Open archive once with O_NOFOLLOW and reuse the same fd for both hashing
   // and extraction so the verified bytes cannot be swapped between steps.
   const archiveHandle = await open(archivePath, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -351,6 +443,7 @@ export async function extractVerifiedZstdTarball(archivePath, expectedSha, insta
     if (actualSha !== expectedSha.toLowerCase()) {
       throw new Error(`SHA-256 mismatch for ${OLLAMA_LINUX_ASSET}: expected ${expectedSha}, got ${actualSha}`);
     }
+    const createZstdDecompress = await requireNativeZstd();
 
     onStatus?.('Extracting Ollama archive');
     const parent = dirname(installDir);
@@ -396,28 +489,39 @@ export async function extractVerifiedZstdTarball(archivePath, expectedSha, insta
       let hadExisting = false;
       try {
         await lstat(installDir);
-        await rename(installDir, backupDir);
         hadExisting = true;
-      } catch {}
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+      if (hadExisting) await renameFn(installDir, backupDir);
+      let stageInstalled = false;
+      let createdLink = false;
       try {
-        await rename(stageDir, installDir);
+        await renameFn(stageDir, installDir);
+        stageInstalled = true;
         const installedBin = join(installDir, 'bin', 'ollama');
         if (binLink) {
           await mkdir(dirname(binLink), { recursive: true, mode: 0o700 });
-          const tempLink = join(dirname(binLink), `.ollama-link-${randomUUID()}`);
-          await symlink(installedBin, tempLink);
           try {
-            await rename(tempLink, binLink);
-          } catch (linkErr) {
-            await rm(tempLink, { force: true }).catch(() => {});
-            throw linkErr;
+            await lstat(binLink);
+          } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+            try {
+              await symlink(installedBin, binLink);
+              createdLink = true;
+            } catch (linkErr) {
+              if (linkErr.code !== 'EEXIST') throw linkErr;
+            }
           }
         }
         if (hadExisting) await rm(backupDir, { recursive: true, force: true }).catch(() => {});
         return { bin: installedBin, sha256: actualSha };
       } catch (swapError) {
-        await rm(installDir, { recursive: true, force: true }).catch(() => {});
-        if (hadExisting) await rename(backupDir, installDir).catch(() => {});
+        if (createdLink && (await readlink(binLink).catch(() => null)) === join(installDir, 'bin', 'ollama')) {
+          await rm(binLink, { force: true }).catch(() => {});
+        }
+        if (stageInstalled) await rm(installDir, { recursive: true, force: true }).catch(() => {});
+        if (hadExisting) await renameFn(backupDir, installDir).catch(() => {});
         throw swapError;
       }
     } catch (error) {
@@ -469,6 +573,7 @@ export async function installOllama(opts = {}) {
   const checksums = parseOllamaChecksums(await sumRes.text());
   const expectedSha = checksums.get(OLLAMA_LINUX_ASSET);
   if (!expectedSha) throw new Error(`${OLLAMA_CHECKSUMS_ASSET} has no entry for ${OLLAMA_LINUX_ASSET}.`);
+  await requireNativeZstd();
 
   // Download inside the sandbox-protected base directory instead of shared /tmp.
   const workRoot = paths.baseDir ?? dirname(paths.installDir);
@@ -544,6 +649,7 @@ export async function startOllama(baseUrl = 'http://127.0.0.1:11434/v1', opts = 
     throw new Error('Ollama is not installed yet. Run /local install (or type "install ollama") first.');
   }
 
+  const childEnv = await ollamaChildEnvironment(paths, bin, endpoint.host);
   const logHandle = await openProtectedLog(paths.logFile);
   let child;
   let spawnError = null;
@@ -552,12 +658,7 @@ export async function startOllama(baseUrl = 'http://127.0.0.1:11434/v1', opts = 
     child = spawnFn(bin, serveArgs, {
       detached: true,
       stdio: ['ignore', logHandle.fd, logHandle.fd],
-      env: {
-        HOME: process.env.HOME || homedir(),
-        PATH: `${dirname(bin)}:/usr/local/bin:/usr/bin:/bin`,
-        OLLAMA_HOST: endpoint.host,
-        LANG: 'C.UTF-8',
-      },
+      env: childEnv,
     });
     child.on('error', err => { spawnError = err; });
     child.on('exit', code => { exitedCode = code ?? 1; });
@@ -660,16 +761,12 @@ export async function pullOllamaModel(model, baseUrl = 'http://127.0.0.1:11434/v
   }
 
   onStatus?.(`Pulling ${cleanModel}`);
+  const childEnv = await ollamaChildEnvironment(paths, bin, endpoint.host);
   await new Promise((resolvePull, rejectPull) => {
     const child = spawn(bin, ['pull', cleanModel], {
       stdio: ['ignore', 'pipe', 'pipe'],
       signal,
-      env: {
-        HOME: process.env.HOME || homedir(),
-        PATH: `${dirname(bin)}:/usr/local/bin:/usr/bin:/bin`,
-        OLLAMA_HOST: endpoint.host,
-        LANG: 'C.UTF-8',
-      },
+      env: childEnv,
     });
     let output = '';
     const onData = chunk => {
@@ -695,15 +792,11 @@ export async function removeOllamaModel(model, baseUrl = 'http://127.0.0.1:11434
   const endpoint = ollamaEndpointInfo(baseUrl);
   const bin = await findOllamaBinary({ paths });
   if (!bin) throw new Error('Ollama is not installed.');
+  const childEnv = await ollamaChildEnvironment(paths, bin, endpoint.host);
   await exec(bin, ['rm', cleanModel], {
     signal,
     timeout: 30000,
-    env: {
-      HOME: process.env.HOME || homedir(),
-      PATH: `${dirname(bin)}:/usr/local/bin:/usr/bin:/bin`,
-      OLLAMA_HOST: endpoint.host,
-      LANG: 'C.UTF-8',
-    },
+    env: childEnv,
   });
   return { model: cleanModel, endpoint };
 }
@@ -717,7 +810,7 @@ export async function ollamaStatus(baseUrl = 'http://127.0.0.1:11434/v1', opts =
     probeOllama(baseUrl, { fetchFn, signal }),
     stateFile ? isManagedOllamaRunning(stateFile, endpoint.origin) : Promise.resolve(null),
   ]);
-  const version = bin ? await ollamaVersion(bin) : '';
+  const version = bin ? await ollamaVersion(bin, exec, { paths }) : '';
   return {
     installed: Boolean(bin),
     bin,

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import { confirmSessionTransfer, createClientWithProvider, getSessionBoundary, providerProtocolType, rememberSession, resolveResumeTarget, sandboxPolicy, sessionOptions, turn } from '../tui/agent.js';
 import { localCommand } from '../tui/local.js';
 import { modelIntent, selectModel } from '../tui/models.js';
@@ -101,6 +102,173 @@ test('freehand harness uses replace prompt, minimal toolset, effort and memory i
   assert.deepEqual(std.inference, { defaultProvider: null });
   assert.ok(std.permissions.sandbox.userPolicy.filesystem.platforms.linux.deniedPaths.includes(`${homedir()}/.config/agentos`));
   assert.ok(sandboxPolicy(null).userPolicy.filesystem.platforms.linux.deniedPaths.includes(`${homedir()}/.config/agentos`));
+});
+
+test('main.js keeps Ollama hints and session tracking scoped to the active conversation', async () => {
+  const source = await readFile(join(process.cwd(), 'tui', 'main.js'), 'utf8');
+
+  assert.match(source, /provider\.type !== 'ollama'/);
+  assert.match(source, /session === ready && sessionEpoch === epoch && isConversationEvent\(event\)/);
+  assert.match(source, /function isConversationEvent\(event\)[\s\S]*?!event\.agentId && event\.ephemeral !== true/);
+  assert.match(source, /ephemeral === true/);
+  assert.match(source, /if \(sessionHasTurns\) await rememberActiveSession\(activeSession, epoch, prefs\.provider\)/);
+  assert.doesNotMatch(source, /if \(sessionHasTurns\) await rememberSession\(session, prefs\.provider\)/);
+  assert.match(source, /runningTurn = true;\s*const activeSession = session;\s*const epoch = sessionEpoch;\s*try \{\s*screen\.lastUsed = await turn\(activeSession,/);
+});
+
+test('main.js history reconciliation preserves known state on failure and excludes ephemeral events', async () => {
+  const source = await readFile(join(process.cwd(), 'tui', 'main.js'), 'utf8');
+
+  function extractFunction(marker) {
+    const start = source.indexOf(marker);
+    assert.notEqual(start, -1, `missing ${marker}`);
+    const open = source.indexOf('{', start);
+    let depth = 0;
+    for (let i = open; i < source.length; i++) {
+      if (source[i] === '{') depth++;
+      if (source[i] === '}') {
+        depth--;
+        if (depth === 0) return source.slice(start, i + 1);
+      }
+    }
+    throw new Error(`unterminated ${marker}`);
+  }
+
+  const conversationFilter = extractFunction('function isConversationEvent(event)');
+  const reconcile = extractFunction('async function reconcileConversationState(activeSession)');
+  const context = vm.createContext({});
+  vm.runInContext(`${conversationFilter}\n${reconcile}\nthis.testApi = { isConversationEvent, reconcileConversationState };`, context);
+  const { isConversationEvent, reconcileConversationState } = context.testApi;
+
+  assert.equal(isConversationEvent({ type: 'user.message', ephemeral: true }), false);
+  assert.equal(isConversationEvent({ type: 'assistant.message', agentId: 'subagent' }), false);
+  assert.equal(isConversationEvent({ type: 'assistant.message' }), true);
+
+  let knownHasTurns = true;
+  const failed = await reconcileConversationState({ getEvents: async () => { throw new Error('history unavailable'); } });
+  if (failed !== undefined) knownHasTurns = failed;
+  assert.equal(knownHasTurns, true);
+
+  assert.equal(await reconcileConversationState({
+    getEvents: async () => [{ type: 'user.message', ephemeral: true }, { type: 'assistant.message', agentId: 'subagent' }],
+  }), false);
+  assert.equal(await reconcileConversationState({
+    getEvents: async () => [{ type: 'assistant.message', data: { content: 'persisted' } }],
+  }), true);
+  assert.match(source, /sessionRememberWrite[\s\S]*?rememberSession\(activeSession, provider\)/);
+});
+
+test('main.js ignores an empty history snapshot superseded by a persisted event', async () => {
+  const source = await readFile(join(process.cwd(), 'tui', 'main.js'), 'utf8');
+  const start = source.indexOf('  runningTurn = true;');
+  const end = source.indexOf('  if (!signal.aborted)', start);
+  assert.ok(start >= 0 && end > start);
+  const context = vm.createContext({
+    screen: {},
+    prompt: 'hi',
+    ui: {},
+    turn: async () => 'model',
+    rememberActiveSession: async () => { throw new Error('Unexpected remember write'); },
+  });
+  vm.runInContext(`
+    let session = {}, sessionEpoch = 1, sessionHasTurns = false;
+    let runningTurn, sessionConversationRevision = 0;
+    async function reconcileConversationState() {
+      sessionHasTurns = true;
+      sessionConversationRevision += 1;
+      return false;
+    }
+    async function run() {
+      ${source.slice(start, end)}
+      return sessionHasTurns;
+    }
+    this.run = run;
+  `, context);
+  assert.equal(await context.run(), true);
+});
+
+test('main.js resume retains a persisted event arriving after an empty timeline snapshot', async () => {
+  const source = await readFile(join(process.cwd(), 'tui', 'main.js'), 'utf8');
+  const start = source.indexOf('    const activeSession = session;', source.indexOf('async function switchSession('));
+  const end = source.indexOf("    ui.activity('Session resumed.');", start);
+  assert.ok(start >= 0 && end > start);
+  const writes = [];
+  const context = vm.createContext({
+    screen: { entries: [] },
+    prefs: { provider: { mode: 'local', type: 'ollama' } },
+    rememberActiveSession: async (session, epoch) => writes.push([session.sessionId, epoch]),
+  });
+  vm.runInContext(`
+    let session = { sessionId: 'resumed' }, sessionEpoch = 1;
+    let sessionHasTurns = false, sessionConversationRevision = 0;
+    async function restoreTimeline() {
+      sessionHasTurns = true;
+      sessionConversationRevision += 1;
+    }
+    async function run() {
+      ${source.slice(start, end)}
+      return sessionHasTurns;
+    }
+    this.run = run;
+  `, context);
+  assert.equal(await context.run(), true);
+  assert.deepEqual(writes, [['resumed', 1]]);
+});
+
+test('main.js stale timeline retrieval cannot replace the active session entries', async () => {
+  const source = await readFile(join(process.cwd(), 'tui', 'main.js'), 'utf8');
+  const start = source.indexOf('async function restoreTimeline()');
+  const end = source.indexOf('\nasync function switchSession(', start);
+  assert.ok(start >= 0 && end > start);
+  const entries = [{ kind: 'user', text: 'Current session' }];
+  const context = vm.createContext({ screen: { entries } });
+  vm.runInContext(`
+    let sessionEpoch = 1;
+    let session = {
+      async getEvents() {
+        session = {};
+        sessionEpoch += 1;
+        return [];
+      }
+    };
+    ${source.slice(start, end)}
+    this.restoreTimeline = restoreTimeline;
+  `, context);
+  await context.restoreTimeline();
+  assert.equal(context.screen.entries, entries);
+});
+
+test('main.js stale rewind cannot clear the active conversation flag', async () => {
+  const source = await readFile(join(process.cwd(), 'tui', 'main.js'), 'utf8');
+  const start = source.indexOf("    case 'rewind': {");
+  const end = source.indexOf("    case 'agent':", start);
+  assert.ok(start >= 0 && end > start);
+  const context = vm.createContext({
+    screen: { entries: [] },
+    input: 'event',
+    ui: { confirm: async () => true, text: () => {} },
+    rpc: { history: {
+      listRewindPoints: async () => ({ points: [{ eventId: 'event', userMessage: 'hi' }] }),
+      rewind: async () => ({ outcome: 'rewound' }),
+    } },
+  });
+  vm.runInContext(`
+    let session = {}, sessionEpoch = 1, sessionHasTurns = false;
+    async function restoreTimeline() {
+      session = {};
+      sessionEpoch += 1;
+      sessionHasTurns = true;
+    }
+    async function run() {
+      switch ('rewind') {
+        ${source.slice(start, end)}
+      }
+    }
+    this.run = run;
+    this.hasTurns = () => sessionHasTurns;
+  `, context);
+  await context.run();
+  assert.equal(context.hasTurns(), true);
 });
 
 test('provider mode toggles cloud CAPI vs BYOK local/custom inference wiring', () => {
