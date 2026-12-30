@@ -23,6 +23,17 @@ const ALLOWED_DOWNLOAD_HOSTS = new Set([
   'github-releases.githubusercontent.com',
 ]);
 const OLLAMA_PROXY_ENV = ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy'];
+const MAX_OLLAMA_PROGRESS_LINE_BYTES = 16 * 1024;
+const MAX_OLLAMA_ERROR_RESPONSE_BYTES = 4 * 1024;
+const OLLAMA_DEVICE_ENV = [
+  'CUDA_VISIBLE_DEVICES',
+  'HIP_VISIBLE_DEVICES',
+  'ROCR_VISIBLE_DEVICES',
+  'GPU_DEVICE_ORDINAL',
+  'ONEAPI_DEVICE_SELECTOR',
+  'ZE_AFFINITY_MASK',
+  'NVIDIA_VISIBLE_DEVICES',
+];
 
 export function defaultOllamaPaths(home = homedir()) {
   // Keep runtime, downloads, logs, and PID records inside ~/.config/agentos,
@@ -62,6 +73,13 @@ async function withRuntimeLock(paths, opts, action) {
   const lockFile = join(parent, `.runtime-${key}.lock`);
   const handle = await open(lockFile, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
   let keeper;
+  const lost = new AbortController();
+  let stderr = '';
+  let released = false;
+  let resolveClosed;
+  const closedPromise = new Promise(resolveClose => { resolveClosed = resolveClose; });
+  let setupError = null;
+  let closeListenerInstalled = false;
   try {
     const info = await handle.stat();
     if (!info.isFile() || info.nlink !== 1) throw new Error('Ollama runtime lock must be a regular file with one link.');
@@ -69,31 +87,47 @@ async function withRuntimeLock(paths, opts, action) {
     // --no-fork leaves just flock, then cat, holding the descriptor. The
     // parent's pipe closing (including on crash) makes cat exit and unlock.
     // Never unlink this file: all contenders must lock the same inode.
-    keeper = spawn('/usr/bin/flock', ['--exclusive', '--no-fork', '/proc/self/fd/3', '/usr/bin/cat'], {
+    keeper = (opts.lockSpawnFn ?? spawn)('/usr/bin/flock', ['--exclusive', '--no-fork', '/proc/self/fd/3', '/usr/bin/cat'], {
       stdio: ['pipe', 'pipe', 'pipe', handle.fd],
     });
-  } finally {
-    await handle.close();
-  }
-
-  const lost = new AbortController();
-  const signal = opts.signal ? AbortSignal.any([opts.signal, lost.signal]) : lost.signal;
-  let released = false;
-  let acquired = false;
-  let stderr = '';
-  keeper.stderr.on('data', chunk => { stderr = (stderr + chunk.toString()).slice(-2048); });
-  keeper.stdin.on('error', () => {});
-  const closed = new Promise(resolveClose => {
-    keeper.once('error', error => lost.abort(error));
     keeper.once('close', code => {
       if (!released) {
         const error = new Error(`Ollama runtime lock exited (${code}): ${clean(stderr).trim()}`);
         error.code = 'OLLAMA_LOCK_LOST';
         lost.abort(error);
       }
-      resolveClose();
+      resolveClosed();
     });
-  });
+    closeListenerInstalled = true;
+    keeper.once('error', error => lost.abort(error));
+    keeper.stderr.on('data', chunk => { stderr = (stderr + chunk.toString()).slice(-2048); });
+    keeper.stdin.on('error', error => lost.abort(error));
+  } catch (error) {
+    setupError = error;
+  }
+  let closeError = null;
+  try {
+    await (opts.lockHandleCloseFn ?? (lockHandle => lockHandle.close()))(handle);
+  } catch (error) {
+    closeError = error;
+  }
+  if (setupError || closeError) {
+    const errors = [setupError, closeError].filter(Boolean);
+    if (keeper) {
+      released = true;
+      try { keeper.stdin.end(); } catch (error) { errors.push(error); }
+      try { keeper.kill('SIGTERM'); } catch (error) { errors.push(error); }
+      if (closeListenerInstalled) {
+        try { await closedPromise; } catch (error) { errors.push(error); }
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    throw new AggregateError(errors, 'Ollama runtime lock setup failed and cleanup also reported errors.');
+  }
+
+  const signal = opts.signal ? AbortSignal.any([opts.signal, lost.signal]) : lost.signal;
+  let acquired = false;
+  const closed = closedPromise;
   const cancel = () => {
     if (acquired) return;
     keeper.stdin.destroy();
@@ -335,6 +369,9 @@ async function ollamaChildEnvironment(paths, bin, host, { includeModels = true }
   };
   for (const name of OLLAMA_PROXY_ENV) {
     if (process.env[name]) env[name] = process.env[name];
+  }
+  for (const name of OLLAMA_DEVICE_ENV) {
+    if (process.env[name] !== undefined) env[name] = process.env[name];
   }
 
   const configuredModels = includeModels ? process.env.OLLAMA_MODELS : '';
@@ -909,6 +946,7 @@ async function startOllamaLocked(baseUrl, opts) {
       detached: true,
       stdio: ['ignore', logHandle.fd, logHandle.fd],
       env: childEnv,
+      cwd: childEnv.HOME,
     });
     child.on('error', err => { spawnError = err; });
     child.on('exit', code => { exitedCode = code ?? 1; });
@@ -1018,29 +1056,44 @@ async function stopOllamaLocked(baseUrl, opts) {
   if (opts.isLockLost()) throw new Error(`Ollama runtime lock was lost while stopping PID ${record.pid}; its PID record was retained.`);
   await removeOwnedState(stateFile, record, opts.isLockLost);
   if (!terminated) {
+    const check = await probeOllama(endpoint.baseUrl, { fetchFn, signal });
+    if (check.running) {
+      return { stopped: false, external: true, message: `Ollama at ${check.origin} was not started by AgentOS; stop it from the environment that launched it.` };
+    }
     return { stopped: false, external: false, message: 'Local Ollama server is not running (cleared stale PID record).' };
   }
   return { stopped: true, pid: record.pid, message: `Stopped local Ollama server (PID ${record.pid}).` };
 }
 
 export async function pullOllamaModel(model, baseUrl = 'http://127.0.0.1:11434/v1', opts = {}) {
-  const { paths = defaultOllamaPaths(), fetchFn = globalThis.fetch, signal, onStatus } = opts;
+  const {
+    paths = defaultOllamaPaths(), fetchFn = globalThis.fetch, signal, onStatus,
+    findBinaryFn = findOllamaBinary, startFn = startOllama,
+    childEnvironmentFn = ollamaChildEnvironment, spawnFn = spawn,
+  } = opts;
   const cleanModel = parseOllamaModel(model);
   const endpoint = ollamaEndpointInfo(baseUrl);
-  const bin = await findOllamaBinary({ paths });
-  if (!bin) {
-    throw new Error('Ollama is not installed yet. Run /local install first.');
-  }
   const check = await probeOllama(endpoint.baseUrl, { fetchFn, signal });
-  if (!check.running) {
-    onStatus?.(`Starting local Ollama at ${endpoint.origin}`);
-    await startOllama(endpoint.baseUrl, { paths, fetchFn, signal });
+  signal?.throwIfAborted();
+  if (check.running) {
+    onStatus?.(`Pulling ${cleanModel}`);
+    await pullOllamaModelFromApi(endpoint, cleanModel, { fetchFn, signal, onStatus });
+    return { model: cleanModel, endpoint };
+  }
+  const bin = await findBinaryFn({ paths });
+  if (!bin) throw new Error('Ollama is not installed yet. Run /local install first.');
+  onStatus?.(`Starting local Ollama at ${endpoint.origin}`);
+  const started = await startFn(endpoint.baseUrl, { paths, fetchFn, signal });
+  if (started.alreadyRunning) {
+    onStatus?.(`Pulling ${cleanModel}`);
+    await pullOllamaModelFromApi(endpoint, cleanModel, { fetchFn, signal, onStatus });
+    return { model: cleanModel, endpoint };
   }
 
   onStatus?.(`Pulling ${cleanModel}`);
-  const childEnv = await ollamaChildEnvironment(paths, bin, endpoint.host);
+  const childEnv = await childEnvironmentFn(paths, bin, endpoint.host);
   await new Promise((resolvePull, rejectPull) => {
-    const child = spawn(bin, ['pull', cleanModel], {
+    const child = spawnFn(bin, ['pull', cleanModel], {
       stdio: ['ignore', 'pipe', 'pipe'],
       signal,
       env: childEnv,
@@ -1063,19 +1116,168 @@ export async function pullOllamaModel(model, baseUrl = 'http://127.0.0.1:11434/v
   return { model: cleanModel, endpoint };
 }
 
+async function pullOllamaModelFromApi(endpoint, model, { fetchFn, signal, onStatus }) {
+  const response = await fetchFn(`${endpoint.origin}/api/pull`, {
+    method: 'POST',
+    headers: { Accept: 'application/x-ndjson', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, stream: true }),
+    credentials: 'omit',
+    redirect: 'error',
+    signal,
+  });
+  if (!response.ok) {
+    const detail = clean(await readOllamaResponseText(response, MAX_OLLAMA_ERROR_RESPONSE_BYTES, signal)).trim().slice(0, 500);
+    throw new Error(`ollama pull ${model} failed (${response.status}).${detail ? ` ${detail}` : ''}`);
+  }
+  if (!response.body) throw new Error(`ollama pull ${model} failed: Ollama returned no progress stream.`);
+
+  const reader = response.body.getReader?.();
+  if (!reader) throw new Error(`ollama pull ${model} failed: Ollama returned an invalid progress stream.`);
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let output = '';
+  let succeeded = false;
+  const consumeLine = line => {
+    const text = clean(line).trim();
+    if (!text) return;
+    if (Buffer.byteLength(text) > MAX_OLLAMA_PROGRESS_LINE_BYTES) {
+      throw new Error(`ollama pull ${model} failed: progress record exceeded the size limit.`);
+    }
+    output = (output + text + '\n').slice(-2048);
+    let event;
+    try {
+      event = JSON.parse(text);
+    } catch {
+      throw new Error(`ollama pull ${model} failed: Ollama returned malformed progress data.`);
+    }
+    if (!event || typeof event !== 'object' || Array.isArray(event)) {
+      throw new Error(`ollama pull ${model} failed: Ollama returned malformed progress data.`);
+    }
+    if (typeof event.error === 'string' && event.error) {
+      throw new Error(`ollama pull ${model} failed: ${clean(event.error).slice(0, 500)}`);
+    }
+    if (typeof event.status !== 'string' || !event.status) {
+      throw new Error(`ollama pull ${model} failed: Ollama returned malformed progress data.`);
+    }
+    const progress = Number.isFinite(event.completed) && Number.isFinite(event.total) && event.total > 0
+      ? ` (${formatBytes(event.completed)} / ${formatBytes(event.total)})`
+      : '';
+    onStatus?.(`Pulling ${model}: ${(event.status + progress).slice(0, 60)}`);
+    if (event.status === 'success') succeeded = true;
+  };
+  const cancelReader = () => { void reader.cancel(signal.reason).catch(() => {}); };
+  signal?.addEventListener('abort', cancelReader, { once: true });
+  try {
+    while (true) {
+      signal?.throwIfAborted();
+      const { done, value } = await reader.read();
+      if (done) break;
+      for (let offset = 0; offset < value.byteLength; offset += 64 * 1024) {
+        buffer += decoder.decode(value.subarray(offset, offset + 64 * 1024), { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop();
+        for (const line of lines) consumeLine(line);
+        if (Buffer.byteLength(buffer) > MAX_OLLAMA_PROGRESS_LINE_BYTES) {
+          throw new Error(`ollama pull ${model} failed: progress record exceeded the size limit.`);
+        }
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) consumeLine(buffer);
+    signal?.throwIfAborted();
+  } catch (error) {
+    await reader.cancel(error).catch(() => {});
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', cancelReader);
+    reader.releaseLock();
+  }
+  if (!output) throw new Error(`ollama pull ${model} failed: Ollama returned an empty progress stream.`);
+  if (!succeeded) {
+    throw new Error(`ollama pull ${model} failed: progress stream ended before completion (${output.trim().split('\n').at(-1)}).`);
+  }
+}
+
 export async function removeOllamaModel(model, baseUrl = 'http://127.0.0.1:11434/v1', opts = {}) {
-  const { paths = defaultOllamaPaths(), signal } = opts;
+  const {
+    fetchFn = globalThis.fetch,
+    signal,
+    deleteTimeoutMs = 30000,
+  } = opts;
   const cleanModel = parseOllamaModel(model);
   const endpoint = ollamaEndpointInfo(baseUrl);
-  const bin = await findOllamaBinary({ paths });
-  if (!bin) throw new Error('Ollama is not installed.');
-  const childEnv = await ollamaChildEnvironment(paths, bin, endpoint.host);
-  await exec(bin, ['rm', cleanModel], {
-    signal,
-    timeout: 30000,
-    env: childEnv,
+  const check = await probeOllama(endpoint.baseUrl, { fetchFn, signal });
+  signal?.throwIfAborted();
+  if (!check.running) {
+    throw new Error(`Ollama is not running at ${endpoint.origin}. Run /local start first.`);
+  }
+
+  const timeoutSignal = AbortSignal.timeout(deleteTimeoutMs);
+  const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  const response = await fetchFn(`${endpoint.origin}/api/delete`, {
+    method: 'DELETE',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: cleanModel }),
+    credentials: 'omit',
+    redirect: 'error',
+    signal: requestSignal,
   });
+  if (!response.ok) {
+    const detail = clean(await readOllamaResponseText(response, MAX_OLLAMA_ERROR_RESPONSE_BYTES, requestSignal)).trim().slice(0, 500);
+    throw new Error(`ollama rm ${cleanModel} failed (${response.status}).${detail ? ` ${detail}` : ''}`);
+  }
+  const body = clean(await readOllamaResponseText(response, MAX_OLLAMA_ERROR_RESPONSE_BYTES, requestSignal)).trim();
+  let result = null;
+  if (body) {
+    try {
+      result = JSON.parse(body);
+    } catch {
+      throw new Error(`ollama rm ${cleanModel} failed: Ollama returned malformed response data.`);
+    }
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+      throw new Error(`ollama rm ${cleanModel} failed: Ollama returned malformed response data.`);
+    }
+  }
+  if (typeof result?.error === 'string' && result.error) {
+    throw new Error(`ollama rm ${cleanModel} failed: ${clean(result.error).slice(0, 500)}`);
+  }
   return { model: cleanModel, endpoint };
+}
+
+async function readOllamaResponseText(response, maxBytes, signal) {
+  const reader = response.body?.getReader?.();
+  if (!reader) return '';
+  const decoder = new TextDecoder();
+  let text = '';
+  let receivedBytes = 0;
+  const cancelReader = () => { void reader.cancel(signal.reason).catch(() => {}); };
+  signal?.addEventListener('abort', cancelReader, { once: true });
+  try {
+    while (receivedBytes < maxBytes) {
+      signal?.throwIfAborted();
+      const { done, value } = await reader.read();
+      if (done) break;
+      const remaining = maxBytes - receivedBytes;
+      const chunk = value.subarray(0, remaining);
+      receivedBytes += chunk.byteLength;
+      text += decoder.decode(chunk, { stream: true });
+      if (chunk.byteLength < value.byteLength) {
+        await reader.cancel();
+        text += '…';
+        break;
+      }
+    }
+    if (receivedBytes >= maxBytes && !text.endsWith('…')) {
+      await reader.cancel().catch(() => {});
+      text += '…';
+    }
+    text += decoder.decode();
+    signal?.throwIfAborted();
+    return text;
+  } finally {
+    signal?.removeEventListener('abort', cancelReader);
+    reader.releaseLock();
+  }
 }
 
 export async function ollamaStatus(baseUrl = 'http://127.0.0.1:11434/v1', opts = {}) {

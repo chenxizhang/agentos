@@ -69,6 +69,8 @@ let sessionHasTurns = false;
 let sessionEpoch = 0;
 let sessionConversationRevision = 0;
 let sessionRememberWrite = Promise.resolve();
+let sessionProviderSnapshot = undefined;
+let sessionRememberWarning = false;
 let pending = Promise.resolve();
 const elapsed = () => ((performance.now() - screen.started) / 1000).toFixed(1);
 const ui = {
@@ -113,6 +115,8 @@ async function disconnect() {
   offSessionEvents?.();
   offSessionEvents = undefined;
   sessionEpoch += 1;
+  sessionProviderSnapshot = undefined;
+  sessionRememberWarning = false;
   screen.sandboxAttachment = (screen.sandboxAttachment ?? 0) + 1;
   sessionHasTurns = false;
   session = client = screen.lastUsed = screen.context = screen.sandboxIncarnation = screen.sandboxRevision = undefined;
@@ -121,14 +125,19 @@ async function disconnect() {
   if (previous) await previous.stop();
 }
 
+function snapshotProvider(provider) {
+  return provider ? JSON.parse(JSON.stringify(provider)) : provider;
+}
+
 async function attach(resume = false) {
   const current = client;
-  const memory = await memoryPrompt(memoryFile(prefs.provider)).catch(() => '');
+  const providerSnapshot = snapshotProvider(prefs.provider);
+  const memory = await memoryPrompt(memoryFile(providerSnapshot)).catch(() => '');
   const ready = await openSession(current, ui, resume, screen.model, {
     permission: prefs.permission,
     harness: prefs.harness,
     effort: prefs.effort,
-    provider: prefs.provider,
+    provider: providerSnapshot,
     memory,
   });
   if (current !== client || screen.closed) return;
@@ -136,6 +145,8 @@ async function attach(resume = false) {
   const epoch = ++sessionEpoch;
   screen.sandboxAttachment = (screen.sandboxAttachment ?? 0) + 1;
   session = ready;
+  sessionProviderSnapshot = snapshotProvider(providerSnapshot);
+  sessionRememberWarning = false;
   if (!resume) sessionHasTurns = false;
   screen.sandboxIncarnation = undefined;
   screen.sandboxRevision = undefined;
@@ -146,13 +157,13 @@ async function attach(resume = false) {
         sessionConversationRevision += 1;
         if (!sessionHasTurns) {
           sessionHasTurns = true;
-          rememberActiveSession(ready, epoch, prefs.provider);
+          rememberActiveSession(ready, epoch, sessionProviderSnapshot);
         }
       }
     })
     : undefined;
   screen.context = screen.lastUsed = undefined;
-  await recordSessionBoundary(ready.sessionId, prefs.provider).catch(() => {});
+  await recordSessionBoundary(ready.sessionId, sessionProviderSnapshot).catch(() => {});
   await Promise.all([refreshStatus(ready, screen), refreshCommands(ready, screen)]);
 }
 
@@ -169,7 +180,12 @@ function rememberActiveSession(activeSession, epoch, provider) {
     .catch(() => {})
     .then(() => {
       if (session !== activeSession || sessionEpoch !== epoch) return;
-      return rememberSession(activeSession, provider);
+      return rememberSession(activeSession, snapshotProvider(provider)).catch(error => {
+        if (session === activeSession && sessionEpoch === epoch && !sessionRememberWarning) {
+          sessionRememberWarning = true;
+          ui.text(`Could not record this session for resume (${error.message}).`);
+        }
+      });
     })
     .catch(() => {});
   return sessionRememberWrite;
@@ -279,7 +295,7 @@ async function switchSession(id, force = false, { skipTransferCheck = false } = 
     if (session !== activeSession || sessionEpoch !== epoch) return;
     const turns = screen.entries.some(e => e.kind === 'user' || e.kind === 'agent');
     if (turns || sessionConversationRevision === revision) sessionHasTurns = turns;
-    if (sessionHasTurns) await rememberActiveSession(activeSession, epoch, prefs.provider);
+    if (sessionHasTurns) await rememberActiveSession(activeSession, epoch, sessionProviderSnapshot);
     ui.activity('Session resumed.');
   } else {
     sessionHasTurns = false;
@@ -292,7 +308,9 @@ async function reconnectProvider(next, signal) {
   await warming;
   warming = undefined;
   signal.throwIfAborted();
-  const previousProvider = prefs.provider;
+  const previousProvider = sessionProviderSnapshot
+    ? snapshotProvider(sessionProviderSnapshot)
+    : snapshotProvider(prefs.provider);
   const previousHasHistory = Boolean(session && hasConversation());
   const previousId = previousHasHistory ? session.sessionId : undefined;
   let resumeId = previousId;
@@ -340,11 +358,18 @@ function modelInstalled(models, target) {
   return models.some(m => m.name === target || (!target.includes(':') && m.name === `${target}:latest`));
 }
 
+function unresponsiveOllamaHint(st) {
+  if (st.running || !st.managed || !st.pid) return '';
+  return `Managed Ollama (PID ${st.pid}) is not responding. Check ~/.config/agentos/ollama/server.log or run /local stop followed by /local start.`;
+}
+
 async function localProviderHint(provider, signal) {
   if (provider.mode !== 'local' || provider.type !== 'ollama' || !isLoopbackOllamaUrl(provider.baseUrl)) return '';
   const st = await ollamaStatus(provider.baseUrl, { signal }).catch(() => null);
   if (!st) return '';
   if (!st.running) {
+    const unresponsive = unresponsiveOllamaHint(st);
+    if (unresponsive) return `\n${unresponsive}`;
     return st.installed
       ? '\nLocal Ollama is not running. Run /local start (or type "ollama serve").'
       : '\nOllama is not installed yet. Run /local install (or type "install ollama"), then /local start and /local pull.';
@@ -357,6 +382,10 @@ async function localProviderHint(provider, signal) {
 }
 
 async function handleLocalOllama(action, arg, signal) {
+  const localProfile = prefs.provider.mode === 'local' ? prefs.provider : prefs.provider.profiles?.local;
+  if (localProfile?.type && localProfile.type !== 'ollama') {
+    throw new Error('The local profile is not Ollama. Switch to local mode and set /provider type ollama before using /local.');
+  }
   const baseUrl = prefs.provider.mode === 'local' ? prefs.provider.baseUrl : localOllamaUrl();
   const defaultLocalModel = prefs.provider.profiles?.local?.model || 'qwen3:1.7b';
   if (!action) {
@@ -374,13 +403,13 @@ async function handleLocalOllama(action, arg, signal) {
     ui.status('Checking local Ollama status');
     const st = await ollamaStatus(baseUrl, { signal });
     const lines = [
-      `Binary: ${st.installed ? `${st.bin}${st.version ? ` (${st.version})` : ''}` : 'not installed (run /local install)'}`,
+      `Binary: ${st.installed ? `${st.bin}${st.version ? ` (${st.version})` : ''}` : (st.running && !st.managed ? 'not installed (external server)' : 'not installed (run /local install)')}`,
       `Endpoint: ${st.origin || baseUrl}`,
-      `Server: ${st.running ? (st.managed ? `running (AgentOS PID ${st.pid})` : 'running (external)') : 'stopped (run /local start)'}`,
+      `Server: ${st.running ? (st.managed ? `running (AgentOS PID ${st.pid})` : 'running (external)') : (unresponsiveOllamaHint(st) || 'stopped (run /local start)')}`,
       `Configured local model: ${defaultLocalModel}`,
       st.models.length
         ? `Installed models (${st.models.length}): ${st.models.map(m => `${m.name}${m.size ? ` (${formatBytes(m.size)})` : ''}`).join(', ')}`
-        : 'Installed models: none (run /local pull)',
+        : (st.running ? 'Installed models: none (run /local pull)' : 'Installed models: unavailable while server is not responding'),
     ];
     return ui.text(lines.join('\n'));
   }
@@ -426,6 +455,8 @@ async function handleLocalOllama(action, arg, signal) {
     ui.status('Listing local Ollama models');
     const st = await ollamaStatus(baseUrl, { signal });
     if (!st.running) {
+      const unresponsive = unresponsiveOllamaHint(st);
+      if (unresponsive) return ui.text(unresponsive);
       return ui.text(st.installed
         ? `Local Ollama is not running at ${st.origin || baseUrl}. Run /local start first.`
         : 'Ollama is not installed yet. Run /local install first.');
@@ -571,7 +602,7 @@ async function sessionCommand(command) {
     case 'fork': {
       if (/^worktree\b/.test(input)) throw new Error('Worktree forks require the native CLI.');
       const fork = await client.rpc.sessions.fork({ sessionId: session.sessionId, name: input || undefined });
-      await recordSessionBoundary(fork.sessionId, prefs.provider);
+      await recordSessionBoundary(fork.sessionId, snapshotProvider(sessionProviderSnapshot));
       return switchSession(fork.sessionId, false, { skipTransferCheck: true });
     }
     case 'rewind': {
@@ -980,19 +1011,20 @@ async function handle(input, signal) {
   runningTurn = true;
   const activeSession = session;
   const epoch = sessionEpoch;
+  const providerSnapshot = snapshotProvider(sessionProviderSnapshot);
   const turnRevision = sessionConversationRevision;
   try {
     screen.lastUsed = await turn(activeSession, prompt, ui);
     if (session === activeSession && sessionEpoch === epoch) {
       if (sessionHasTurns) {
-        await rememberActiveSession(activeSession, epoch, prefs.provider);
+        await rememberActiveSession(activeSession, epoch, providerSnapshot);
       } else {
         const revision = sessionConversationRevision;
         const turns = await reconcileConversationState(activeSession);
         if (session === activeSession && sessionEpoch === epoch && turns !== undefined
           && (turns || sessionConversationRevision === revision)) {
           sessionHasTurns = turns;
-          if (turns) await rememberActiveSession(activeSession, epoch, prefs.provider);
+          if (turns) await rememberActiveSession(activeSession, epoch, providerSnapshot);
         }
       }
     }
@@ -1001,7 +1033,7 @@ async function handle(input, signal) {
     if (session === activeSession && sessionEpoch === epoch && turns !== undefined
       && (turns || sessionConversationRevision === turnRevision)) {
       sessionHasTurns = turns;
-      if (turns) await rememberActiveSession(activeSession, epoch, prefs.provider);
+      if (turns) await rememberActiveSession(activeSession, epoch, providerSnapshot);
     }
     throw error;
   } finally {

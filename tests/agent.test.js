@@ -111,9 +111,219 @@ test('main.js keeps Ollama hints and session tracking scoped to the active conve
   assert.match(source, /session === ready && sessionEpoch === epoch && isConversationEvent\(event\)/);
   assert.match(source, /function isConversationEvent\(event\)[\s\S]*?!event\.agentId && event\.ephemeral !== true/);
   assert.match(source, /ephemeral === true/);
-  assert.match(source, /if \(sessionHasTurns\) await rememberActiveSession\(activeSession, epoch, prefs\.provider\)/);
+  assert.match(source, /const providerSnapshot = snapshotProvider\(sessionProviderSnapshot\)/);
+  assert.match(source, /rememberActiveSession\(activeSession, epoch, providerSnapshot\)/);
   assert.doesNotMatch(source, /if \(sessionHasTurns\) await rememberSession\(session, prefs\.provider\)/);
-  assert.match(source, /runningTurn = true;\s*const activeSession = session;\s*const epoch = sessionEpoch;\s*const turnRevision = sessionConversationRevision;\s*try \{\s*screen\.lastUsed = await turn\(activeSession,/);
+  assert.match(source, /runningTurn = true;\s*const activeSession = session;\s*const epoch = sessionEpoch;\s*const providerSnapshot = snapshotProvider\(sessionProviderSnapshot\);\s*const turnRevision = sessionConversationRevision;\s*try \{\s*screen\.lastUsed = await turn\(activeSession,/);
+});
+
+test('main.js updatePrefs reattach creates a new session for empty history', async () => {
+  const source = await readFile(join(process.cwd(), 'tui', 'main.js'), 'utf8');
+  const start = source.indexOf('async function updatePrefs(');
+  const end = source.indexOf('\nasync function warmup()', start);
+  assert.ok(start >= 0 && end > start);
+  for (const scenario of [
+    { hasTurns: false, sessionId: 'empty', expected: [false, true] },
+    { hasTurns: true, sessionId: 'persisted', expected: ['persisted', true, true] },
+  ]) {
+    const calls = [];
+    const context = vm.createContext({
+      prefs: { provider: { mode: 'local' }, theme: 'dark', harness: 'standard', effort: 'auto', permission: 'safe' },
+      screen: { prefs: {}, theme: '', harness: '', effort: '', permission: '' },
+      PERMISSION_LABELS: { safe: 'Safe' },
+      savePrefs: async patch => ({ ...context.prefs, ...patch }),
+      hasConversation: () => scenario.hasTurns,
+      switchSession: async (...args) => calls.push(args),
+    });
+    vm.runInContext(`${source.slice(start, end)}\nthis.updatePrefs = updatePrefs;\nlet session = { sessionId: '${scenario.sessionId}' };`, context);
+    await context.updatePrefs({ theme: 'light' }, true);
+    assert.equal(calls.length, 1);
+    if (scenario.hasTurns) {
+      assert.equal(calls[0][0], 'persisted');
+      assert.equal(calls[0][1], true);
+      assert.equal(calls[0][2].skipTransferCheck, true);
+    } else {
+      assert.equal(calls[0][0], false);
+      assert.equal(calls[0][1], true);
+    }
+  }
+});
+
+test('main.js reconnectProvider does not resume empty sessions or transfer history without approval', async () => {
+  const source = await readFile(join(process.cwd(), 'tui', 'main.js'), 'utf8');
+  const start = source.indexOf('async function reconnectProvider(');
+  const end = source.indexOf('\nfunction localOllamaUrl()', start);
+  assert.ok(start >= 0 && end > start);
+
+  const calls = [];
+  let attachCalls = 0;
+  let emptyConfirmCalls = 0;
+  const local = { mode: 'local', type: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen' };
+  const cloud = { mode: 'cloud' };
+  const context = vm.createContext({
+    warming: Promise.resolve(),
+    prefs: { provider: local },
+    session: { sessionId: 'empty' },
+    sessionProviderSnapshot: local,
+    screen: { model: 'qwen', entries: [] },
+    ui: {
+      confirm: async () => { emptyConfirmCalls += 1; return false; },
+      text: message => calls.push(['text', message]),
+    },
+    hasConversation: () => false,
+    providerBoundaryChanged: () => true,
+    providerBoundaryLabel: () => 'GitHub Copilot cloud',
+    snapshotProvider: provider => JSON.parse(JSON.stringify(provider)),
+    updatePrefs: async patch => { context.prefs.provider = patch.provider; },
+    disconnect: async () => { context.session = undefined; },
+    connect: async () => true,
+    defaultModel: async () => 'auto',
+    providerSelectionId: () => 'qwen',
+    attach: async () => { attachCalls += 1; },
+    switchSession: async (...args) => calls.push(['switch', ...args]),
+  });
+  vm.runInContext(`${source.slice(start, end)}\nthis.reconnectProvider = reconnectProvider;`, context);
+  await context.reconnectProvider(cloud, { throwIfAborted() {} });
+  assert.equal(calls.some(call => call[0] === 'switch' && call[1] === 'empty'), false);
+  assert.equal(calls.some(call => call[0] === 'switch' && call[1] === false), false);
+  assert.equal(emptyConfirmCalls, 0);
+  assert.equal(attachCalls, 1);
+
+  const persistedCalls = [];
+  const persistedContext = vm.createContext({
+    warming: Promise.resolve(),
+    prefs: { provider: local },
+    session: { sessionId: 'persisted' },
+    sessionProviderSnapshot: local,
+    screen: { model: 'qwen', entries: [] },
+    ui: {
+      confirm: async message => { persistedCalls.push(['confirm', message]); return false; },
+      text: message => persistedCalls.push(['text', message]),
+    },
+    hasConversation: () => true,
+    providerBoundaryChanged: () => true,
+    providerBoundaryLabel: () => 'GitHub Copilot cloud',
+    snapshotProvider: provider => JSON.parse(JSON.stringify(provider)),
+    updatePrefs: async patch => { persistedContext.prefs.provider = patch.provider; },
+    disconnect: async () => { persistedContext.session = undefined; },
+    connect: async () => true,
+    defaultModel: async () => 'auto',
+    providerSelectionId: () => 'qwen',
+    switchSession: async (...args) => persistedCalls.push(['switch', ...args]),
+  });
+  vm.runInContext(`${source.slice(start, end)}\nthis.reconnectProvider = reconnectProvider;`, persistedContext);
+  await persistedContext.reconnectProvider(cloud, { throwIfAborted() {} });
+  assert.equal(persistedCalls.filter(call => call[0] === 'confirm').length, 1);
+  const deniedSwitch = persistedCalls.find(call => call[0] === 'switch');
+  assert.equal(deniedSwitch[0], 'switch');
+  assert.equal(deniedSwitch[1], false);
+  assert.equal(deniedSwitch[2], true);
+  assert.ok(persistedCalls.some(call => call[0] === 'text' && /without transferring/.test(call[1])));
+
+  const approvedCalls = [];
+  const approvedContext = vm.createContext({
+    warming: Promise.resolve(),
+    prefs: { provider: local },
+    session: { sessionId: 'persisted' },
+    sessionProviderSnapshot: local,
+    screen: { model: 'qwen', entries: [] },
+    ui: {
+      confirm: async message => { approvedCalls.push(['confirm', message]); return true; },
+      text: message => approvedCalls.push(['text', message]),
+    },
+    hasConversation: () => true,
+    providerBoundaryChanged: () => true,
+    providerBoundaryLabel: () => 'GitHub Copilot cloud',
+    snapshotProvider: provider => JSON.parse(JSON.stringify(provider)),
+    updatePrefs: async patch => { approvedContext.prefs.provider = patch.provider; },
+    disconnect: async () => { approvedContext.session = undefined; },
+    connect: async () => true,
+    defaultModel: async () => 'auto',
+    providerSelectionId: () => 'qwen',
+    switchSession: async (...args) => approvedCalls.push(['switch', ...args]),
+  });
+  vm.runInContext(`${source.slice(start, end)}\nthis.reconnectProvider = reconnectProvider;`, approvedContext);
+  await approvedContext.reconnectProvider(cloud, { throwIfAborted() {} });
+  assert.equal(approvedCalls.filter(call => call[0] === 'confirm').length, 1);
+  const approvedSwitch = approvedCalls.find(call => call[0] === 'switch');
+  assert.equal(approvedSwitch[0], 'switch');
+  assert.equal(approvedSwitch[1], 'persisted');
+  assert.equal(approvedSwitch[2], true);
+  assert.equal(approvedSwitch[3].skipTransferCheck, true);
+});
+
+test('main.js late listener event preserves the session provider snapshot', async () => {
+  const source = await readFile(join(process.cwd(), 'tui', 'main.js'), 'utf8');
+  const start = source.indexOf('async function attach(resume = false)');
+  const end = source.indexOf('\nfunction hasConversation()', start);
+  assert.ok(start >= 0 && end > start);
+
+  const boundaryWrites = [];
+  const rememberWrites = [];
+  let listener;
+  const ready = {
+    sessionId: 'late-event',
+    on(fn) { listener = fn; return () => {}; },
+  };
+  const local = { mode: 'local', type: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen' };
+  const context = vm.createContext({
+    prefs: { provider: local },
+    client: { start() {} },
+    current: undefined,
+    screen: { closed: false, entries: [], canvas: {} },
+    ui: {},
+    memoryPrompt: async () => '',
+    memoryFile: () => '/memory',
+    openSession: async () => {
+      context.prefs.provider = { mode: 'cloud' };
+      return ready;
+    },
+    snapshotProvider: provider => JSON.parse(JSON.stringify(provider)),
+    recordSessionBoundary: async (id, provider) => boundaryWrites.push([id, provider]),
+    refreshStatus: async () => {},
+    refreshCommands: async () => {},
+    isConversationEvent: event => event.type === 'assistant.message',
+    applySandboxState: () => {},
+    rememberActiveSession: async (session, epoch, provider) => rememberWrites.push([session.sessionId, epoch, provider]),
+  });
+  vm.runInContext(`
+    let session, client = this.client, offSessionEvents, sessionEpoch = 0, sessionHasTurns = false;
+    let sessionConversationRevision = 0, sessionProviderSnapshot;
+    ${source.slice(start, end)}
+    this.attach = attach;
+  `, context);
+  await context.attach(false);
+  listener({ type: 'assistant.message' });
+  await Promise.resolve();
+  assert.equal(boundaryWrites.length, 1);
+  assert.equal(boundaryWrites[0][1].mode, 'local');
+  assert.equal(boundaryWrites[0][1].baseUrl, 'http://127.0.0.1:11434/v1');
+  assert.equal(rememberWrites.length, 1);
+  assert.equal(rememberWrites[0][2].mode, 'local');
+});
+
+test('main.js failed remember write warns and does not break chat', async () => {
+  const source = await readFile(join(process.cwd(), 'tui', 'main.js'), 'utf8');
+  const start = source.indexOf('function rememberActiveSession(');
+  const end = source.indexOf('\nasync function reconcileConversationState(', start);
+  assert.ok(start >= 0 && end > start);
+
+  const warnings = [];
+  const context = vm.createContext({
+    ui: { text: message => warnings.push(message) },
+    snapshotProvider: provider => provider,
+    rememberSession: async () => { throw new Error('ENOSPC'); },
+  });
+  vm.runInContext(`
+    let session = { sessionId: 'persisted' }, sessionEpoch = 1, sessionRememberWarning = false;
+    let sessionRememberWrite = Promise.resolve();
+    ${source.slice(start, end)}
+    this.activeSession = session;
+    this.rememberActiveSession = rememberActiveSession;
+  `, context);
+  await context.rememberActiveSession(context.activeSession, 1, { mode: 'local' });
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Could not record this session for resume.*ENOSPC/);
 });
 
 test('main.js history reconciliation preserves known state on failure and excludes ephemeral events', async () => {
@@ -155,7 +365,7 @@ test('main.js history reconciliation preserves known state on failure and exclud
   assert.equal(await reconcileConversationState({
     getEvents: async () => [{ type: 'assistant.message', data: { content: 'persisted' } }],
   }), true);
-  assert.match(source, /sessionRememberWrite[\s\S]*?rememberSession\(activeSession, provider\)/);
+  assert.match(source, /sessionRememberWrite[\s\S]*?rememberSession\(activeSession, snapshotProvider\(provider\)\)/);
 });
 
 test('main.js ignores an empty history snapshot superseded by a persisted event', async () => {
@@ -168,10 +378,12 @@ test('main.js ignores an empty history snapshot superseded by a persisted event'
     prompt: 'hi',
     ui: {},
     turn: async () => 'model',
+    snapshotProvider: provider => provider,
     rememberActiveSession: async () => { throw new Error('Unexpected remember write'); },
   });
   vm.runInContext(`
     let session = {}, sessionEpoch = 1, sessionHasTurns = false;
+    let sessionProviderSnapshot = { mode: 'local' };
     let runningTurn, sessionConversationRevision = 0;
     async function reconcileConversationState() {
       sessionHasTurns = true;
@@ -204,11 +416,13 @@ test('main.js successful known turns skip history while unknown and failed turns
       screen: {}, prompt: 'hi', ui: {}, prefs: { provider: { mode: 'local' } },
       known: scenario.known,
       turn: async () => { if (scenario.fail) throw failure; return 'model'; },
+      snapshotProvider: provider => provider,
       reconcileConversationState: async () => { reads += 1; return true; },
       rememberActiveSession: async () => { writes += 1; },
     });
     vm.runInContext(`
       let session = {}, sessionEpoch = 1, sessionHasTurns = known;
+      let sessionProviderSnapshot = { mode: 'local' };
       let runningTurn, sessionConversationRevision = 0;
       async function run() { ${source.slice(start, end)} }
       this.run = run;
@@ -231,11 +445,13 @@ test('main.js failed turns preserve events received before an empty history reco
     const context = vm.createContext({
       screen: {}, prompt: 'hi', ui: {}, prefs: { provider: {} },
       persisted, failure,
+      snapshotProvider: provider => provider,
       reconcileConversationState: async () => { reads += 1; return false; },
       rememberActiveSession: async () => { throw new Error('Unexpected remember write'); },
     });
     vm.runInContext(`
       let session = {}, sessionEpoch = 1, sessionHasTurns = false;
+      let sessionProviderSnapshot = { mode: 'local' };
       let runningTurn, sessionConversationRevision = 0;
       async function turn() {
         if (persisted) {
@@ -263,6 +479,8 @@ test('main.js resume retains a persisted event arriving after an empty timeline 
   const context = vm.createContext({
     screen: { entries: [] },
     prefs: { provider: { mode: 'local', type: 'ollama' } },
+    sessionProviderSnapshot: { mode: 'local', type: 'ollama' },
+    snapshotProvider: provider => JSON.parse(JSON.stringify(provider)),
     rememberActiveSession: async (session, epoch) => writes.push([session.sessionId, epoch]),
   });
   vm.runInContext(`
@@ -423,6 +641,40 @@ test('session resume confirms before transferring history across provider bounda
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('local Ollama commands reject other profiles and identify unresponsive managed servers', async () => {
+  const source = await readFile(join(process.cwd(), 'tui', 'main.js'), 'utf8');
+  const start = source.indexOf('function localOllamaUrl()');
+  const end = source.indexOf('function chooseActions(', start);
+  assert.ok(start >= 0 && end > start);
+  const messages = [];
+  let probes = 0;
+  const local = { mode: 'local', type: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'model' };
+  const status = { installed: true, running: false, managed: true, pid: 123, origin: 'http://127.0.0.1:11434', models: [] };
+  const context = vm.createContext({
+    prefs: { provider: { ...local, profiles: { local } } },
+    ollamaStatus: async () => { probes++; return status; },
+    isLoopbackOllamaUrl: () => true,
+    screen: { choose: () => { throw new Error('unexpected menu'); } },
+    ui: { status() {}, text: text => messages.push(text) },
+  });
+  vm.runInContext(`${source.slice(start, end)}\nthis.api = { localProviderHint, handleLocalOllama };`, context);
+  const hint = await context.api.localProviderHint(local);
+  assert.match(hint, /PID 123.*not responding/);
+  assert.match(hint, /\/local stop followed by \/local start/);
+  await context.api.handleLocalOllama('status');
+  await context.api.handleLocalOllama('models');
+  assert.equal(messages.length, 2);
+  for (const message of messages) assert.match(message, /PID 123.*not responding/);
+  const before = probes;
+  context.prefs.provider.type = 'llama_cpp';
+  await assert.rejects(context.api.handleLocalOllama('start'), /local profile is not Ollama/);
+  assert.equal(probes, before);
+  context.prefs.provider.mode = 'cloud';
+  context.prefs.provider.profiles.local.type = 'lm_studio';
+  await assert.rejects(context.api.handleLocalOllama('status'), /local profile is not Ollama/);
+  assert.equal(probes, before);
 });
 
 test('one streamed answer per turn, including multi-step tool use', async () => {

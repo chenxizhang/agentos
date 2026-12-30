@@ -24,7 +24,9 @@ import {
   parseOllamaCommand,
   parseOllamaModel,
   probeOllama,
+  pullOllamaModel,
   readProcIdentity,
+  removeOllamaModel,
   startOllama,
   stateFileForEndpoint,
   stopOllama,
@@ -156,6 +158,153 @@ test('runtime advisory lock serializes processes, aborts contenders, and release
   } finally {
     for (const worker of workers) worker.child.kill('SIGKILL');
     await Promise.all(workers.map(worker => worker.closed));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime advisory lock reports an early flock spawn error without an unhandled child error', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-lock-error-'));
+  const spawnError = new Error('flock executable unavailable');
+  const lockSpawnFn = () => {
+    const child = new EventEmitter();
+    child.stdin = new EventEmitter();
+    child.stdin.write = () => true;
+    child.stdin.end = () => {};
+    child.stdin.destroy = () => {};
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => true;
+    process.nextTick(() => {
+      child.emit('error', spawnError);
+      child.emit('close', -2);
+    });
+    return child;
+  };
+  try {
+    await assert.rejects(
+      stopOllama('http://127.0.0.1:11434/v1', {
+        paths: { baseDir: root, installDir: join(root, 'runtime') },
+        lockSpawnFn,
+      }),
+      error => error === spawnError,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime advisory lock cleanup preserves a descriptor close error', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-lock-close-error-'));
+  const closeError = new Error('lock descriptor close failed');
+  let keeperKilled = false;
+  const lockSpawnFn = () => {
+    const child = new EventEmitter();
+    child.stdin = new EventEmitter();
+    child.stdin.write = () => true;
+    child.stdin.end = () => {};
+    child.stdin.destroy = () => {};
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {
+      keeperKilled = true;
+      child.emit('close', null);
+      return true;
+    };
+    return child;
+  };
+  try {
+    await assert.rejects(
+      stopOllama('http://127.0.0.1:11434/v1', {
+        paths: { baseDir: root, installDir: join(root, 'runtime') },
+        lockSpawnFn,
+        lockHandleCloseFn: async handle => {
+          await handle.close();
+          throw closeError;
+        },
+      }),
+      error => error === closeError,
+    );
+    assert.equal(keeperKilled, true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('managed Ollama server receives a protected cwd and empty device selection values', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-server-env-'));
+  const previousModels = process.env.OLLAMA_MODELS;
+  const previousCudaDevices = process.env.CUDA_VISIBLE_DEVICES;
+  process.env.CUDA_VISIBLE_DEVICES = '';
+  delete process.env.OLLAMA_MODELS;
+  const paths = {
+    baseDir: root,
+    installDir: join(root, 'runtime'),
+    homeDir: join(root, 'home'),
+    stateDir: join(root, 'state'),
+    logFile: join(root, 'server.log'),
+  };
+  let spawnOptions;
+  const spawnFn = (_bin, _args, options) => {
+    spawnOptions = options;
+    const child = new EventEmitter();
+    child.pid = process.pid;
+    child.unref = () => {};
+    setImmediate(() => child.emit('exit', 1));
+    return child;
+  };
+  try {
+    await assert.rejects(
+      startOllama('http://127.0.0.1:11434/v1', {
+        paths,
+        binOverride: process.execPath,
+        fetchFn: async () => ({ ok: false }),
+        spawnFn,
+      }),
+      /Ollama server exited immediately/,
+    );
+    assert.equal(spawnOptions.cwd, paths.homeDir);
+    assert.equal(spawnOptions.env.HOME, paths.homeDir);
+    assert.equal(Object.hasOwn(spawnOptions.env, 'CUDA_VISIBLE_DEVICES'), true);
+    assert.equal(spawnOptions.env.CUDA_VISIBLE_DEVICES, '');
+  } finally {
+    if (previousModels === undefined) delete process.env.OLLAMA_MODELS;
+    else process.env.OLLAMA_MODELS = previousModels;
+    if (previousCudaDevices === undefined) delete process.env.CUDA_VISIBLE_DEVICES;
+    else process.env.CUDA_VISIBLE_DEVICES = previousCudaDevices;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('stopOllama detects an external server when its PID record is stale', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-stale-external-'));
+  const paths = {
+    baseDir: root,
+    installDir: join(root, 'runtime'),
+    stateFile: join(root, 'state', 'stale.json'),
+  };
+  const server = createServer((_request, response) => {
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify({ models: [] }));
+  });
+  try {
+    await mkdir(join(root, 'state'), { recursive: true });
+    await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
+    const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+    await writeFile(paths.stateFile, JSON.stringify({
+      pid: process.pid,
+      startTime: '0',
+      bin: '/nonexistent/ollama',
+      origin: new URL(baseUrl).origin,
+    }), { mode: 0o600 });
+
+    const result = await stopOllama(baseUrl, { paths });
+    assert.equal(result.stopped, false);
+    assert.equal(result.external, true);
+    assert.match(result.message, /not started by AgentOS/);
+    await assert.rejects(lstat(paths.stateFile), { code: 'ENOENT' });
+    assert.equal((await probeOllama(baseUrl)).running, true);
+  } finally {
+    await new Promise(resolveClose => server.close(resolveClose));
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -709,6 +858,8 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
   const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-proc-'));
   const previousProxy = process.env.HTTPS_PROXY;
   const previousModels = process.env.OLLAMA_MODELS;
+  const previousCudaDevices = process.env.CUDA_VISIBLE_DEVICES;
+  const previousRocrDevices = process.env.ROCR_VISIBLE_DEVICES;
   try {
     // Pick a free ephemeral loopback port.
     const probeServer = createServer();
@@ -726,6 +877,9 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
         home: process.env.HOME,
         models: process.env.OLLAMA_MODELS || '',
         httpsProxy: process.env.HTTPS_PROXY || '',
+        cwd: process.cwd(),
+        cudaVisibleDevices: process.env.CUDA_VISIBLE_DEVICES || '',
+        rocrVisibleDevices: process.env.ROCR_VISIBLE_DEVICES || '',
       }));
       const [host, p] = (process.env.OLLAMA_HOST || '127.0.0.1:${port}').split(':');
       const server = createServer((req, res) => {
@@ -751,6 +905,8 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
     await mkdir(modelsDir, { recursive: true });
     process.env.HTTPS_PROXY = 'http://proxy.example:3128';
     process.env.OLLAMA_MODELS = modelsDir;
+    process.env.CUDA_VISIBLE_DEVICES = '2,5';
+    process.env.ROCR_VISIBLE_DEVICES = '3';
 
     const outsideModels = join(root, 'workspace-models');
     process.env.OLLAMA_MODELS = outsideModels;
@@ -839,6 +995,9 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
       home: join(paths.baseDir, 'home'),
       models: modelsDir,
       httpsProxy: 'http://proxy.example:3128',
+      cwd: join(paths.baseDir, 'home'),
+      cudaVisibleDevices: '2,5',
+      rocrVisibleDevices: '3',
     });
 
     // Second start is idempotent and does not spawn a duplicate process.
@@ -870,11 +1029,262 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
     assert.equal(stale.stopped, false);
     assert.match(stale.message, /stale PID/);
     await assert.rejects(lstat(explicitPaths.stateFile));
+
+    const externalServer = createServer((_request, response) => {
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({ models: [] }));
+    });
+    await new Promise(resolveListen => externalServer.listen(port, '127.0.0.1', resolveListen));
+    const externalStalePath = { ...paths, stateFile: join(root, 'config', 'external-stale.json') };
+    await writeFile(externalStalePath.stateFile, JSON.stringify({
+      pid: process.pid,
+      startTime: '0',
+      bin: '/nonexistent/ollama',
+      origin: new URL(baseUrl).origin,
+    }), { mode: 0o600 });
+    try {
+      const externalStale = await stopOllama(baseUrl, { paths: externalStalePath });
+      assert.equal(externalStale.stopped, false);
+      assert.equal(externalStale.external, true);
+      assert.match(externalStale.message, /not started by AgentOS/);
+      await assert.rejects(lstat(externalStalePath.stateFile), { code: 'ENOENT' });
+      assert.equal((await probeOllama(baseUrl)).running, true);
+    } finally {
+      await new Promise(resolveClose => externalServer.close(resolveClose));
+    }
   } finally {
     if (previousProxy === undefined) delete process.env.HTTPS_PROXY;
     else process.env.HTTPS_PROXY = previousProxy;
     if (previousModels === undefined) delete process.env.OLLAMA_MODELS;
     else process.env.OLLAMA_MODELS = previousModels;
+    if (previousCudaDevices === undefined) delete process.env.CUDA_VISIBLE_DEVICES;
+    else process.env.CUDA_VISIBLE_DEVICES = previousCudaDevices;
+    if (previousRocrDevices === undefined) delete process.env.ROCR_VISIBLE_DEVICES;
+    else process.env.ROCR_VISIBLE_DEVICES = previousRocrDevices;
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('model operations use the running loopback Ollama API without forwarding credentials', async () => {
+  const baseUrl = 'http://127.0.0.1:11434/v1';
+  const textEncoder = new TextEncoder();
+  const stream = (...chunks) => new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(textEncoder.encode(chunk));
+      controller.close();
+    },
+  });
+  const requests = [];
+  const fetchFn = async (url, options = {}) => {
+    requests.push({ url, options });
+    if (url.endsWith('/api/tags')) return { ok: true, json: async () => ({ models: [] }) };
+    if (url.endsWith('/api/pull')) {
+      return {
+        ok: true,
+        body: stream(
+          '{"status":"pulling manifest"}\n{"status":"pull',
+          'ing layer","completed":1024,"total":2048}\n{"status":"success"}',
+        ),
+      };
+    }
+    if (url.endsWith('/api/delete')) return { ok: true, body: stream('') };
+    throw new Error(`Unexpected Ollama request: ${url}`);
+  };
+  const statuses = [];
+  let binaryLookups = 0;
+  const pulled = await pullOllamaModel('qwen3:1.7b', baseUrl, {
+    fetchFn,
+    findBinaryFn: async () => {
+      binaryLookups++;
+      return '/unused/local/ollama';
+    },
+    onStatus: status => statuses.push(status),
+  });
+  assert.equal(pulled.model, 'qwen3:1.7b');
+  assert.equal(binaryLookups, 0);
+  const pullRequest = requests.find(request => request.url.endsWith('/api/pull'));
+  assert.equal(pullRequest.options.method, 'POST');
+  assert.deepEqual(JSON.parse(pullRequest.options.body), { model: 'qwen3:1.7b', stream: true });
+  assert.equal(pullRequest.options.redirect, 'error');
+  assert.equal(pullRequest.options.credentials, 'omit');
+  assert.deepEqual(Object.keys(pullRequest.options.headers).sort(), ['Accept', 'Content-Type'].sort());
+  assert.ok(statuses.some(status => status.includes('pulling layer')));
+  assert.ok(statuses.some(status => status.includes('success')));
+
+  const removed = await removeOllamaModel('qwen3:1.7b', baseUrl, { fetchFn });
+  assert.equal(removed.model, 'qwen3:1.7b');
+  const deleteRequest = requests.find(request => request.url.endsWith('/api/delete'));
+  assert.equal(deleteRequest.options.method, 'DELETE');
+  assert.deepEqual(JSON.parse(deleteRequest.options.body), { model: 'qwen3:1.7b' });
+  assert.equal(deleteRequest.options.redirect, 'error');
+  assert.equal(deleteRequest.options.credentials, 'omit');
+
+  let deletedWhenStopped = false;
+  await assert.rejects(removeOllamaModel('qwen3:1.7b', baseUrl, {
+    fetchFn: async url => {
+      if (url.endsWith('/api/tags')) return { ok: false };
+      deletedWhenStopped = true;
+      throw new Error('delete must not be attempted while stopped');
+    },
+  }), /not running.*Run \/local start/);
+  assert.equal(deletedWhenStopped, false);
+
+  await assert.rejects(pullOllamaModel('qwen3:1.7b', baseUrl, {
+    fetchFn: async url => {
+      if (url.endsWith('/api/tags')) return { ok: true, json: async () => ({ models: [] }) };
+      return { ok: true, body: stream('not-json\n') };
+    },
+    findBinaryFn: async () => '/unused/local/ollama',
+  }), /malformed progress data/);
+
+  await assert.rejects(pullOllamaModel('qwen3:1.7b', baseUrl, {
+    fetchFn: async url => {
+      if (url.endsWith('/api/tags')) return { ok: true, json: async () => ({ models: [] }) };
+      return { ok: true, body: stream(`${'x'.repeat(16 * 1024 + 1)}`) };
+    },
+  }), /progress record exceeded the size limit/);
+
+  await assert.rejects(removeOllamaModel('qwen3:1.7b', baseUrl, {
+    fetchFn: async url => {
+      if (url.endsWith('/api/tags')) return { ok: true, json: async () => ({ models: [] }) };
+      return { ok: true, body: stream('{"error":"model not found"}') };
+    },
+  }), /model not found/);
+
+  const keepAlive = setTimeout(() => {}, 1000);
+  try {
+    await assert.rejects(removeOllamaModel('qwen3:1.7b', baseUrl, {
+      deleteTimeoutMs: 20,
+      fetchFn: async (url, { signal }) => {
+        if (url.endsWith('/api/tags')) return { ok: true, json: async () => ({ models: [] }) };
+        return new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      },
+    }), { name: 'TimeoutError' });
+  } finally {
+    clearTimeout(keepAlive);
+  }
+
+  const controller = new AbortController();
+  await assert.rejects(pullOllamaModel('qwen3:1.7b', baseUrl, {
+    signal: controller.signal,
+    fetchFn: async url => {
+      if (url.endsWith('/api/tags')) return { ok: true, json: async () => ({ models: [] }) };
+      setTimeout(() => controller.abort(new Error('pull cancelled')), 10);
+      return { ok: true, body: new ReadableStream({ start() {} }) };
+    },
+  }), /pull cancelled/);
+
+  await assert.rejects(pullOllamaModel('qwen3:1.7b', 'https://example.com/v1', {
+    fetchFn: async () => { throw new Error('non-loopback endpoint must not be fetched'); },
+  }), /loopback http:\/\/ endpoint/);
+
+  const abortedProbe = new AbortController();
+  const probeAbortError = new Error('probe cancelled');
+  abortedProbe.abort(probeAbortError);
+  let binaryLookedUpAfterAbort = false;
+  await assert.rejects(pullOllamaModel('qwen3:1.7b', baseUrl, {
+    signal: abortedProbe.signal,
+    fetchFn: async (_url, { signal }) => {
+      signal.throwIfAborted();
+      return { ok: true, json: async () => ({ models: [] }) };
+    },
+    findBinaryFn: async () => {
+      binaryLookedUpAfterAbort = true;
+      return null;
+    },
+  }), error => error === probeAbortError);
+  assert.equal(binaryLookedUpAfterAbort, false);
+  await assert.rejects(removeOllamaModel('qwen3:1.7b', baseUrl, {
+    signal: abortedProbe.signal,
+    fetchFn: async (_url, { signal }) => {
+      signal.throwIfAborted();
+      return { ok: true, json: async () => ({ models: [] }) };
+    },
+  }), error => error === probeAbortError);
+});
+
+test('pull auto-starts a stopped server and preserves CLI output, exit and cancellation', async () => {
+  const baseUrl = 'http://127.0.0.1:11435/v1';
+  const paths = { installDir: '/test/ollama/runtime' };
+  const env = { OLLAMA_HOST: '127.0.0.1:11435' };
+  const statuses = [];
+  const calls = [];
+  const fetchFn = async (url, options) => {
+    calls.push(['probe', url, options.signal]);
+    return { ok: false };
+  };
+  const options = {
+    paths,
+    fetchFn,
+    onStatus: message => statuses.push(message),
+    findBinaryFn: async received => {
+      assert.equal(received.paths, paths);
+      calls.push(['find']);
+      return '/test/ollama';
+    },
+    startFn: async (url, received) => {
+      assert.equal(received.paths, paths);
+      assert.equal(received.fetchFn, fetchFn);
+      calls.push(['start', url, received.signal]);
+      return { alreadyRunning: false };
+    },
+    childEnvironmentFn: async (receivedPaths, bin, host) => {
+      assert.equal(receivedPaths, paths);
+      assert.equal(bin, '/test/ollama');
+      assert.equal(host, '127.0.0.1:11435');
+      return env;
+    },
+  };
+  const makeChild = () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    return child;
+  };
+  const success = await pullOllamaModel('qwen3:1.7b', baseUrl, {
+    ...options,
+    spawnFn: (bin, args, received) => {
+      assert.equal(bin, '/test/ollama');
+      assert.deepEqual(args, ['pull', 'qwen3:1.7b']);
+      assert.deepEqual(received.stdio, ['ignore', 'pipe', 'pipe']);
+      assert.equal(received.env, env);
+      const child = makeChild();
+      queueMicrotask(() => {
+        child.stderr.emit('data', Buffer.from('downloading layer\r'));
+        child.emit('close', 0);
+      });
+      return child;
+    },
+  });
+  assert.equal(success.model, 'qwen3:1.7b');
+  assert.deepEqual(calls.map(call => call[0]), ['probe', 'find', 'start']);
+  assert.equal(calls[2][1], baseUrl);
+  assert.ok(statuses.some(message => message.includes('Starting local Ollama')));
+  assert.ok(statuses.some(message => message.includes('downloading layer')));
+
+  await assert.rejects(pullOllamaModel('qwen3:1.7b', baseUrl, {
+    ...options,
+    spawnFn: (_bin, _args, received) => {
+      return spawn(process.execPath, ['-e', 'process.stderr.write("model not found\\n"); process.exitCode = 1'], received);
+    },
+  }), /ollama pull qwen3:1\.7b failed \(exit 1\).*model not found/);
+
+  const controller = new AbortController();
+  const abortReason = new Error('CLI pull aborted');
+  let cancelledChildClosed;
+  await assert.rejects(pullOllamaModel('qwen3:1.7b', baseUrl, {
+    ...options,
+    signal: controller.signal,
+    spawnFn: (_bin, _args, received) => {
+      assert.equal(received.signal, controller.signal);
+      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], received);
+      cancelledChildClosed = new Promise(resolve => child.once('close', (_code, signal) => resolve(signal)));
+      child.once('spawn', () => controller.abort(abortReason));
+      return child;
+    },
+  }), error => error.name === 'AbortError' && error.cause === abortReason);
+  assert.equal(await cancelledChildClosed, 'SIGTERM');
+  assert.equal(calls.at(-1)[2], controller.signal);
 });
