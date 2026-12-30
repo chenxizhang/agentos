@@ -536,6 +536,8 @@ test('parseOllamaModel, ollamaEndpointInfo, and parseOllamaCommand validate stri
   assert.equal(isLoopbackOllamaUrl('https://api.openai.com/v1'), false);
   assert.equal(isLoopbackOllamaUrl('http://0.0.0.0:11434/v1'), false);
   assert.equal(isLoopbackOllamaUrl('http://remote.example.com/v1'), false);
+  assert.throws(() => ollamaEndpointInfo('http://127.0.0.1:11434/ollama/v1'), /supports only the root or \/v1 endpoint path/);
+  assert.equal(isLoopbackOllamaUrl('http://127.0.0.1:11434/ollama/v1'), false);
 
   assert.deepEqual(parseOllamaCommand('ollama serve'), { action: 'start' });
   assert.deepEqual(parseOllamaCommand('启动本地模型'), { action: 'start' });
@@ -566,12 +568,75 @@ test('probeOllama validates tags responses and normalizes localhost origins', as
   assert.deepEqual(good, { running: true, origin: 'http://localhost:8080', models: [] });
   assert.deepEqual(requests, ['http://localhost:8080/api/tags']);
 
+  let unsupportedPathFetched = false;
+  assert.deepEqual(await probeOllama('http://127.0.0.1:11434/ollama/v1', {
+    fetchFn: async () => {
+      unsupportedPathFetched = true;
+      return { ok: true, json: async () => ({ models: [] }) };
+    },
+  }), { running: false, origin: '', models: [] });
+  assert.equal(unsupportedPathFetched, false);
+
   for (const json of [async () => '<html>ok</html>', async () => ({ status: 'ok' }), async () => null]) {
     const result = await probeOllama('http://127.0.0.1:11434/v1', {
       fetchFn: async () => ({ ok: true, json }),
     });
     assert.equal(result.running, false);
     assert.deepEqual(result.models, []);
+  }
+});
+
+test('probeOllama preserves remote model metadata without inventing it', async () => {
+  const result = await probeOllama('http://127.0.0.1:11434/v1', {
+    fetchFn: async () => ({
+      ok: true,
+      json: async () => ({ models: [
+        { name: 'local:latest', size: 12 },
+        { name: 'remote:latest', size: 0, remote_host: 'https://remote.example', remote_model: 'remote-model' },
+        { name: 'partial:latest', remote_host: '', remote_model: 'remote-only' },
+        { name: 'invalid:latest', remote_host: {}, remote_model: null },
+      ] }),
+    }),
+  });
+  assert.deepEqual(result.models, [
+    { name: 'local:latest', size: 12 },
+    { name: 'remote:latest', size: 0, remote_host: 'https://remote.example', remote_model: 'remote-model' },
+    { name: 'partial:latest', size: 0, remote_host: '', remote_model: 'remote-only' },
+    { name: 'invalid:latest', size: 0 },
+  ]);
+});
+
+test('ollamaVersion prioritizes client diagnostics and falls back to stdout without mismatch', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-version-'));
+  try {
+    const outputs = [
+      {
+        stdout: 'ollama version is 0.5.12\n',
+        stderr: 'Warning: client version is 0.6.3, server version is 0.5.12\n',
+        expected: 'ollama version 0.6.3',
+      },
+      {
+        stdout: 'ollama version is 0.5.12\n',
+        stderr: 'Warning: unrelated startup notice\n',
+        expected: 'ollama version 0.5.12',
+      },
+      {
+        stdout: 'ollama version is 0.5.12\n',
+        stderr: 'Warning: client version is unavailable; server version is 0.5.12\n',
+        expected: '',
+      },
+    ];
+    for (const { stdout, stderr, expected } of outputs) {
+      let args;
+      const version = await ollamaVersion('/protected/ollama', async (_bin, receivedArgs) => {
+        args = receivedArgs;
+        return { stdout, stderr };
+      }, { paths: { baseDir: root, installDir: join(root, 'runtime') } });
+      assert.deepEqual(args, ['--version']);
+      assert.equal(version, expected);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -694,6 +759,28 @@ test('installOllama verifies SHA-256, decompresses native zstd tarballs, and rej
       assert.equal(await readlink(paths.binLink), join(paths.installDir, 'bin', 'ollama'));
       assert.equal((await stat(installed.bin)).mode & 0o111, 0o111);
       assert.equal(await readFile(join(paths.installDir, 'lib', 'ollama', 'libtest.so'), 'utf8'), 'dummy');
+
+      const previousTarOptions = process.env.TAR_OPTIONS;
+      const previousMarker = process.env.AGENTOS_TEST_INHERITED;
+      process.env.TAR_OPTIONS = '--checkpoint=1';
+      process.env.AGENTOS_TEST_INHERITED = 'must not reach tar';
+      let tarSpawnOptions;
+      const sanitizedInstallDir = join(root, 'sanitized-runtime');
+      try {
+        await extractVerifiedZstdTarball(badArchive, expectedSha, sanitizedInstallDir, null, {
+          tarSpawnFn: (command, args, options) => {
+            tarSpawnOptions = options;
+            return spawn(command, args, options);
+          },
+        });
+      } finally {
+        if (previousTarOptions === undefined) delete process.env.TAR_OPTIONS;
+        else process.env.TAR_OPTIONS = previousTarOptions;
+        if (previousMarker === undefined) delete process.env.AGENTOS_TEST_INHERITED;
+        else process.env.AGENTOS_TEST_INHERITED = previousMarker;
+      }
+      assert.deepEqual(tarSpawnOptions.env, { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' });
+      assert.equal(await readFile(join(sanitizedInstallDir, 'lib', 'ollama', 'libtest.so'), 'utf8'), 'dummy');
 
       const userBinLink = join(root, 'home', '.local', 'bin', 'custom-ollama');
       await mkdir(join(root, 'home', '.local', 'bin'), { recursive: true });
@@ -854,19 +941,57 @@ test('installOllama verifies SHA-256, decompresses native zstd tarballs, and rej
   }
 });
 
+test('installOllama checks runtime use under lock before making network requests', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-preflight-'));
+  const paths = {
+    baseDir: root,
+    installDir: join(root, 'runtime'),
+    stateDir: join(root, 'state'),
+  };
+  const identity = await readProcIdentity(process.pid);
+  assert.ok(identity?.argv.at(-1));
+  let fetchCalls = 0;
+  try {
+    await mkdir(paths.stateDir, { recursive: true });
+    await writeFile(join(paths.stateDir, 'server-active.json'), JSON.stringify({
+      pid: process.pid,
+      startTime: identity.startTime,
+      bin: identity.exe,
+      runtimeDir: paths.installDir,
+      matchArgv: identity.argv.at(-1),
+      origin: 'http://127.0.0.1:11434',
+    }));
+    await assert.rejects(
+      installOllama({
+        fetchFn: async () => { fetchCalls++; throw new Error('network request should not occur'); },
+        paths,
+        platform: 'linux',
+        arch: 'x64',
+      }),
+      /runtime is in use/,
+    );
+    assert.equal(fetchCalls, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('startOllama, ollamaStatus, and stopOllama manage a real loopback process with PID identity checks', async () => {
   const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-proc-'));
   const previousProxy = process.env.HTTPS_PROXY;
   const previousModels = process.env.OLLAMA_MODELS;
   const previousCudaDevices = process.env.CUDA_VISIBLE_DEVICES;
   const previousRocrDevices = process.env.ROCR_VISIBLE_DEVICES;
+  const previousNoCloud = process.env.OLLAMA_NO_CLOUD;
+  let baseUrl;
+  let paths;
   try {
     // Pick a free ephemeral loopback port.
     const probeServer = createServer();
     await new Promise(resolveListen => probeServer.listen(0, '127.0.0.1', resolveListen));
     const { port } = probeServer.address();
     await new Promise(resolveClose => probeServer.close(resolveClose));
-    const baseUrl = `http://127.0.0.1:${port}/v1`;
+    baseUrl = `http://127.0.0.1:${port}/v1`;
 
     const mockScript = join(root, 'mock-ollama.mjs');
     await writeFile(mockScript, `
@@ -880,6 +1005,7 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
         cwd: process.cwd(),
         cudaVisibleDevices: process.env.CUDA_VISIBLE_DEVICES || '',
         rocrVisibleDevices: process.env.ROCR_VISIBLE_DEVICES || '',
+        noCloud: process.env.OLLAMA_NO_CLOUD,
       }));
       const [host, p] = (process.env.OLLAMA_HOST || '127.0.0.1:${port}').split(':');
       const server = createServer((req, res) => {
@@ -894,7 +1020,7 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
       process.on('SIGTERM', () => server.close(() => process.exit(0)));
     `);
 
-    const paths = {
+    paths = {
       baseDir: join(root, 'config', 'ollama'),
       installDir: join(root, 'config', 'ollama', 'runtime'),
       binLink: join(root, 'bin', 'ollama'),
@@ -907,6 +1033,7 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
     process.env.OLLAMA_MODELS = modelsDir;
     process.env.CUDA_VISIBLE_DEVICES = '2,5';
     process.env.ROCR_VISIBLE_DEVICES = '3';
+    process.env.OLLAMA_NO_CLOUD = '1';
 
     const outsideModels = join(root, 'workspace-models');
     process.env.OLLAMA_MODELS = outsideModels;
@@ -914,7 +1041,7 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
     assert.equal(
       await ollamaVersion(process.execPath, async (_bin, _args, options) => {
         versionEnv = options.env;
-        return { stdout: 'ollama version 0.0.0', stderr: '' };
+        return { stdout: 'ollama version 0.0.0', stderr: 'Warning: server version 9.9.9 is unrelated' };
       }, { paths }),
       'ollama version 0.0.0',
     );
@@ -998,6 +1125,7 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
       cwd: join(paths.baseDir, 'home'),
       cudaVisibleDevices: '2,5',
       rocrVisibleDevices: '3',
+      noCloud: '1',
     });
 
     // Second start is idempotent and does not spawn a duplicate process.
@@ -1061,6 +1189,196 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
     else process.env.CUDA_VISIBLE_DEVICES = previousCudaDevices;
     if (previousRocrDevices === undefined) delete process.env.ROCR_VISIBLE_DEVICES;
     else process.env.ROCR_VISIBLE_DEVICES = previousRocrDevices;
+    if (previousNoCloud === undefined) delete process.env.OLLAMA_NO_CLOUD;
+    else process.env.OLLAMA_NO_CLOUD = previousNoCloud;
+    if (baseUrl && paths) await stopOllama(baseUrl, { paths });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('start and stop retain live records when process identity is unverifiable and never signal a different executable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-identity-'));
+  const paths = {
+    baseDir: root,
+    installDir: join(root, 'runtime'),
+    stateDir: join(root, 'state'),
+  };
+  const baseUrl = 'http://127.0.0.1:11434/v1';
+  const origin = new URL(baseUrl).origin;
+  const stateFile = stateFileForEndpoint(paths, origin);
+  const child = spawn(process.execPath, [
+    '-e',
+    'process.on("SIGTERM", () => process.stdout.write("SIGTERM\\n")); setInterval(() => {}, 1000);',
+    'serve',
+  ], { stdio: ['ignore', 'pipe', 'ignore'] });
+  let signaled = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', chunk => { signaled += chunk; });
+  const closed = new Promise(resolveClose => child.once('close', resolveClose));
+  try {
+    await new Promise((resolveSpawn, rejectSpawn) => {
+      child.once('spawn', resolveSpawn);
+      child.once('error', rejectSpawn);
+    });
+    let identity;
+    const deadline = Date.now() + 2000;
+    while (!identity && Date.now() < deadline) {
+      identity = await readProcIdentity(child.pid);
+      if (!identity) await delay(20);
+    }
+    assert.ok(identity?.exe);
+    await mkdir(paths.stateDir, { recursive: true });
+
+    const unverifiedRecord = {
+      pid: child.pid,
+      startTime: identity.startTime,
+      matchArgv: 'serve',
+      origin,
+      runtimeDir: paths.installDir,
+    };
+    await writeFile(stateFile, JSON.stringify(unverifiedRecord));
+    await assert.rejects(startOllama(baseUrl, { paths, fetchFn: async () => ({ ok: false }) }), /identity.*retained/i);
+    await assert.rejects(stopOllama(baseUrl, { paths, fetchFn: async () => ({ ok: false }) }), /identity.*retained/i);
+    assert.equal(JSON.parse(await readFile(stateFile, 'utf8')).pid, child.pid);
+    assert.equal((await readProcIdentity(child.pid))?.startTime, identity.startTime);
+    let fetchCalls = 0;
+    await assert.rejects(installOllama({
+      fetchFn: async () => { fetchCalls++; throw new Error('unexpected network request'); },
+      paths,
+      platform: 'linux',
+      arch: 'x64',
+    }), /identity.*retained/i);
+    assert.equal(fetchCalls, 0);
+
+    await writeFile(stateFile, JSON.stringify({ ...unverifiedRecord, bin: '/different/ollama' }));
+    const stopped = await stopOllama(baseUrl, { paths, fetchFn: async () => ({ ok: false }) });
+    assert.equal(stopped.stopped, false);
+    await delay(50);
+    assert.equal(signaled, '');
+    assert.ok(await readProcIdentity(child.pid));
+    await assert.rejects(lstat(stateFile), { code: 'ENOENT' });
+  } finally {
+    child.kill('SIGKILL');
+    await closed;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('stopOllama rejects malformed PID records without passing unsafe PIDs to process.kill', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-invalid-pid-'));
+  const endpoint = 'http://127.0.0.1:11434/v1';
+  const origin = new URL(endpoint).origin;
+  const originalKill = process.kill;
+  process.kill = function (pid, signal) {
+    assert.ok(Number.isSafeInteger(pid) && pid > 1, `unsafe PID passed to process.kill: ${pid}`);
+    return originalKill.call(process, pid, signal);
+  };
+  try {
+    for (const [index, pid] of [-1, 0, 1, 1.5, Number.MAX_SAFE_INTEGER + 1].entries()) {
+      const stateFile = join(root, `malformed-${index}.json`);
+      const paths = {
+        baseDir: root,
+        installDir: join(root, 'runtime'),
+        stateFile,
+      };
+      await writeFile(stateFile, JSON.stringify({
+        pid,
+        startTime: '123',
+        bin: '/not/ollama',
+        origin,
+      }));
+      const result = await stopOllama(endpoint, { paths, fetchFn: async () => ({ ok: false }) });
+      assert.equal(result.stopped, false);
+      assert.equal(JSON.parse(await readFile(stateFile, 'utf8')).pid, pid);
+    }
+  } finally {
+    process.kill = originalKill;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('stopOllama treats zombies as exited when executable identity is unavailable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-zombie-'));
+  const endpoint = 'http://127.0.0.1:11434/v1';
+  const origin = new URL(endpoint).origin;
+  const stateFile = join(root, 'server-zombie.json');
+  const shell = spawn('/bin/sh', ['-c', 'sleep 0.1 & echo $!; kill -STOP "$$"; wait'], {
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  const shellClosed = new Promise(resolveClose => shell.once('close', resolveClose));
+  let childPid;
+  let zombieStartTime;
+  try {
+    childPid = await new Promise((resolvePid, rejectPid) => {
+      let output = '';
+      const timer = setTimeout(() => rejectPid(new Error('Timed out waiting for zombie child PID.')), 2000);
+      shell.stdout.setEncoding('utf8');
+      shell.stdout.on('data', chunk => {
+        output += chunk;
+        const match = output.match(/^\s*(\d+)/);
+        if (match) {
+          clearTimeout(timer);
+          resolvePid(Number(match[1]));
+        }
+      });
+      shell.once('error', error => {
+        clearTimeout(timer);
+        rejectPid(error);
+      });
+    });
+    let identity;
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      identity = await readProcIdentity(childPid);
+      if (identity?.state === 'Z') break;
+      await delay(20);
+    }
+    assert.equal(identity?.state, 'Z');
+    zombieStartTime = identity.startTime;
+    await writeFile(stateFile, JSON.stringify({
+      pid: childPid,
+      startTime: identity.startTime,
+      bin: '/usr/bin/sleep',
+      origin,
+    }));
+    const result = await stopOllama(endpoint, {
+      paths: { baseDir: root, installDir: join(root, 'runtime'), stateFile },
+      fetchFn: async () => ({ ok: false }),
+    });
+    assert.equal(result.stopped, false);
+    await assert.rejects(lstat(stateFile), { code: 'ENOENT' });
+  } finally {
+    shell.kill('SIGCONT');
+    let closeTimer;
+    let shellExited = await Promise.race([
+      shellClosed.then(() => true),
+      new Promise(resolveTimeout => {
+        closeTimer = setTimeout(() => resolveTimeout(false), 1500);
+      }),
+    ]);
+    clearTimeout(closeTimer);
+    if (!shellExited) {
+      shell.kill('SIGTERM');
+      let termTimer;
+      shellExited = await Promise.race([
+        shellClosed.then(() => true),
+        new Promise(resolveTimeout => {
+          termTimer = setTimeout(() => resolveTimeout(false), 500);
+        }),
+      ]);
+      clearTimeout(termTimer);
+    }
+    if (!shellExited) shell.kill('SIGKILL');
+    await shellClosed;
+    if (childPid && zombieStartTime) {
+      const reapDeadline = Date.now() + 1000;
+      let remaining = await readProcIdentity(childPid);
+      while (remaining?.startTime === zombieStartTime && Date.now() < reapDeadline) {
+        await delay(20);
+        remaining = await readProcIdentity(childPid);
+      }
+      assert.notEqual(remaining?.startTime, zombieStartTime, 'the resumed shell should reap its zombie child');
+    }
     await rm(root, { recursive: true, force: true });
   }
 });

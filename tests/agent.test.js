@@ -677,6 +677,49 @@ test('local Ollama commands reject other profiles and identify unresponsive mana
   assert.equal(probes, before);
 });
 
+test('local Ollama model displays label remote metadata without exposing its contents', async () => {
+  const source = await readFile(join(process.cwd(), 'tui', 'main.js'), 'utf8');
+  const start = source.indexOf('function localOllamaUrl()');
+  const end = source.indexOf('function chooseActions(', start);
+  assert.ok(start >= 0 && end > start);
+  const local = { mode: 'local', type: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'remote' };
+  const models = [
+    { name: 'remote', size: 32, remote_host: 'https://secret.example/\u001b[31m', remote_model: 'secret-model' },
+    { name: 'partial', size: 0, remote_model: 'secret-model' },
+    { name: 'ordinary', size: 0 },
+  ];
+  const messages = [];
+  let menu;
+  const context = vm.createContext({
+    prefs: { provider: { ...local, profiles: { local } } },
+    ollamaStatus: async () => ({ running: true, installed: true, origin: 'http://127.0.0.1:11434', models }),
+    isLoopbackOllamaUrl: () => true,
+    startOllama: async () => ({ alreadyRunning: true, endpoint: { origin: 'http://127.0.0.1:11434' }, models }),
+    formatBytes: size => size ? `${size} bytes` : '',
+    screen: { choose: (title, items) => { menu = { title, items }; } },
+    ui: { status() {}, text: text => messages.push(text) },
+  });
+  vm.runInContext(`${source.slice(start, end)}\nthis.handleLocalOllama = handleLocalOllama;\nthis.localProviderHint = localProviderHint;`, context);
+  await context.handleLocalOllama('models');
+  assert.match(menu.items[0].detail, /Current.*Remote-backed.*32 bytes/);
+  assert.match(menu.items[1].detail, /Remote-backed/);
+  assert.doesNotMatch(menu.items[2].detail, /Remote-backed/);
+  assert.equal(menu.items[0].value, '/provider model remote');
+  await context.handleLocalOllama('status');
+  await context.handleLocalOllama('start');
+  context.prefs.provider.mode = 'cloud';
+  await context.handleLocalOllama('models');
+  for (const message of messages) {
+    assert.match(message, /remote \(remote-backed\)/);
+    assert.match(message, /partial \(remote-backed\)/);
+    assert.doesNotMatch(message, /secret|\\u001b|\u001b/);
+  }
+  const hint = await context.localProviderHint({ ...local, model: 'missing' });
+  assert.match(hint, /remote \(remote-backed\)/);
+  assert.doesNotMatch(hint, /secret|\\u001b|\u001b/);
+  assert.doesNotMatch(JSON.stringify(menu), /secret|\\u001b/);
+});
+
 test('one streamed answer per turn, including multi-step tool use', async () => {
   const messages = [];
   let listener;

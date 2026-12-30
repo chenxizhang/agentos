@@ -358,6 +358,10 @@ function modelInstalled(models, target) {
   return models.some(m => m.name === target || (!target.includes(':') && m.name === `${target}:latest`));
 }
 
+function remoteOllamaModel(model) {
+  return Boolean(model.remote_host || model.remote_model);
+}
+
 function unresponsiveOllamaHint(st) {
   if (st.running || !st.managed || !st.pid) return '';
   return `Managed Ollama (PID ${st.pid}) is not responding. Check ~/.config/agentos/ollama/server.log or run /local stop followed by /local start.`;
@@ -375,7 +379,7 @@ async function localProviderHint(provider, signal) {
       : '\nOllama is not installed yet. Run /local install (or type "install ollama"), then /local start and /local pull.';
   }
   if (!modelInstalled(st.models, provider.model)) {
-    const available = st.models.length ? ` Installed: ${st.models.slice(0, 5).map(m => m.name).join(', ')}.` : '';
+    const available = st.models.length ? ` Installed: ${st.models.slice(0, 5).map(m => `${m.name}${remoteOllamaModel(m) ? ' (remote-backed)' : ''}`).join(', ')}.` : '';
     return `\nModel "${provider.model}" is not pulled locally yet.${available} Run /local pull ${provider.model} (or /local models).`;
   }
   return `\nLocal Ollama ready at ${st.origin}.`;
@@ -408,7 +412,7 @@ async function handleLocalOllama(action, arg, signal) {
       `Server: ${st.running ? (st.managed ? `running (AgentOS PID ${st.pid})` : 'running (external)') : (unresponsiveOllamaHint(st) || 'stopped (run /local start)')}`,
       `Configured local model: ${defaultLocalModel}`,
       st.models.length
-        ? `Installed models (${st.models.length}): ${st.models.map(m => `${m.name}${m.size ? ` (${formatBytes(m.size)})` : ''}`).join(', ')}`
+        ? `Installed models (${st.models.length}): ${st.models.map(m => `${m.name}${remoteOllamaModel(m) ? ' (remote-backed)' : ''}${m.size ? ` (${formatBytes(m.size)})` : ''}`).join(', ')}`
         : (st.running ? 'Installed models: none (run /local pull)' : 'Installed models: unavailable while server is not responding'),
     ];
     return ui.text(lines.join('\n'));
@@ -432,7 +436,7 @@ async function handleLocalOllama(action, arg, signal) {
       ? `Local Ollama is already running at ${res.endpoint.origin}.`
       : `Started local Ollama at ${res.endpoint.origin} (PID ${res.pid}).`;
     const modelHint = count
-      ? `Installed models (${count}): ${res.models.slice(0, 8).map(m => m.name).join(', ')}`
+      ? `Installed models (${count}): ${res.models.slice(0, 8).map(m => `${m.name}${remoteOllamaModel(m) ? ' (remote-backed)' : ''}`).join(', ')}`
       : `No models pulled yet. Run /local pull ${defaultLocalModel}.`;
     return ui.text(`${summary}\n${modelHint}`);
   }
@@ -467,13 +471,13 @@ async function handleLocalOllama(action, arg, signal) {
     if (prefs.provider.mode === 'local') {
       return screen.choose('Local Ollama models', st.models.map(m => ({
         label: m.name,
-        detail: `${m.name === prefs.provider.model ? 'Current · ' : ''}${formatBytes(m.size) || 'local model'}`,
+        detail: `${m.name === prefs.provider.model ? 'Current · ' : ''}${remoteOllamaModel(m) ? 'Remote-backed · ' : ''}${formatBytes(m.size) || 'model'}`,
         value: `/provider model ${m.name}`,
       })));
     }
     return ui.text([
       `Local Ollama models at ${st.origin}:`,
-      ...st.models.map(m => `- ${m.name}${m.size ? ` (${formatBytes(m.size)})` : ''}`),
+      ...st.models.map(m => `- ${m.name}${remoteOllamaModel(m) ? ' (remote-backed)' : ''}${m.size ? ` (${formatBytes(m.size)})` : ''}`),
       'Switch to local mode with /provider local.',
     ].join('\n'));
   }
