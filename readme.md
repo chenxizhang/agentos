@@ -50,6 +50,7 @@ Press `/` or `F1` / `Ctrl+P` to open the command palette at any time.
 | Command / Shortcut | What it does |
 | --- | --- |
 | `/provider` | Switch model provider mode: `cloud` (default), `local` (Ollama/llama.cpp), or `custom` OpenAI-compatible endpoint |
+| `/local` | Install, start, stop, check status, or pull/remove models for the local Ollama server (no `sudo`) |
 | `/model` | Switch model id (cloud catalog in `cloud` mode, endpoint model id in `local/custom`) |
 | `/effort` | Set reasoning effort (`auto`, `low`, `medium`, `high`, `xhigh`) |
 | `/harness` | Switch between `freehand` (default minimal harness) and `standard` |
@@ -69,7 +70,10 @@ Press `/` or `F1` / `Ctrl+P` to open the command palette at any time.
 - Pasting Windows paths (`\\wsl.localhost\...` or `C:\...`) automatically converts them to Linux/workspace paths.
 - Windows drives (`/mnt/c`, `/mnt/d`, `/mnt/e`) are denied inside the `bubblewrap` sandbox by default; copy files into `~/workspace` to work on them safely.
 - Say **install browser** once to download headless Chrome for `agent-browser` and HTML Canvas previews.
-- Local mode defaults to `http://127.0.0.1:11434/v1` and model `qwen3:1.7b`, but AgentOS does not bundle a local model server or weights—install/start Ollama or `llama.cpp` and pull your model separately, then configure endpoint/model/API key with `/provider endpoint ...`, `/provider model ...`, and `/provider key ...`.
+- Local mode defaults to `http://127.0.0.1:11434/v1` and model `qwen3:1.7b`. Run `/local install` (or type `install ollama`), `/local start` (or `ollama serve`), and `/local pull qwen3:1.7b` right inside AgentOS (no `sudo`, SHA-256 verified), then switch with `/provider local`. You can customize endpoint/model/API key with `/provider endpoint ...`, `/provider model ...`, and `/provider key ...`.
+- `/local` manages Ollama only. For a different local provider, switch the local profile back to Ollama before using these commands.
+- Ollama's registry key and default model files stay under the sandbox-protected `~/.config/agentos/ollama/home`. If `OLLAMA_MODELS` is set, it must name an existing directory under `~/.config/agentos/ollama`; external custom stores are unsupported.
+- Before upgrading with `/local install`, run `/local stop` for every managed endpoint using the installed Ollama runtime. Installation refuses to replace a runtime still in use; it does not automatically stop servers.
 - For security, plain `http://` endpoints are restricted to loopback hosts (`127.0.0.1`, `localhost`, `[::1]`); remote endpoints (including a non-loopback Windows host IP under WSL NAT) must use `https://` (or WSL mirrored networking / a local loopback tunnel). Persistent `/memory` entries are isolated per provider boundary.
 
 ## Updating

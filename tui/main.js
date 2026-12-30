@@ -17,6 +17,17 @@ import { connectGitHub, execute, localCommand, login } from './local.js';
 import { addMemory, clearMemory, forgetMemory, loadEntries, memoryFile, memoryPrompt, searchMemory } from './memory.js';
 import { defaultModel, modelIntent, selectModel } from './models.js';
 import {
+  formatBytes,
+  installOllama,
+  isLoopbackOllamaUrl,
+  ollamaStatus,
+  parseOllamaCommand,
+  pullOllamaModel,
+  removeOllamaModel,
+  startOllama,
+  stopOllama,
+} from './ollama.js';
+import {
   EFFORTS,
   HARNESSES,
   PERMISSIONS,
@@ -54,6 +65,12 @@ screen.permission = PERMISSION_LABELS[prefs.permission];
 screen.model = prefs.provider.mode === 'cloud' ? await defaultModel() : providerSelectionId(prefs.provider);
 screen.actions = catalog({});
 let client, session, controller, firstReply, stream, runningTurn, offSessionEvents;
+let sessionHasTurns = false;
+let sessionEpoch = 0;
+let sessionConversationRevision = 0;
+let sessionRememberWrite = Promise.resolve();
+let sessionProviderSnapshot = undefined;
+let sessionRememberWarning = false;
 let pending = Promise.resolve();
 const elapsed = () => ((performance.now() - screen.started) / 1000).toFixed(1);
 const ui = {
@@ -97,37 +114,90 @@ async function disconnect() {
   const previous = client;
   offSessionEvents?.();
   offSessionEvents = undefined;
+  sessionEpoch += 1;
+  sessionProviderSnapshot = undefined;
+  sessionRememberWarning = false;
   screen.sandboxAttachment = (screen.sandboxAttachment ?? 0) + 1;
+  sessionHasTurns = false;
   session = client = screen.lastUsed = screen.context = screen.sandboxIncarnation = screen.sandboxRevision = undefined;
   screen.actions = catalog(screen.installed);
   screen.runtime = screen.skills = undefined;
   if (previous) await previous.stop();
 }
 
+function snapshotProvider(provider) {
+  return provider ? JSON.parse(JSON.stringify(provider)) : provider;
+}
+
 async function attach(resume = false) {
   const current = client;
-  const memory = await memoryPrompt(memoryFile(prefs.provider)).catch(() => '');
+  const providerSnapshot = snapshotProvider(prefs.provider);
+  const memory = await memoryPrompt(memoryFile(providerSnapshot)).catch(() => '');
   const ready = await openSession(current, ui, resume, screen.model, {
     permission: prefs.permission,
     harness: prefs.harness,
     effort: prefs.effort,
-    provider: prefs.provider,
+    provider: providerSnapshot,
     memory,
   });
   if (current !== client || screen.closed) return;
   offSessionEvents?.();
+  const epoch = ++sessionEpoch;
   screen.sandboxAttachment = (screen.sandboxAttachment ?? 0) + 1;
   session = ready;
+  sessionProviderSnapshot = snapshotProvider(providerSnapshot);
+  sessionRememberWarning = false;
+  if (!resume) sessionHasTurns = false;
   screen.sandboxIncarnation = undefined;
   screen.sandboxRevision = undefined;
   offSessionEvents = typeof ready.on === 'function'
     ? ready.on(event => {
       if (event.type === 'session.sandbox_state_changed') applySandboxState(screen, event.data);
+      if (session === ready && sessionEpoch === epoch && isConversationEvent(event)) {
+        sessionConversationRevision += 1;
+        if (!sessionHasTurns) {
+          sessionHasTurns = true;
+          rememberActiveSession(ready, epoch, sessionProviderSnapshot);
+        }
+      }
     })
     : undefined;
   screen.context = screen.lastUsed = undefined;
-  await recordSessionBoundary(ready.sessionId, prefs.provider).catch(() => {});
+  await recordSessionBoundary(ready.sessionId, sessionProviderSnapshot).catch(() => {});
   await Promise.all([refreshStatus(ready, screen), refreshCommands(ready, screen)]);
+}
+
+function hasConversation() {
+  return Boolean(session && sessionHasTurns);
+}
+
+function isConversationEvent(event) {
+  return Boolean(event && !event.agentId && event.ephemeral !== true && ['user.message', 'assistant.message'].includes(event.type));
+}
+
+function rememberActiveSession(activeSession, epoch, provider) {
+  sessionRememberWrite = sessionRememberWrite
+    .catch(() => {})
+    .then(() => {
+      if (session !== activeSession || sessionEpoch !== epoch) return;
+      return rememberSession(activeSession, snapshotProvider(provider)).catch(error => {
+        if (session === activeSession && sessionEpoch === epoch && !sessionRememberWarning) {
+          sessionRememberWarning = true;
+          ui.text(`Could not record this session for resume (${error.message}).`);
+        }
+      });
+    })
+    .catch(() => {});
+  return sessionRememberWrite;
+}
+
+async function reconcileConversationState(activeSession) {
+  try {
+    const events = await activeSession.getEvents();
+    return events.some(event => isConversationEvent(event));
+  } catch {
+    return undefined;
+  }
 }
 
 async function updatePrefs(patch, reattach = false) {
@@ -138,8 +208,11 @@ async function updatePrefs(patch, reattach = false) {
   screen.effort = prefs.effort;
   screen.permission = PERMISSION_LABELS[prefs.permission];
   if (reattach && session) {
-    const id = session.sessionId;
-    await switchSession(id, true, { skipTransferCheck: true });
+    if (hasConversation()) {
+      await switchSession(session.sessionId, true, { skipTransferCheck: true });
+    } else {
+      await switchSession(false, true);
+    }
   }
 }
 
@@ -184,10 +257,13 @@ async function connect(force, signal) {
 }
 
 async function restoreTimeline() {
-  const events = await session.getEvents();
+  const activeSession = session;
+  const epoch = sessionEpoch;
+  const events = await activeSession.getEvents();
+  if (session !== activeSession || sessionEpoch !== epoch) return;
   screen.entries = [];
-  for (const { type, data, agentId, timestamp } of events) {
-    if (agentId || !['user.message', 'assistant.message'].includes(type)) continue;
+  for (const { type, data, agentId, timestamp, ephemeral } of events) {
+    if (agentId || ephemeral === true || !['user.message', 'assistant.message'].includes(type)) continue;
     const text = data.displayPrompt ?? data.content;
     if (!text) continue;
     screen.add(type === 'user.message' ? 'user' : 'agent', text);
@@ -212,10 +288,17 @@ async function switchSession(id, force = false, { skipTransferCheck = false } = 
   }
   if (!session) return;
   if (target) {
+    const activeSession = session;
+    const epoch = sessionEpoch;
+    const revision = sessionConversationRevision;
     await restoreTimeline();
-    if (screen.entries.length) await rememberSession(session, prefs.provider);
+    if (session !== activeSession || sessionEpoch !== epoch) return;
+    const turns = screen.entries.some(e => e.kind === 'user' || e.kind === 'agent');
+    if (turns || sessionConversationRevision === revision) sessionHasTurns = turns;
+    if (sessionHasTurns) await rememberActiveSession(activeSession, epoch, sessionProviderSnapshot);
     ui.activity('Session resumed.');
   } else {
+    sessionHasTurns = false;
     screen.entries = [];
     ui.activity('New conversation ready.');
   }
@@ -225,8 +308,11 @@ async function reconnectProvider(next, signal) {
   await warming;
   warming = undefined;
   signal.throwIfAborted();
-  const previousProvider = prefs.provider;
-  const previousId = session?.sessionId;
+  const previousProvider = sessionProviderSnapshot
+    ? snapshotProvider(sessionProviderSnapshot)
+    : snapshotProvider(prefs.provider);
+  const previousHasHistory = Boolean(session && hasConversation());
+  const previousId = previousHasHistory ? session.sessionId : undefined;
   let resumeId = previousId;
   if (previousId && providerBoundaryChanged(previousProvider, next)) {
     const approved = await ui.confirm(
@@ -262,6 +348,147 @@ async function reconnectProvider(next, signal) {
   }
   await attach();
   return true;
+}
+
+function localOllamaUrl() {
+  return prefs.provider.profiles?.local?.baseUrl || 'http://127.0.0.1:11434/v1';
+}
+
+function modelInstalled(models, target) {
+  return models.some(m => m.name === target || (!target.includes(':') && m.name === `${target}:latest`));
+}
+
+function remoteOllamaModel(model) {
+  return Boolean(model.remote_host || model.remote_model);
+}
+
+function unresponsiveOllamaHint(st) {
+  if (st.running || !st.managed || !st.pid) return '';
+  return `Managed Ollama (PID ${st.pid}) is not responding. Check ~/.config/agentos/ollama/server.log or run /local stop followed by /local start.`;
+}
+
+async function localProviderHint(provider, signal) {
+  if (provider.mode !== 'local' || provider.type !== 'ollama' || !isLoopbackOllamaUrl(provider.baseUrl)) return '';
+  const st = await ollamaStatus(provider.baseUrl, { signal }).catch(() => null);
+  if (!st) return '';
+  if (!st.running) {
+    const unresponsive = unresponsiveOllamaHint(st);
+    if (unresponsive) return `\n${unresponsive}`;
+    return st.installed
+      ? '\nLocal Ollama is not running. Run /local start (or type "ollama serve").'
+      : '\nOllama is not installed yet. Run /local install (or type "install ollama"), then /local start and /local pull.';
+  }
+  if (!modelInstalled(st.models, provider.model)) {
+    const available = st.models.length ? ` Installed: ${st.models.slice(0, 5).map(m => `${m.name}${remoteOllamaModel(m) ? ' (remote-backed)' : ''}`).join(', ')}.` : '';
+    return `\nModel "${provider.model}" is not pulled locally yet.${available} Run /local pull ${provider.model} (or /local models).`;
+  }
+  return `\nLocal Ollama ready at ${st.origin}.`;
+}
+
+async function handleLocalOllama(action, arg, signal) {
+  const localProfile = prefs.provider.mode === 'local' ? prefs.provider : prefs.provider.profiles?.local;
+  if (localProfile?.type && localProfile.type !== 'ollama') {
+    throw new Error('The local profile is not Ollama. Switch to local mode and set /provider type ollama before using /local.');
+  }
+  const baseUrl = prefs.provider.mode === 'local' ? prefs.provider.baseUrl : localOllamaUrl();
+  const defaultLocalModel = prefs.provider.profiles?.local?.model || 'qwen3:1.7b';
+  if (!action) {
+    return screen.choose('Local Ollama runtime', [
+      { label: 'status', detail: 'Show Ollama binary, server status, and installed models', value: '/local status' },
+      { label: 'install', detail: 'Download & install official Ollama under ~/.local (no sudo, SHA-256 verified)', value: '/local install' },
+      { label: 'start', detail: `Start local Ollama server (${baseUrl})`, value: '/local start' },
+      { label: 'stop', detail: 'Stop AgentOS-managed local Ollama server', value: '/local stop' },
+      { label: 'pull', detail: `Download a model (default: ${defaultLocalModel})`, value: '/local pull ', insert: true },
+      { label: 'models', detail: 'Browse & select an installed local model', value: '/local models' },
+      { label: 'rm', detail: 'Remove an installed local model', value: '/local rm ', insert: true },
+    ]);
+  }
+  if (action === 'status') {
+    ui.status('Checking local Ollama status');
+    const st = await ollamaStatus(baseUrl, { signal });
+    const lines = [
+      `Binary: ${st.installed ? `${st.bin}${st.version ? ` (${st.version})` : ''}` : (st.running && !st.managed ? 'not installed (external server)' : 'not installed (run /local install)')}`,
+      `Endpoint: ${st.origin || baseUrl}`,
+      `Server: ${st.running ? (st.managed ? `running (AgentOS PID ${st.pid})` : 'running (external)') : (unresponsiveOllamaHint(st) || 'stopped (run /local start)')}`,
+      `Configured local model: ${defaultLocalModel}`,
+      st.models.length
+        ? `Installed models (${st.models.length}): ${st.models.map(m => `${m.name}${remoteOllamaModel(m) ? ' (remote-backed)' : ''}${m.size ? ` (${formatBytes(m.size)})` : ''}`).join(', ')}`
+        : (st.running ? 'Installed models: none (run /local pull)' : 'Installed models: unavailable while server is not responding'),
+    ];
+    return ui.text(lines.join('\n'));
+  }
+  if (action === 'install') {
+    if (!await ui.confirm('Download and install official Ollama for Linux x86-64 (~1.7 GB, SHA-256 verified) under ~/.config/agentos/ollama?')) {
+      return;
+    }
+    const res = await installOllama({ baseUrl, signal, onStatus: msg => ui.status(msg) });
+    return ui.text([
+      `Installed Ollama ${res.tag} at ${res.bin}`,
+      `SHA-256: ${res.sha256.slice(0, 16)}…`,
+      `Next: run /local start and /local pull ${defaultLocalModel}, then /provider local.`,
+    ].join('\n'));
+  }
+  if (action === 'start') {
+    ui.status(`Starting local Ollama at ${baseUrl}`);
+    const res = await startOllama(baseUrl, { signal });
+    const count = res.models.length;
+    const summary = res.alreadyRunning
+      ? `Local Ollama is already running at ${res.endpoint.origin}.`
+      : `Started local Ollama at ${res.endpoint.origin} (PID ${res.pid}).`;
+    const modelHint = count
+      ? `Installed models (${count}): ${res.models.slice(0, 8).map(m => `${m.name}${remoteOllamaModel(m) ? ' (remote-backed)' : ''}`).join(', ')}`
+      : `No models pulled yet. Run /local pull ${defaultLocalModel}.`;
+    return ui.text(`${summary}\n${modelHint}`);
+  }
+  if (action === 'stop') {
+    ui.status('Stopping local Ollama');
+    const res = await stopOllama(baseUrl, { signal });
+    return ui.text(res.message);
+  }
+  if (action === 'pull') {
+    const target = arg || defaultLocalModel;
+    const res = await pullOllamaModel(target, baseUrl, { signal, onStatus: msg => ui.status(msg) });
+    const switchHint = prefs.provider.mode === 'local' && prefs.provider.model === res.model
+      ? 'Ready to chat in local mode.'
+      : (prefs.provider.mode === 'local'
+        ? `Run /provider model ${res.model} to select it.`
+        : `Run /provider local (and /provider model ${res.model}) to use it.`);
+    return ui.text(`Pulled local model ${res.model} on ${res.endpoint.origin}.\n${switchHint}`);
+  }
+  if (action === 'models' || action === 'list') {
+    ui.status('Listing local Ollama models');
+    const st = await ollamaStatus(baseUrl, { signal });
+    if (!st.running) {
+      const unresponsive = unresponsiveOllamaHint(st);
+      if (unresponsive) return ui.text(unresponsive);
+      return ui.text(st.installed
+        ? `Local Ollama is not running at ${st.origin || baseUrl}. Run /local start first.`
+        : 'Ollama is not installed yet. Run /local install first.');
+    }
+    if (!st.models.length) {
+      return ui.text(`No models installed on ${st.origin}. Run /local pull ${defaultLocalModel}.`);
+    }
+    if (prefs.provider.mode === 'local') {
+      return screen.choose('Local Ollama models', st.models.map(m => ({
+        label: m.name,
+        detail: `${m.name === prefs.provider.model ? 'Current · ' : ''}${remoteOllamaModel(m) ? 'Remote-backed · ' : ''}${formatBytes(m.size) || 'model'}`,
+        value: `/provider model ${m.name}`,
+      })));
+    }
+    return ui.text([
+      `Local Ollama models at ${st.origin}:`,
+      ...st.models.map(m => `- ${m.name}${remoteOllamaModel(m) ? ' (remote-backed)' : ''}${m.size ? ` (${formatBytes(m.size)})` : ''}`),
+      'Switch to local mode with /provider local.',
+    ].join('\n'));
+  }
+  if (action === 'rm' || action === 'remove') {
+    if (!arg) throw new Error('Usage: /local rm <model>');
+    if (!await ui.confirm(`Remove local Ollama model "${arg}"?`)) return;
+    ui.status(`Removing local model ${arg}`);
+    const res = await removeOllamaModel(arg, baseUrl, { signal });
+    return ui.text(`Removed local model ${res.model} from ${res.endpoint.origin}.`);
+  }
+  throw new Error('Usage: /local [status|install|start|stop|pull [model]|models|rm <model>]');
 }
 
 function chooseActions(skillsOnly = false) {
@@ -379,10 +606,12 @@ async function sessionCommand(command) {
     case 'fork': {
       if (/^worktree\b/.test(input)) throw new Error('Worktree forks require the native CLI.');
       const fork = await client.rpc.sessions.fork({ sessionId: session.sessionId, name: input || undefined });
-      await recordSessionBoundary(fork.sessionId, prefs.provider);
+      await recordSessionBoundary(fork.sessionId, snapshotProvider(sessionProviderSnapshot));
       return switchSession(fork.sessionId, false, { skipTransferCheck: true });
     }
     case 'rewind': {
+      const activeSession = session;
+      const epoch = sessionEpoch;
       const { points, unavailableReason } = await rpc.history.listRewindPoints();
       if (!points.length) return ui.text(unavailableReason || 'Nothing to rewind.');
       if (!input) return screen.choose('Rewind conversation', points.map(p => ({
@@ -391,9 +620,13 @@ async function sessionCommand(command) {
       const point = points.find(p => p.eventId === input);
       if (!point) throw new Error('Choose a turn from /rewind.');
       if (!await ui.confirm(`Remove this turn and later messages? Files will not change.\n${point.userMessage}`)) return;
+      if (session !== activeSession || sessionEpoch !== epoch) return;
       const result = await rpc.history.rewind({ eventId: input, mode: 'conversation' });
       if (result.error) throw new Error(result.error);
+      if (session !== activeSession || sessionEpoch !== epoch) return;
       await restoreTimeline();
+      if (session !== activeSession || sessionEpoch !== epoch) return;
+      sessionHasTurns = screen.entries.some(e => e.kind === 'user' || e.kind === 'agent');
       return ui.text(result.outcome);
     }
     case 'agent':
@@ -561,14 +794,18 @@ async function handle(input, signal) {
             ]),
         ].join('\n'));
       }
+      if (['install', 'start', 'stop', 'status', 'pull', 'models', 'rm', 'remove'].includes(sub)) {
+        return handleLocalOllama(sub, value, signal);
+      }
       let next = prefs.provider;
       let clearedApiKey = false;
       if (PROVIDER_MODES.includes(sub)) {
         next = switchProviderMode(prefs.provider, sub);
         if (sub === prefs.provider.mode) {
+          const hint = await localProviderHint(next, signal);
           return ui.text(next.mode === 'cloud'
             ? `Provider already set to cloud  ·  Model: ${screen.model}`
-            : `Provider already set to ${next.mode}  ·  ${next.type}  ·  ${next.baseUrl}\nModel: ${next.model}`);
+            : `Provider already set to ${next.mode}  ·  ${next.type}  ·  ${next.baseUrl}\nModel: ${next.model}${hint}`);
         }
       } else if (sub === 'endpoint' || sub === 'url') {
         const hadKey = Boolean(prefs.provider.apiKey);
@@ -593,9 +830,14 @@ async function handle(input, signal) {
         return ui.text('Provider switched to cloud. Sign-in cancelled.');
       }
       const keyNotice = clearedApiKey ? '\nAPI key cleared because the endpoint changed; set a new key with /provider key <secret>.' : '';
+      const localHint = await localProviderHint(next, signal);
       return ui.text(next.mode === 'cloud'
         ? `Provider: cloud  ·  GitHub Copilot CAPI\nModel: ${screen.model}`
-        : `Provider: ${next.mode}  ·  ${next.type}  ·  ${next.baseUrl}\nModel: ${next.model}${keyNotice}`);
+        : `Provider: ${next.mode}  ·  ${next.type}  ·  ${next.baseUrl}\nModel: ${next.model}${keyNotice}${localHint}`);
+    }
+    if (name === 'local') {
+      const [sub = '', ...rest] = arg.trim().split(/\s+/);
+      return handleLocalOllama(sub.toLowerCase(), rest.join(' ').trim(), signal);
     }
     if (name === 'undo') {
       const list = await checkpoints.list(20);
@@ -634,7 +876,7 @@ async function handle(input, signal) {
       }
       if (sub === 'add') {
         const res = await addMemory(value, memPath);
-        if (session) await switchSession(session.sessionId, true, { skipTransferCheck: true });
+        if (session) await (hasConversation() ? switchSession(session.sessionId, true, { skipTransferCheck: true }) : switchSession(false, true));
         return ui.text(res.added ? `Remembered (${res.entries.length} total).` : 'Already in memory.');
       }
       if (sub === 'search') {
@@ -643,13 +885,13 @@ async function handle(input, signal) {
       }
       if (sub === 'forget') {
         const res = await forgetMemory(value, memPath);
-        if (session) await switchSession(session.sessionId, true, { skipTransferCheck: true });
+        if (session) await (hasConversation() ? switchSession(session.sessionId, true, { skipTransferCheck: true }) : switchSession(false, true));
         return ui.text(`Removed ${res.removed.length} memory item(s). ${res.remaining} remaining.`);
       }
       if (sub === 'clear') {
         if (!await ui.confirm('Clear all saved AgentOS memories for this provider?')) return;
         await clearMemory(memPath);
-        if (session) await switchSession(session.sessionId, true, { skipTransferCheck: true });
+        if (session) await (hasConversation() ? switchSession(session.sessionId, true, { skipTransferCheck: true }) : switchSession(false, true));
         return ui.text('All AgentOS memories cleared for this provider.');
       }
       throw new Error('Usage: /memory [list|canvas|add <fact>|search <query>|forget <#|query>|clear]');
@@ -692,8 +934,8 @@ async function handle(input, signal) {
     }
     if (['settings', 'config', 'footer', 'statusline'].includes(name)) {
       if (!arg) return screen.choose('Session settings', screen.actions.filter(a =>
-        ['provider', 'model', 'effort', 'harness', 'permission', 'undo', 'memory', 'theme', 'sandbox', 'user', 'context', 'usage', 'update'].includes(a.name)));
-      if (/^(?:provider|model)(?:\s|$)/.test(arg)) return handle(`/${arg}`, signal);
+        ['provider', 'local', 'model', 'effort', 'harness', 'permission', 'undo', 'memory', 'theme', 'sandbox', 'user', 'context', 'usage', 'update'].includes(a.name)));
+      if (/^(?:provider|local|model)(?:\s|$)/.test(arg)) return handle(`/${arg}`, signal);
       throw new Error('Open /settings to see supported options.');
     }
     if (['skills', 'skill'].includes(name) && !arg) {
@@ -720,6 +962,10 @@ async function handle(input, signal) {
     if (name === 'github') input = 'connect github';
     if (name === 'login') input = 'sign in';
     if (['new', 'clear'].includes(name) && arg) throw new Error('Use /new without arguments to start a conversation.');
+  }
+  const ollamaCmd = parseOllamaCommand(input);
+  if (ollamaCmd) {
+    return handleLocalOllama(ollamaCmd.action, ollamaCmd.model || '', signal);
   }
   const command = localCommand(input);
   if (command) {
@@ -765,11 +1011,35 @@ async function handle(input, signal) {
     prompt = await sessionCommand(current);
     if (!prompt) return;
   }
-  await rememberSession(session, prefs.provider);
   await checkpoints.snapshot(typeof prompt === 'string' ? prompt : prompt.displayPrompt || 'Before turn').catch(() => {});
   runningTurn = true;
+  const activeSession = session;
+  const epoch = sessionEpoch;
+  const providerSnapshot = snapshotProvider(sessionProviderSnapshot);
+  const turnRevision = sessionConversationRevision;
   try {
-    screen.lastUsed = await turn(session, prompt, ui);
+    screen.lastUsed = await turn(activeSession, prompt, ui);
+    if (session === activeSession && sessionEpoch === epoch) {
+      if (sessionHasTurns) {
+        await rememberActiveSession(activeSession, epoch, providerSnapshot);
+      } else {
+        const revision = sessionConversationRevision;
+        const turns = await reconcileConversationState(activeSession);
+        if (session === activeSession && sessionEpoch === epoch && turns !== undefined
+          && (turns || sessionConversationRevision === revision)) {
+          sessionHasTurns = turns;
+          if (turns) await rememberActiveSession(activeSession, epoch, providerSnapshot);
+        }
+      }
+    }
+  } catch (error) {
+    const turns = await reconcileConversationState(activeSession);
+    if (session === activeSession && sessionEpoch === epoch && turns !== undefined
+      && (turns || sessionConversationRevision === turnRevision)) {
+      sessionHasTurns = turns;
+      if (turns) await rememberActiveSession(activeSession, epoch, providerSnapshot);
+    }
+    throw error;
   } finally {
     runningTurn = false;
   }
