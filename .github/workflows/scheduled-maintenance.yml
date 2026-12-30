@@ -1,0 +1,322 @@
+name: Scheduled Maintenance
+
+on:
+  schedule:
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Report findings in logs without creating or updating an issue"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: scheduled-maintenance
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      COPILOT_ASSIGN_TOKEN: ${{ secrets.COPILOT_ASSIGN_TOKEN }}
+      OWNER: ${{ github.repository_owner }}
+      REPO: ${{ github.event.repository.name }}
+      DRY_RUN: ${{ inputs.dry_run || false }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tui/package-lock.json
+
+      - name: Check dependencies, security advisories, and pinned artifacts
+        run: |
+          node - <<'MAINT_EOF'
+          const fs = require("node:fs");
+          const { spawnSync } = require("node:child_process");
+
+          const token = process.env.GH_TOKEN;
+          const assignToken = (process.env.COPILOT_ASSIGN_TOKEN || "").trim();
+          const owner = process.env.OWNER;
+          const repo = process.env.REPO;
+          const dryRun = process.env.DRY_RUN === "true";
+          const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
+          const npmRegistry = process.env.NPM_REGISTRY_URL || "https://registry.npmjs.org";
+
+          const ISSUE_MARKER = "<!-- agentos-weekly-maintenance -->";
+          const ISSUE_LABEL = "agent-ready";
+          const ISSUE_TITLE = "[maintenance] Update dependencies and pinned artifacts";
+          const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
+          const TAG_RE = /^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
+          const TRACKED_REPOS = [
+            { name: "copilot-cli", repo: "github/copilot-cli", re: /github\/copilot-cli\/releases\/download\/(v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\//g },
+            { name: "gh", repo: "cli/cli", re: /cli\/cli\/releases\/download\/(v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\//g },
+            { name: "agent-browser", repo: "vercel-labs/agent-browser", re: /vercel-labs\/agent-browser\/releases\/download\/(v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\//g },
+          ];
+
+          function ghHeaders(authToken) {
+            return {
+              Authorization: `Bearer ${authToken}`,
+              Accept: "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "agentos-scheduled-maintenance",
+            };
+          }
+
+          async function fetchJson(url, options = {}) {
+            const response = await fetch(url, {
+              ...options,
+              signal: AbortSignal.timeout(15_000),
+            });
+            if (!response.ok) {
+              const error = new Error(`${options.method || "GET"} ${url} failed: ${response.status} ${await response.text()}`);
+              error.status = response.status;
+              throw error;
+            }
+            return response.status === 204 ? null : response.json();
+          }
+
+          function parsePinnedArtifacts(content) {
+            const pinned = [];
+            const errors = [];
+            for (const item of TRACKED_REPOS) {
+              const matches = [...content.matchAll(item.re)];
+              const versions = [...new Set(matches.map((m) => m[1]))];
+              if (versions.length !== 1) {
+                errors.push(`Expected 1 pinned version for ${item.name} in build/artifacts, found ${versions.length}`);
+                continue;
+              }
+              pinned.push({ name: item.name, repo: item.repo, current: versions[0] });
+            }
+            return { pinned, errors };
+          }
+
+          async function checkCopilotSdk(pkgPath = "tui/package.json") {
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+            const current = pkg.dependencies?.["@microsoft/copilot-sdk"];
+            if (!current || !SEMVER_RE.test(current)) {
+              throw new Error(`Invalid pinned @microsoft/copilot-sdk version: ${current}`);
+            }
+            const data = await fetchJson(`${npmRegistry}/%40microsoft%2Fcopilot-sdk/latest`);
+            const latest = typeof data?.version === "string" ? data.version.trim() : "";
+            if (!SEMVER_RE.test(latest)) {
+              throw new Error(`Invalid npm registry version for @microsoft/copilot-sdk: ${latest}`);
+            }
+            if (latest === current) return null;
+            return {
+              area: "TUI SDK (`tui/package.json`)",
+              item: "@microsoft/copilot-sdk",
+              current,
+              latest,
+            };
+          }
+
+          function checkNpmAudit() {
+            const result = spawnSync(
+              "npm",
+              ["audit", "--prefix", "tui", "--omit=optional", "--audit-level=moderate", "--json", `--registry=${npmRegistry}`],
+              { encoding: "utf8", timeout: 60_000 }
+            );
+            if (result.error) throw result.error;
+            const raw = (result.stdout || "").trim();
+            if (!raw) throw new Error(`npm audit produced no JSON output (status=${result.status})`);
+            const parsed = JSON.parse(raw);
+            if (parsed.error) {
+              throw new Error(`npm audit error: ${parsed.error.summary || parsed.error.code || "unknown"}`);
+            }
+            const counts = parsed?.metadata?.vulnerabilities;
+            if (!counts || typeof counts !== "object") {
+              throw new Error("npm audit output missing metadata.vulnerabilities");
+            }
+            const critical = Number(counts.critical) || 0;
+            const high = Number(counts.high) || 0;
+            const moderate = Number(counts.moderate) || 0;
+            if (critical + high + moderate === 0) return null;
+            return {
+              area: "TUI security (`tui/package-lock.json`)",
+              item: "npm audit",
+              current: `${critical} critical, ${high} high, ${moderate} moderate`,
+              latest: "0 moderate+ vulnerabilities",
+            };
+          }
+
+          async function checkPinnedArtifacts(artifactsPath = "build/artifacts") {
+            const content = fs.readFileSync(artifactsPath, "utf8");
+            const { pinned, errors } = parsePinnedArtifacts(content);
+            const updates = [];
+            for (const item of pinned) {
+              try {
+                const release = await fetchJson(`${apiBase}/repos/${item.repo}/releases/latest`, {
+                  headers: ghHeaders(token),
+                });
+                const latest = typeof release?.tag_name === "string" ? release.tag_name.trim() : "";
+                if (!TAG_RE.test(latest)) {
+                  errors.push(`Unexpected release tag for ${item.repo}: ${JSON.stringify(latest)}`);
+                  continue;
+                }
+                if (latest !== item.current) {
+                  updates.push({
+                    area: "Pinned artifact (`build/artifacts`)",
+                    item: item.name,
+                    current: item.current,
+                    latest,
+                  });
+                }
+              } catch (error) {
+                errors.push(`Failed to check ${item.repo}: ${error.status || error.message}`);
+              }
+            }
+            return { updates, errors };
+          }
+
+          function buildIssueBody(findings) {
+            const rows = findings.map((f) => `| ${f.area} | \`${f.item}\` | \`${f.current}\` | \`${f.latest}\` |`);
+            return [
+              ISSUE_MARKER,
+              "## Goal",
+              "",
+              "Keep AgentOS runtime dependencies, security posture, and SHA-256 pinned artifacts up to date.",
+              "",
+              "## Detected updates",
+              "",
+              "| Area | Package / Artifact | Current | Target |",
+              "| --- | --- | --- | --- |",
+              ...rows,
+              "",
+              "## Scope and non-goals",
+              "",
+              "- Keep changes strictly scoped to the detected updates (split into separate PRs if both TUI dependencies and `build/artifacts` change).",
+              "- Audit npm candidate versions and install with `npm install --prefix tui --ignore-scripts --omit=optional`.",
+              "- Recompute SHA-256 digests when updating URLs in `build/artifacts`.",
+              "",
+              "## Validation",
+              "",
+              "- [ ] `for f in tui/*.js; do node --check \"$f\"; done`",
+              "- [ ] `node --test tests/*.test.js`",
+              "- [ ] `bash build/pack-tui.sh dist/agentos-tui.tar.gz`",
+              "",
+              "_Managed by `.github/workflows/scheduled-maintenance.yml`. If Copilot is not assigned yet, assign this issue to Copilot or configure the `COPILOT_ASSIGN_TOKEN` repository secret._",
+            ].join("\n");
+          }
+
+          async function findOpenMaintenanceIssue() {
+            for (let page = 1; ; page++) {
+              const issues = await fetchJson(
+                `${apiBase}/repos/${owner}/${repo}/issues?state=open&labels=${encodeURIComponent(ISSUE_LABEL)}&per_page=100&page=${page}`,
+                { headers: ghHeaders(token) }
+              );
+              const match = issues.find((issue) => !issue.pull_request && (issue.body || "").includes(ISSUE_MARKER));
+              if (match) return match;
+              if (issues.length < 100) return null;
+            }
+          }
+
+          async function tryAssignCopilot(issue) {
+            if (!assignToken) return { assigned: false, reason: "COPILOT_ASSIGN_TOKEN not configured" };
+            const alreadyAssigned = (issue.assignees || []).some(
+              (a) => a.login === "Copilot" || a.login === "copilot-swe-agent[bot]"
+            );
+            if (alreadyAssigned) return { assigned: true, reason: "already assigned" };
+            try {
+              const updated = await fetchJson(
+                `${apiBase}/repos/${owner}/${repo}/issues/${issue.number}/assignees`,
+                {
+                  method: "POST",
+                  headers: { ...ghHeaders(assignToken), "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    assignees: ["copilot-swe-agent[bot]"],
+                    agent_assignment: {
+                      target_repo: `${owner}/${repo}`,
+                      base_branch: "main",
+                      custom_instructions: "Follow agents.md, keep the PR small (<= 300 lines), audit dependencies with --ignore-scripts --omit=optional, and run the validation ladder.",
+                    },
+                  }),
+                }
+              );
+              const ok = (updated?.assignees || []).some(
+                (a) => a.login === "Copilot" || a.login === "copilot-swe-agent[bot]"
+              );
+              return { assigned: ok, reason: ok ? "assigned" : "assignee missing in response" };
+            } catch (error) {
+              return { assigned: false, reason: String(error.status || error.message) };
+            }
+          }
+
+          async function main() {
+            const findings = [];
+            const errors = [];
+
+            try {
+              const sdk = await checkCopilotSdk();
+              if (sdk) findings.push(sdk);
+            } catch (error) {
+              errors.push(`SDK check failed: ${error.status || error.message}`);
+            }
+
+            try {
+              const audit = checkNpmAudit();
+              if (audit) findings.push(audit);
+            } catch (error) {
+              errors.push(`npm audit failed: ${error.message}`);
+            }
+
+            try {
+              const { updates, errors: artifactErrors } = await checkPinnedArtifacts();
+              findings.push(...updates);
+              errors.push(...artifactErrors);
+            } catch (error) {
+              errors.push(`Artifact check failed: ${error.message}`);
+            }
+
+            if (errors.length > 0) {
+              for (const err of errors) console.error(err);
+              process.exit(1);
+            }
+
+            if (findings.length === 0) {
+              console.log("All tracked dependencies and pinned artifacts are up to date.");
+              return;
+            }
+
+            const body = buildIssueBody(findings);
+            if (dryRun) {
+              console.log(`Dry run: ${findings.length} finding(s).\n${body}`);
+              return;
+            }
+
+            const existing = await findOpenMaintenanceIssue();
+            let issue;
+            if (existing) {
+              issue = await fetchJson(`${apiBase}/repos/${owner}/${repo}/issues/${existing.number}`, {
+                method: "PATCH",
+                headers: { ...ghHeaders(token), "Content-Type": "application/json" },
+                body: JSON.stringify({ body }),
+              });
+              console.log(`Updated maintenance issue #${issue.number}.`);
+            } else {
+              issue = await fetchJson(`${apiBase}/repos/${owner}/${repo}/issues`, {
+                method: "POST",
+                headers: { ...ghHeaders(token), "Content-Type": "application/json" },
+                body: JSON.stringify({ title: ISSUE_TITLE, body, labels: [ISSUE_LABEL] }),
+              });
+              console.log(`Created maintenance issue #${issue.number}.`);
+            }
+
+            const assignment = await tryAssignCopilot(issue);
+            console.log(`Copilot assignment status for #${issue.number}: ${assignment.reason}.`);
+          }
+
+          main().catch((error) => {
+            console.error(error.stack || error.message);
+            process.exit(1);
+          });
+          MAINT_EOF
