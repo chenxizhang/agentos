@@ -17,20 +17,29 @@ function reviewerCheck(id, status = "completed", conclusion = "success") {
   };
 }
 
-function harness({ pulls, checks = [reviewerCheck(1)], checkSequence = null, missingReviews = [], unresolved = [],
-  untrusted = [], notFound = [], targetSha = "", pollPending = "", provenance = {}, allowSleep = false, apiError = false } = {}) {
+function harness({ pulls, pullsSequence = null, checks = [reviewerCheck(1)], checkSequence = null, gateChecks = [], missingReviews = [], unresolved = [],
+  untrusted = [], notFound = [], targetSha = "", pollPending = "", pollTimeoutMs = "", provenance = {}, allowSleep = false, apiError = false } = {}) {
   const updates = [];
+  const sleepDelays = [];
   let creates = 0;
   let sleeps = 0;
   let checkFetches = 0;
+  let pullFetches = 0;
+  let fakeNow = 1_700_000_000_000;
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [fakeNow])); }
+    static now() { return fakeNow; }
+  }
   const context = vm.createContext({
-    URL, Map, Date,
+    URL, Map, Date: FakeDate,
     console: { log() {}, error() {} },
-    process: { env: { OWNER: "chenxizhang", REPO: "agentos", TARGET_SHA: targetSha, POLL_PENDING: pollPending },
+    process: { env: { OWNER: "chenxizhang", REPO: "agentos", TARGET_SHA: targetSha, POLL_PENDING: pollPending, POLL_TIMEOUT_MS: pollTimeoutMs },
       exit(code) { throw new Error(`exit ${code}`); } },
-    setTimeout(fn) {
+    setTimeout(fn, ms = 0) {
       if (!allowSleep) throw new Error("A sweep must not poll");
       sleeps++;
+      sleepDelays.push(ms);
+      fakeNow += ms;
       fn();
     },
     async fetch(url, options = {}) {
@@ -47,7 +56,9 @@ function harness({ pulls, checks = [reviewerCheck(1)], checkSequence = null, mis
           pageInfo: { hasNextPage: false },
         } } } } };
       } else if (path.endsWith("/pulls")) {
-        body = pulls || [{ number: 9, head: { sha: headSha }, draft: false }];
+        body = pullsSequence
+          ? pullsSequence[Math.min(pullFetches++, pullsSequence.length - 1)]
+          : (pulls || [{ number: 9, head: { sha: headSha }, draft: false }]);
       } else if (/\/pulls\/\d+$/.test(path)) {
         body = (pulls || []).find((pull) => pull.number === Number(path.split("/").at(-1)));
       } else if (path.endsWith("/reviews")) {
@@ -71,7 +82,7 @@ function harness({ pulls, checks = [reviewerCheck(1)], checkSequence = null, mis
         const currentChecks = isReviewer && checkSequence
           ? checkSequence[Math.min(checkFetches++, checkSequence.length - 1)]
           : checks;
-        body = { check_runs: isReviewer ? currentChecks : [] };
+        body = { check_runs: isReviewer ? currentChecks : gateChecks };
       } else if (options.method === "POST" && path.endsWith("/check-runs")) {
         creates++;
         body = { id: 100 };
@@ -88,7 +99,7 @@ function harness({ pulls, checks = [reviewerCheck(1)], checkSequence = null, mis
   return {
     run: () => vm.runInContext("main()", context),
     trusted: () => vm.runInContext(`getTrustedReviewerChecks("${headSha}")`, context),
-    updates, creates: () => creates, sleeps: () => sleeps,
+    updates, creates: () => creates, sleeps: () => sleeps, sleepDelays,
   };
 }
 
@@ -191,11 +202,65 @@ test("missing workflow runs (404) are skipped so genuine trusted checks still pa
 test("workflow keeps the verifier trusted and grants read-only Actions access", () => {
   assert.match(workflow, /workflow_run:/);
   assert.match(workflow, /workflows: \["CI", "Agent PR Autopilot"\]/);
-  assert.match(workflow, /schedule:\n\s+- cron: "\*\/15 \* \* \* \*"/);
+  assert.match(workflow, /workflow_dispatch:/);
+  assert.match(workflow, /schedule:\n\s+- cron: "\*\/5 \* \* \* \*"/);
+  assert.match(workflow, /format\('sha-\{0\}', github\.event\.workflow_run\.head_sha\)/);
+  assert.match(workflow, /timeout-minutes: 30/);
   assert.match(workflow, /actions: read/);
   assert.match(workflow, /contents: read/);
   assert.match(workflow, /pull-requests: read/);
   assert.doesNotMatch(workflow, /uses: actions\/checkout/);
+});
+
+test("poll timeout keeps gate pending while trusted reviewer is still active and fails if no reviewer started", async () => {
+  const active = harness({
+    targetSha: headSha,
+    allowSleep: true,
+    pollTimeoutMs: String(4 * 60 * 1000),
+    checks: [reviewerCheck(1, "in_progress", null)],
+  });
+  await active.run();
+  assert.equal(active.updates.length, 0);
+  assert.equal(active.sleepDelays[0], 15_000);
+  assert.ok(active.sleepDelays.includes(30_000));
+
+  const missing = harness({
+    targetSha: headSha,
+    allowSleep: true,
+    pollTimeoutMs: String(30_000),
+    checks: [],
+  });
+  await missing.run();
+  assert.equal(missing.updates.at(-1).conclusion, "failure");
+  assert.match(missing.updates.at(-1).output.summary, /Timed out waiting for Copilot review/);
+});
+
+test("existing in_progress gate check is not redundantly patched on sweep", async () => {
+  const gate = harness({
+    checks: [reviewerCheck(1, "in_progress", null)],
+    gateChecks: [{ id: 100, name: "copilot-review-gate", status: "in_progress" }],
+  });
+  await gate.run();
+  assert.equal(gate.creates(), 0);
+  assert.deepEqual(gate.updates, []);
+});
+
+test("revalidation prevents stale success when a second PR appears on the same head before publishing", async () => {
+  const onePr = [{ number: 9, head: { sha: headSha }, draft: false }];
+  const twoPrs = [
+    { number: 9, head: { sha: headSha }, draft: false },
+    { number: 10, head: { sha: headSha }, draft: false },
+  ];
+  const gate = harness({
+    targetSha: headSha,
+    allowSleep: true,
+    pullsSequence: [onePr, onePr, twoPrs, twoPrs],
+    unresolved: [10],
+  });
+  await gate.run();
+  assert.equal(gate.updates.length, 1);
+  assert.equal(gate.updates[0].conclusion, "failure");
+  assert.match(gate.updates[0].output.summary, /PR #10: 1 unresolved/);
 });
 
 test("unexpected API failures still exit non-zero while blocked gates report via check-runs", async () => {

@@ -4,11 +4,19 @@ on:
   workflow_run:
     workflows: ["CI", "Agent PR Autopilot"]
     types: [completed]
+  workflow_dispatch:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/5 * * * *"
 
 concurrency:
-  group: copilot-review-gate-reconciliation
+  group: >-
+    copilot-review-gate-${{
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      format('sha-{0}', github.event.workflow_run.head_sha) ||
+      'sweep'
+    }}
   cancel-in-progress: false
 
 permissions:
@@ -26,7 +34,7 @@ jobs:
         (github.event.workflow_run.path == '.github/workflows/agent-pr-autopilot.yml' && github.event.workflow_run.conclusion == 'success')
       }}
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OWNER: ${{ github.repository_owner }}
@@ -41,6 +49,10 @@ jobs:
           const repo = process.env.REPO;
           const targetSha = process.env.TARGET_SHA || null;
           const pollPending = Boolean(targetSha);
+          const pollTimeoutMs = Number(process.env.POLL_TIMEOUT_MS) || 25 * 60 * 1000;
+          const fastPollWindowMs = 3 * 60 * 1000;
+          const fastPollIntervalMs = 15_000;
+          const slowPollIntervalMs = 30_000;
           const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
           const graphqlUrl = process.env.GITHUB_GRAPHQL_URL || "https://api.github.com/graphql";
 
@@ -187,6 +199,7 @@ jobs:
               .filter((run) => run.name === "copilot-review-gate")
               .sort((a, b) => b.id - a.id)[0];
             if (existing) {
+              if (existing.status === "in_progress") return existing;
               await apiRequest(`/repos/${owner}/${repo}/check-runs/${existing.id}`, {
                 method: "PATCH",
                 headers: { "Content-Type": "application/json" },
@@ -242,16 +255,19 @@ jobs:
             };
           }
 
-          async function reconcileHead(headSha, deadline = Date.now() + 10 * 60 * 1000) {
+          async function reconcileHead(headSha, deadline = Date.now() + pollTimeoutMs) {
             const gateCheck = await createGateCheck(headSha);
+            const startedAt = Date.now();
+            let lastReviewer = null;
 
-            do {
+            while (true) {
               const pulls = (await getOpenPullRequests()).filter(
                 (pull) => !pull.draft && pull.head.sha === headSha
               );
               if (pulls.length === 0) return true;
 
               const [latest] = await getTrustedReviewerChecks(headSha);
+              lastReviewer = latest || null;
               if (latest?.status === "completed" && latest.conclusion !== "success") {
                 const summary = `Trusted Copilot reviewer completed with conclusion=${latest.conclusion}.`;
                 await completeGateCheck(gateCheck.id, "failure", summary);
@@ -268,15 +284,40 @@ jobs:
                   return false;
                 }
                 if (results.every((result) => result.state === "success")) {
-                  await completeGateCheck(gateCheck.id, "success", summary);
-                  return true;
+                  const currentPulls = (await getOpenPullRequests()).filter(
+                    (pull) => !pull.draft && pull.head.sha === headSha
+                  );
+                  const [currentLatest] = await getTrustedReviewerChecks(headSha);
+                  const prevIds = pulls.map((pull) => pull.number).sort((a, b) => a - b);
+                  const currIds = currentPulls.map((pull) => pull.number).sort((a, b) => a - b);
+                  const samePulls = currIds.length === prevIds.length &&
+                    currIds.every((num, idx) => num === prevIds[idx]);
+                  const sameReviewer = currentLatest?.id === latest.id &&
+                    currentLatest?.status === "completed" &&
+                    currentLatest?.conclusion === "success";
+                  if (samePulls && sameReviewer) {
+                    await completeGateCheck(gateCheck.id, "success", summary);
+                    return true;
+                  }
+                  console.log(`PR or reviewer state changed on ${headSha} before publishing success; re-evaluating.`);
+                  if (!pollPending) return true;
+                  if (Date.now() >= deadline) break;
+                  continue;
                 }
               }
               console.log(`Waiting for trusted Copilot checks and reviews on ${headSha}.`);
               if (!pollPending) return true;
-              await sleep(15_000);
-            } while (Date.now() < deadline);
+              const now = Date.now();
+              const remaining = deadline - now;
+              if (remaining <= 0) break;
+              const interval = (now - startedAt) < fastPollWindowMs ? fastPollIntervalMs : slowPollIntervalMs;
+              await sleep(Math.min(interval, remaining));
+            }
 
+            if (lastReviewer && lastReviewer.status !== "completed") {
+              console.log(`Trusted Copilot reviewer is still ${lastReviewer.status} on ${headSha}; leaving gate pending for next sweep.`);
+              return true;
+            }
             const summary = `Timed out waiting for Copilot review on ${headSha}.`;
             await completeGateCheck(gateCheck.id, "failure", summary);
             return false;
@@ -289,7 +330,7 @@ jobs:
               if (pull.draft || (targetSha && pull.head.sha !== targetSha)) continue;
               headShas.add(pull.head.sha);
             }
-            const deadline = Date.now() + 10 * 60 * 1000;
+            const deadline = Date.now() + pollTimeoutMs;
             let errored = false;
             await Promise.all([...headShas].map(async (headSha) => {
               try {
