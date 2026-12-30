@@ -213,11 +213,10 @@ async function switchSession(id, force = false, { skipTransferCheck = false } = 
   if (!session) return;
   if (target) {
     await restoreTimeline();
-    await rememberSession(session, prefs.provider);
+    if (screen.entries.length) await rememberSession(session, prefs.provider);
     ui.activity('Session resumed.');
   } else {
     screen.entries = [];
-    await rememberSession(session, prefs.provider);
     ui.activity('New conversation ready.');
   }
 }
@@ -239,7 +238,10 @@ async function reconnectProvider(next, signal) {
   screen.model = next.mode === 'cloud' ? await defaultModel() : providerSelectionId(next);
   await disconnect();
   if (next.mode === 'cloud') {
-    if (!await connect(false, signal)) return false;
+    if (!await connect(false, signal)) {
+      if (previousId) screen.entries = [];
+      return false;
+    }
   } else {
     await connect(false, signal);
   }
@@ -259,7 +261,6 @@ async function reconnectProvider(next, signal) {
     return true;
   }
   await attach();
-  if (session) await rememberSession(session, prefs.provider);
   return true;
 }
 

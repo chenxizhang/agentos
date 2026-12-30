@@ -99,16 +99,30 @@ test('prefs persist valid values and fall back to defaults on invalid entries', 
     assert.equal(redactProviderInput('/provider key sk-secret', { preserveLength: true }), '/provider key *********');
     assert.equal(redactProviderInput('/settings provider key sk-secret'), '/settings provider key ********');
     assert.equal(redactProviderInput('/provider key clear'), '/provider key clear');
-    assert.equal(redactProviderInput('/provider endpoint https://user:secret@api.example.com/v1'), '/provider endpoint https://***@api.example.com/v1');
-    assert.equal(
-      redactProviderInput('/provider endpoint https://user:secret@api.example.com/v1?api_key=abc', { preserveLength: true }),
-      '/provider endpoint https://***********@api.example.com/v1?***********',
-    );
+    for (const secretEndpoint of [
+      '/provider endpoint https://user:secret@api.example.com/v1',
+      '/provider endpoint https:\\\\user:my-secret@api.example.com/v1',
+      '/provider endpoint https:/user:my-secret@api.example.com/v1',
+      '/provider endpoint https:///user:my-secret@api.example.com/v1',
+      '/provider endpoint https://user:p@ss@api.example.com/v1',
+      '/provider endpoint https://user:123abc',
+      '/provider endpoint https://api.example.com/v1?api_key=abc',
+    ]) {
+      assert.equal(redactProviderInput(secretEndpoint), '/provider endpoint ********');
+      const maskedDraft = redactProviderInput(secretEndpoint, { preserveLength: true });
+      assert.equal(maskedDraft.length, secretEndpoint.length);
+      assert.ok(!maskedDraft.includes('secret') && !maskedDraft.includes('abc') && !maskedDraft.includes('p@ss'));
+    }
     assert.equal(redactProviderInput('/provider endpoint http://127.0.0.1:11434/v1'), '/provider endpoint http://127.0.0.1:11434/v1');
+    assert.equal(redactProviderInput('/provider endpoint https://api.example.com/v1'), '/provider endpoint https://api.example.com/v1');
+    assert.equal(redactProviderInput('/provider endpoint http://[::1]:8080/v1'), '/provider endpoint http://[::1]:8080/v1');
     assert.equal(parseProviderBaseUrl('https://api.example.com/v1/'), 'https://api.example.com/v1');
     assert.equal(parseProviderBaseUrl('http://127.0.0.1:11434/v1/'), 'http://127.0.0.1:11434/v1');
     assert.equal(parseProviderBaseUrl('http://localhost:8080/v1'), 'http://localhost:8080/v1');
+    assert.equal(parseProviderBaseUrl('http://localhost.:8080/v1'), 'http://localhost.:8080/v1');
     assert.equal(parseProviderBaseUrl('http://[::1]:8080/v1'), 'http://[::1]:8080/v1');
+    assert.equal(parseProviderBaseUrl('http://[::ffff:127.0.0.1]:8080/v1'), 'http://[::ffff:7f00:1]:8080/v1');
+    assert.throws(() => parseProviderBaseUrl('http://0.0.0.0:8080/v1'), /https:\/\//);
     assert.throws(() => parseProviderBaseUrl('http://api.example.com/v1'), /https:\/\//);
     assert.throws(() => parseProviderBaseUrl('https://api.example.com/v1?api_key=secret'), /query/);
     assert.throws(() => parseProviderBaseUrl('ftp://example.com'), /http/);

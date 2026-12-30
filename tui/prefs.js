@@ -80,9 +80,12 @@ export function parseProviderModel(model) {
 }
 
 function isLoopbackHost(hostname) {
-  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
-  return host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1' ||
-    /^127(?:\.\d{1,3}){3}$/.test(host);
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  return host === 'localhost' ||
+    host === '::1' ||
+    host === '0:0:0:0:0:0:0:1' ||
+    /^127(?:\.\d{1,3}){3}$/.test(host) ||
+    /^::ffff:(?:127(?:\.\d{1,3}){3}|7f[0-9a-f]{2}:[0-9a-f]{1,4})$/.test(host);
 }
 
 function keyFingerprint(apiKey = '') {
@@ -272,14 +275,13 @@ export function redactProviderInput(input = '', { preserveLength = false } = {})
   }
   const urlMatch = input.match(/^(\s*\/(?:(?:settings|config|footer|statusline)\s+)?provider\s+(?:endpoint|url)\s+)(\S[\s\S]*)$/i);
   if (!urlMatch) return input;
-  let arg = urlMatch[2];
-  arg = arg.replace(/(:\/\/)([^/\s@]+)(@)/g, (_, scheme, creds, at) =>
-    `${scheme}${preserveLength ? '*'.repeat(creds.length) : '***'}${at}`);
-  arg = arg.replace(/(:\/\/[^/\s:@\[]+:)([^\d/\s@][^/\s@]*)/g, (_, prefix, secret) =>
-    `${prefix}${preserveLength ? '*'.repeat(secret.length) : '***'}`);
-  arg = arg.replace(/([?#])([^\s\n]*)/g, (_, sep, rest) =>
-    rest ? `${sep}${preserveLength ? '*'.repeat(rest.length) : '***'}` : sep);
-  return `${urlMatch[1]}${arg}`;
+  const arg = urlMatch[2];
+  // Strictly allowlist plain http(s)://host[:port][/path] prefixes without '@', '?', '#', backslashes, or non-port ':'.
+  if (/^(?:h|ht|htt|https?(?::(?:\/(?:\/(?:\[[0-9a-f:.]*\]?|[a-z0-9.-]*)(?::\d*)?(?:\/[^?\s#@:\\]*)?)?)?)?)\s*$/i.test(arg)) {
+    return input;
+  }
+  const masked = preserveLength ? arg.replace(/[^\n]/g, '*') : '********';
+  return `${urlMatch[1]}${masked}`;
 }
 
 export async function loadPrefs(file = defaultFile()) {
