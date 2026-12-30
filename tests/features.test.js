@@ -8,7 +8,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CheckpointStore } from '../tui/checkpoint.js';
-import { addMemory, clearMemory, forgetMemory, loadEntries, memoryPrompt, searchMemory } from '../tui/memory.js';
+import { addMemory, clearMemory, forgetMemory, loadEntries, memoryFile, memoryPrompt, searchMemory } from '../tui/memory.js';
 import { normalizeWindowsPaths } from '../tui/paths.js';
 import { DEFAULTS, loadPrefs, maskApiKey, normalizeProvider, parseProviderBaseUrl, parseProviderModel, providerBoundaryChanged, redactProviderInput, savePrefs, switchProviderMode, updateProviderProfile } from '../tui/prefs.js';
 import { listAllTasks, stopUserTimer } from '../tui/tasks.js';
@@ -177,6 +177,16 @@ test('memory supports add, deduplication, search, forget, clear and prompt forma
     assert.deepEqual(await loadEntries(file), ['Use English in code comments']);
     await clearMemory(file);
     assert.deepEqual(await loadEntries(file), []);
+
+    // Memory files are isolated per provider boundary while cloud preserves memory.md.
+    const cloudMem = memoryFile({ mode: 'cloud' }, dir);
+    const localMem = memoryFile({ mode: 'local', baseUrl: 'http://127.0.0.1:11434/v1' }, dir);
+    const customMemA = memoryFile({ mode: 'custom', baseUrl: 'https://api.example.com/a/v1', apiKey: 'k1' }, dir);
+    const customMemB = memoryFile({ mode: 'custom', baseUrl: 'https://api.example.com/a/v1', apiKey: 'k2' }, dir);
+    assert.equal(cloudMem, join(dir, 'memory.md'));
+    assert.notEqual(cloudMem, localMem);
+    assert.notEqual(localMem, customMemA);
+    assert.notEqual(customMemA, customMemB);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

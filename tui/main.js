@@ -14,7 +14,7 @@ import {
 import { CheckpointStore } from './checkpoint.js';
 import { applySandboxState, catalog, installedCatalog, invoke, parseSlash, refreshCommands, refreshStatus } from './commands.js';
 import { connectGitHub, execute, localCommand, login } from './local.js';
-import { addMemory, clearMemory, forgetMemory, loadEntries, memoryPrompt, searchMemory } from './memory.js';
+import { addMemory, clearMemory, forgetMemory, loadEntries, memoryFile, memoryPrompt, searchMemory } from './memory.js';
 import { defaultModel, modelIntent, selectModel } from './models.js';
 import {
   EFFORTS,
@@ -106,7 +106,7 @@ async function disconnect() {
 
 async function attach(resume = false) {
   const current = client;
-  const memory = await memoryPrompt().catch(() => '');
+  const memory = await memoryPrompt(memoryFile(prefs.provider)).catch(() => '');
   const ready = await openSession(current, ui, resume, screen.model, {
     permission: prefs.permission,
     harness: prefs.harness,
@@ -621,35 +621,36 @@ async function handle(input, signal) {
     if (name === 'memory') {
       const [sub = '', ...rest] = arg.trim().split(/\s+/);
       const value = rest.join(' ').trim();
+      const memPath = memoryFile(prefs.provider);
       if (!sub || sub === 'list') {
-        const entries = await loadEntries();
+        const entries = await loadEntries(memPath);
         if (!entries.length) return ui.text('No saved memories yet. Use /memory add <fact> to store a preference.');
         return ui.text(entries.map((item, i) => `${i + 1}. ${item}`).join('\n'));
       }
       if (sub === 'canvas') {
-        const entries = await loadEntries();
+        const entries = await loadEntries(memPath);
         screen.canvas.showVirtual('memory.md', entries.length ? entries.map((e, i) => `${i + 1}. ${e}`).join('\n') : 'No memories saved.', '.md');
         return;
       }
       if (sub === 'add') {
-        const res = await addMemory(value);
-        if (session) await switchSession(session.sessionId);
+        const res = await addMemory(value, memPath);
+        if (session) await switchSession(session.sessionId, true, { skipTransferCheck: true });
         return ui.text(res.added ? `Remembered (${res.entries.length} total).` : 'Already in memory.');
       }
       if (sub === 'search') {
-        const hits = await searchMemory(value);
+        const hits = await searchMemory(value, memPath);
         return ui.text(hits.length ? hits.map(h => `${h.index}. ${h.text}`).join('\n') : 'No matching memories.');
       }
       if (sub === 'forget') {
-        const res = await forgetMemory(value);
-        if (session) await switchSession(session.sessionId);
+        const res = await forgetMemory(value, memPath);
+        if (session) await switchSession(session.sessionId, true, { skipTransferCheck: true });
         return ui.text(`Removed ${res.removed.length} memory item(s). ${res.remaining} remaining.`);
       }
       if (sub === 'clear') {
-        if (!await ui.confirm('Clear all saved AgentOS memories?')) return;
-        await clearMemory();
-        if (session) await switchSession(session.sessionId);
-        return ui.text('All AgentOS memories cleared.');
+        if (!await ui.confirm('Clear all saved AgentOS memories for this provider?')) return;
+        await clearMemory(memPath);
+        if (session) await switchSession(session.sessionId, true, { skipTransferCheck: true });
+        return ui.text('All AgentOS memories cleared for this provider.');
       }
       throw new Error('Usage: /memory [list|canvas|add <fact>|search <query>|forget <#|query>|clear]');
     }

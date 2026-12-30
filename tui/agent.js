@@ -1,8 +1,8 @@
 import { CopilotClient, RuntimeConnection, ToolSet } from '@microsoft/copilot-sdk';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import {
   DEFAULTS,
   PROVIDER_CUSTOM_NAME,
@@ -16,7 +16,7 @@ import {
 } from './prefs.js';
 
 const lastSession = `${homedir()}/.config/agentos/session`;
-const sessionProvidersFile = `${homedir()}/.config/agentos/session-providers.json`;
+const sessionProvidersDir = `${homedir()}/.config/agentos/session-providers`;
 const workspace = process.cwd();
 
 const DESTRUCTIVE_SHELL = /\b(?:rm\s+-[^\s]*r[^\s]*f|rm\s+-[^\s]*f[^\s]*r|mkfs\b|dd\s+if=|shutdown|reboot|chmod\s+-R\s+777|git\s+reset\s+--hard|git\s+clean\s+-[^\s]*f|git\s+push\s+(?:[^\n]*--force|[^\n]*-f\b))\b/i;
@@ -235,31 +235,28 @@ export async function openSession(client, ui, resume, model, config = {}) {
   return session;
 }
 
-async function readSessionBoundaries(file = sessionProvidersFile) {
-  try {
-    const parsed = JSON.parse(await readFile(file, 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
+function sessionBoundaryPath(sessionId, dir = sessionProvidersDir) {
+  const hash = createHash('sha256').update(String(sessionId)).digest('hex');
+  return join(dir, `${hash}.txt`);
 }
 
-export async function recordSessionBoundary(sessionId, provider = DEFAULTS.provider, file = sessionProvidersFile) {
+export async function recordSessionBoundary(sessionId, provider = DEFAULTS.provider, dir = sessionProvidersDir) {
   if (!sessionId) return;
-  const map = await readSessionBoundaries(file);
-  delete map[sessionId];
-  map[sessionId] = providerBoundaryKey(provider);
-  const entries = Object.entries(map).slice(-200);
-  await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${randomUUID()}`;
-  await writeFile(temp, `${JSON.stringify(Object.fromEntries(entries), null, 2)}\n`, { mode: 0o600, flag: 'wx' });
-  await rename(temp, file);
+  const target = sessionBoundaryPath(sessionId, dir);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const temp = `${target}.${randomUUID()}`;
+  await writeFile(temp, `${providerBoundaryKey(provider)}\n`, { mode: 0o600, flag: 'wx' });
+  await rename(temp, target);
 }
 
-export async function getSessionBoundary(sessionId, file = sessionProvidersFile) {
+export async function getSessionBoundary(sessionId, dir = sessionProvidersDir) {
   if (!sessionId) return null;
-  const map = await readSessionBoundaries(file);
-  return typeof map[sessionId] === 'string' ? map[sessionId] : null;
+  try {
+    const value = (await readFile(sessionBoundaryPath(sessionId, dir), 'utf8')).trim();
+    return value || null;
+  } catch {
+    return null;
+  }
 }
 
 export async function resolveResumeTarget(resume, file = lastSession) {
@@ -275,9 +272,9 @@ export async function resolveResumeTarget(resume, file = lastSession) {
   }
 }
 
-export async function confirmSessionTransfer(sessionId, provider, ui, file = sessionProvidersFile) {
+export async function confirmSessionTransfer(sessionId, provider, ui, dir = sessionProvidersDir) {
   if (!sessionId) return true;
-  const recorded = await getSessionBoundary(sessionId, file);
+  const recorded = await getSessionBoundary(sessionId, dir);
   const target = providerBoundaryKey(provider);
   if (recorded === target) return true;
   if (recorded && providerBoundaryEndpoint(recorded) === providerBoundaryEndpoint(target)) {
@@ -291,10 +288,10 @@ export async function confirmSessionTransfer(sessionId, provider, ui, file = ses
 }
 
 export async function rememberSession(session, provider = DEFAULTS.provider, opts = {}) {
-  const { sessionFile = lastSession, boundariesFile = sessionProvidersFile } = opts;
+  const { sessionFile = lastSession, boundariesDir = sessionProvidersDir } = opts;
   await mkdir(dirname(sessionFile), { recursive: true, mode: 0o700 });
   await writeFile(sessionFile, session.sessionId, { mode: 0o600 });
-  await recordSessionBoundary(session.sessionId, provider, boundariesFile);
+  await recordSessionBoundary(session.sessionId, provider, boundariesDir);
 }
 
 export async function turn(session, prompt, ui) {

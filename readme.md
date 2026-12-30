@@ -36,7 +36,7 @@ A GitHub account with Copilot access is used in the default `cloud` mode (option
    ```powershell
    wsl --install --from-file .\agentos-core-amd64.wsl
    ```
-   AgentOS sets up the `agent` account automatically and launches directly into the AgentOS terminal UI. Sign in via Edge when prompted (or run `/provider local` for a local Ollama/llama.cpp server, or `/provider custom` for any OpenAI-compatible endpoint), then type any request in any language—for example:
+   AgentOS sets up the `agent` account automatically and launches directly into the AgentOS terminal UI. Sign in via Edge when prompted (or, once your own local/custom OpenAI-compatible server is running, switch with `/provider local` or `/provider custom`), then type any request in any language—for example:
    > *Create a sample expense CSV, summarize it by category, verify the totals, and preview the report.*
 
    To open AgentOS again later, launch **AgentOS-Core** (or **AgentOS**) from Windows Terminal or Start, or run `wsl -d AgentOS-Core`.
@@ -69,7 +69,8 @@ Press `/` or `F1` / `Ctrl+P` to open the command palette at any time.
 - Pasting Windows paths (`\\wsl.localhost\...` or `C:\...`) automatically converts them to Linux/workspace paths.
 - Windows drives (`/mnt/c`, `/mnt/d`, `/mnt/e`) are denied inside the `bubblewrap` sandbox by default; copy files into `~/workspace` to work on them safely.
 - Say **install browser** once to download headless Chrome for `agent-browser` and HTML Canvas previews.
-- Local mode default endpoint: `http://127.0.0.1:11434/v1` (Ollama-compatible). You can change endpoint/model/API key with `/provider endpoint ...`, `/provider model ...`, and `/provider key ...`.
+- Local mode defaults to `http://127.0.0.1:11434/v1` and model `qwen3:1.7b`, but AgentOS does not bundle a local model server or weights—install/start Ollama or `llama.cpp` and pull your model separately, then configure endpoint/model/API key with `/provider endpoint ...`, `/provider model ...`, and `/provider key ...`.
+- For security, plain `http://` endpoints are restricted to loopback hosts (`127.0.0.1`, `localhost`, `[::1]`); remote endpoints (including a non-loopback Windows host IP under WSL NAT) must use `https://` (or WSL mirrored networking / a local loopback tunnel). Persistent `/memory` entries are isolated per provider boundary.
 
 ## Updating
 

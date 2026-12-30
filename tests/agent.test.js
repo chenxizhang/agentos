@@ -149,39 +149,41 @@ test('provider mode toggles cloud CAPI vs BYOK local/custom inference wiring', (
 test('session resume confirms before transferring history across provider boundaries', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'agentos-sess-'));
   const sessionFile = join(dir, 'session');
-  const boundariesFile = join(dir, 'session-providers.json');
+  const boundariesDir = join(dir, 'session-providers');
   try {
     const localProvider = { mode: 'local', type: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen3:1.7b', apiKey: '' };
     const cloudProvider = { mode: 'cloud' };
     const tenantA = { mode: 'custom', type: 'openai', baseUrl: 'https://gateway.example.com/tenant-a/v1', model: 'gpt-4o', apiKey: '' };
     const tenantB = { mode: 'custom', type: 'openai', baseUrl: 'https://gateway.example.com/tenant-b/v1', model: 'gpt-4o', apiKey: '' };
-    await rememberSession({ sessionId: 'sess-local' }, localProvider, { sessionFile, boundariesFile });
+    await rememberSession({ sessionId: 'sess-local' }, localProvider, { sessionFile, boundariesDir });
     assert.equal(await resolveResumeTarget(true, sessionFile), 'sess-local');
-    assert.equal(await getSessionBoundary('sess-local', boundariesFile), 'local:http://127.0.0.1:11434/v1#anon');
+    assert.equal(await getSessionBoundary('sess-local', boundariesDir), 'local:http://127.0.0.1:11434/v1#anon');
 
     const prompts = [];
     const ui = { confirm: async msg => { prompts.push(msg); return false; } };
     // Resuming on the same provider does not prompt.
-    assert.equal(await confirmSessionTransfer('sess-local', localProvider, ui, boundariesFile), true);
+    assert.equal(await confirmSessionTransfer('sess-local', localProvider, ui, boundariesDir), true);
     assert.equal(prompts.length, 0);
     // Resuming a local session on cloud prompts and respects denial.
-    assert.equal(await confirmSessionTransfer('sess-local', cloudProvider, ui, boundariesFile), false);
+    assert.equal(await confirmSessionTransfer('sess-local', cloudProvider, ui, boundariesDir), false);
     assert.match(prompts[0], /http:\/\/127\.0\.0\.1:11434\/v1/);
     assert.match(prompts[0], /GitHub Copilot cloud/);
 
     // Same-origin tenant path change also requires transfer confirmation showing full destination path.
-    await rememberSession({ sessionId: 'sess-a' }, tenantA, { sessionFile, boundariesFile });
-    assert.equal(await confirmSessionTransfer('sess-a', tenantB, ui, boundariesFile), false);
+    await rememberSession({ sessionId: 'sess-a' }, tenantA, { sessionFile, boundariesDir });
+    assert.equal(await confirmSessionTransfer('sess-a', tenantB, ui, boundariesDir), false);
     assert.match(prompts[1], /https:\/\/gateway\.example\.com\/tenant-b\/v1/);
+    // Independent per-session files ensure recording sess-a never overwrites sess-local.
+    assert.equal(await getSessionBoundary('sess-local', boundariesDir), 'local:http://127.0.0.1:11434/v1#anon');
 
     // Changing only the API key on the same endpoint is also a boundary change and never stores the raw secret.
     const tenantAKey1 = { ...tenantA, apiKey: 'sk-account-one' };
     const tenantAKey2 = { ...tenantA, apiKey: 'sk-account-two' };
-    await rememberSession({ sessionId: 'sess-key' }, tenantAKey1, { sessionFile, boundariesFile });
-    const storedBoundary = await getSessionBoundary('sess-key', boundariesFile);
+    await rememberSession({ sessionId: 'sess-key' }, tenantAKey1, { sessionFile, boundariesDir });
+    const storedBoundary = await getSessionBoundary('sess-key', boundariesDir);
     assert.ok(storedBoundary && !storedBoundary.includes('sk-account-one'));
-    assert.equal(await confirmSessionTransfer('sess-key', tenantAKey1, ui, boundariesFile), true);
-    assert.equal(await confirmSessionTransfer('sess-key', tenantAKey2, ui, boundariesFile), false);
+    assert.equal(await confirmSessionTransfer('sess-key', tenantAKey1, ui, boundariesDir), true);
+    assert.equal(await confirmSessionTransfer('sess-key', tenantAKey2, ui, boundariesDir), false);
     assert.match(prompts[2], /different API key/);
   } finally {
     await rm(dir, { recursive: true, force: true });
