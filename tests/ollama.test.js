@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   OLLAMA_CHECKSUMS_ASSET,
   OLLAMA_LINUX_ASSET,
@@ -22,11 +24,324 @@ import {
   parseOllamaCommand,
   parseOllamaModel,
   probeOllama,
+  readProcIdentity,
   startOllama,
+  stateFileForEndpoint,
   stopOllama,
 } from '../tui/ollama.js';
 
 const exec = promisify(execFile);
+
+function launchOllamaWorker(source) {
+  const moduleUrl = new URL('../tui/ollama.js', import.meta.url).href;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { startOllama, stopOllama, extractVerifiedZstdTarball } from ${JSON.stringify(moduleUrl)};
+    try {
+      ${source}
+    } catch (error) {
+      process.send({ error: error.message });
+    } finally {
+      process.disconnect();
+    }
+  `], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  const messages = [];
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  child.stdout.resume();
+  child.on('message', message => messages.push(message));
+  const closed = new Promise(resolveClose => child.once('close', code => resolveClose({ code, stderr })));
+  return {
+    child,
+    closed,
+    async message() {
+      const deadline = Date.now() + 8000;
+      while (!messages.length && Date.now() < deadline) await delay(10);
+      assert.ok(messages.length, `Worker did not respond: ${stderr}`);
+      return messages.shift();
+    },
+  };
+}
+
+test('runtime advisory lock serializes processes, aborts contenders, and releases after owner crash', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-lock-test-'));
+  const workers = [];
+  const paths = { baseDir: root, installDir: join(root, 'runtime'), logFile: join(root, 'server.log') };
+  const endpoint = 'http://127.0.0.1:11434/v1';
+  const serializedPaths = JSON.stringify(paths);
+  const holderSource = `
+    const result = await startOllama(${JSON.stringify(endpoint)}, {
+      paths: ${serializedPaths},
+      fetchFn: async (_url, { signal }) => {
+        process.send({ holding: true });
+        await new Promise((resolve, reject) => {
+          process.once('message', resolve);
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+        return { ok: true, json: async () => ({ models: [] }) };
+      },
+    });
+    process.send({ result });
+  `;
+  const waiterSource = `
+    const result = await stopOllama(${JSON.stringify(endpoint)}, {
+      paths: ${serializedPaths},
+      fetchFn: async () => ({ ok: false }),
+    });
+    process.send({ result });
+  `;
+  const launch = source => {
+    const worker = launchOllamaWorker(source);
+    workers.push(worker);
+    return worker;
+  };
+  try {
+    const holder = launch(holderSource);
+    assert.deepEqual(await holder.message(), { holding: true });
+    const [lockName] = (await readdir(root)).filter(name => name.endsWith('.lock'));
+    assert.ok(lockName);
+    const lockPath = join(root, lockName);
+    const inode = (await stat(lockPath)).ino;
+    await assert.rejects(exec('/usr/bin/flock', ['--nonblock', lockPath, '/usr/bin/true']));
+
+    const cancelled = launch(`
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new Error('cancelled contender')), 100);
+      await stopOllama(${JSON.stringify(endpoint)}, {
+        paths: ${serializedPaths}, signal: controller.signal, fetchFn: async () => ({ ok: false }),
+      });
+    `);
+    assert.match((await cancelled.message()).error, /cancelled contender/);
+    assert.equal((await cancelled.closed).code, 0);
+    await assert.rejects(exec('/usr/bin/flock', ['--nonblock', lockPath, '/usr/bin/true']));
+
+    const timedOut = launch(`
+      await stopOllama(${JSON.stringify(endpoint)}, {
+        paths: ${serializedPaths}, lockTimeoutMs: 100, fetchFn: async () => ({ ok: false }),
+      });
+    `);
+    assert.match((await timedOut.message()).error, /Timed out acquiring/);
+    assert.equal((await timedOut.closed).code, 0);
+
+    const waiter = launch(waiterSource);
+    await delay(100);
+    holder.child.send('release');
+    assert.ok((await holder.message()).result.alreadyRunning);
+    assert.equal((await waiter.message()).result.stopped, false);
+    await Promise.all([holder.closed, waiter.closed]);
+    assert.equal((await stat(lockPath)).ino, inode);
+
+    const crashed = launch(holderSource);
+    assert.deepEqual(await crashed.message(), { holding: true });
+    const crashWaiter = launch(waiterSource);
+    crashed.child.kill('SIGKILL');
+    await crashed.closed;
+    assert.equal((await crashWaiter.message()).result.stopped, false);
+    assert.equal((await crashWaiter.closed).code, 0);
+    assert.equal((await stat(lockPath)).ino, inode);
+    await exec('/usr/bin/flock', ['--nonblock', lockPath, '/usr/bin/true']);
+
+    const lostHolder = launch(holderSource);
+    assert.deepEqual(await lostHolder.message(), { holding: true });
+    const childPids = (await readFile(`/proc/${lostHolder.child.pid}/task/${lostHolder.child.pid}/children`, 'utf8'))
+      .trim().split(/\s+/).map(Number);
+    assert.equal(childPids.length, 1);
+    process.kill(childPids[0], 'SIGKILL');
+    assert.match((await lostHolder.message()).error, /runtime lock exited/);
+    assert.equal((await lostHolder.closed).code, 0);
+    await exec('/usr/bin/flock', ['--nonblock', lockPath, '/usr/bin/true']);
+
+    await rm(lockPath);
+    await symlink(join(root, 'unrelated'), lockPath);
+    await assert.rejects(stopOllama(endpoint, { paths, fetchFn: async () => ({ ok: false }) }), /ELOOP/);
+  } finally {
+    for (const worker of workers) worker.child.kill('SIGKILL');
+    await Promise.all(workers.map(worker => worker.closed));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('cross-process starts preserve live PID ownership and swaps exclude all runtime endpoints', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-race-test-'));
+  const paths = {
+    baseDir: root, installDir: join(root, 'runtime'),
+    stateDir: join(root, 'state'), logFile: join(root, 'server.log'),
+  };
+  const workers = [];
+  const endpoints = [];
+  const launch = source => {
+    const worker = launchOllamaWorker(source);
+    workers.push(worker);
+    return worker;
+  };
+  try {
+    for (let i = 0; i < 2; i++) {
+      const server = createServer();
+      await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
+      endpoints.push(`http://127.0.0.1:${server.address().port}/v1`);
+      await new Promise(resolveClose => server.close(resolveClose));
+    }
+    await mkdir(join(paths.installDir, 'bin'), { recursive: true });
+    const runtimeBin = join(paths.installDir, 'bin', 'ollama');
+    await copyFile(process.execPath, runtimeBin, constants.COPYFILE_FICLONE);
+    await writeFile(join(paths.installDir, 'marker'), 'old runtime');
+    const script = join(root, 'server.mjs');
+    await writeFile(script, `
+      import { createServer } from 'node:http';
+      import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+      const url = new URL('http://' + process.env.OLLAMA_HOST);
+      const server = createServer((req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ models: [] }));
+      });
+      setTimeout(() => server.listen(Number(url.port), url.hostname), 150);
+      process.on('SIGTERM', () => server.close(() => {
+        const marker = ${JSON.stringify(join(root, 'replacement.json'))};
+        if (existsSync(marker)) {
+          const replacement = JSON.parse(readFileSync(marker));
+          writeFileSync(replacement.path, JSON.stringify(replacement.record));
+        }
+        process.exit(0);
+      }));
+    `);
+    const startOptions = { paths, binOverride: runtimeBin, serveArgs: [script], matchArgv: script };
+    const source = `
+      const result = await startOllama(${JSON.stringify(endpoints[0])}, ${JSON.stringify(startOptions)});
+      process.send({ result });
+    `;
+    const first = launch(source);
+    const second = launch(source);
+    const results = [(await first.message()).result, (await second.message()).result];
+    assert.equal(results[0].pid, results[1].pid);
+    assert.equal(results.filter(result => !result.alreadyRunning).length, 1);
+    await Promise.all([first.closed, second.closed]);
+    const sf = stateFileForEndpoint(paths, new URL(endpoints[0]).origin);
+    const stateBefore = await readFile(sf, 'utf8');
+    await assert.rejects(startOllama(endpoints[0], {
+      paths, binOverride: join(root, 'missing'), fetchFn: async () => ({ ok: false }),
+    }), /still running but is not responding/);
+    const live = await startOllama(endpoints[0], startOptions);
+    assert.equal(live.pid, results[0].pid);
+    assert.equal(live.alreadyRunning, true);
+    assert.equal(await readFile(sf, 'utf8'), stateBefore);
+
+    const another = await startOllama(endpoints[1], startOptions);
+    assert.notEqual(another.pid, live.pid);
+    const failed = launch(`
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new Error('abort live probe')), 100);
+      await startOllama(${JSON.stringify(endpoints[0])}, {
+        ...${JSON.stringify(startOptions)}, signal: controller.signal,
+        fetchFn: async (_url, { signal }) => new Promise((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+      });
+    `);
+    assert.match((await failed.message()).error, /abort live probe/);
+    assert.equal((await failed.closed).code, 0);
+    assert.equal(await readFile(sf, 'utf8'), stateBefore);
+    const src = join(root, 'package');
+    await mkdir(join(src, 'bin'), { recursive: true });
+    await writeFile(join(src, 'bin', 'ollama'), '#!/bin/sh\necho new runtime\n');
+    const tarPath = join(root, 'package.tar');
+    await exec('/usr/bin/tar', ['-cf', tarPath, '-C', src, 'bin']);
+    const bytes = makeRawZstdFrame(await readFile(tarPath));
+    const archive = join(root, 'package.tar.zst');
+    await writeFile(archive, bytes);
+    const sha = createHash('sha256').update(bytes).digest('hex');
+    if (typeof (await import('node:zlib')).createZstdDecompress === 'function') {
+      await assert.rejects(extractVerifiedZstdTarball(archive, sha, paths.installDir, null, { paths }), /runtime is in use/);
+      await stopOllama(endpoints[0], { paths });
+      await assert.rejects(extractVerifiedZstdTarball(archive, sha, paths.installDir, null, { paths }), /runtime is in use/);
+      assert.equal(await readFile(join(paths.installDir, 'marker'), 'utf8'), 'old runtime');
+      assert.equal((await probeOllama(endpoints[1])).running, true);
+      const otherStateFile = stateFileForEndpoint(paths, new URL(endpoints[1]).origin);
+      const replacementRecord = { ...JSON.parse(await readFile(otherStateFile, 'utf8')), startedAt: 'replacement owner' };
+      await writeFile(join(root, 'replacement.json'), JSON.stringify({ path: otherStateFile, record: replacementRecord }));
+      await stopOllama(endpoints[1], { paths });
+      assert.deepEqual(JSON.parse(await readFile(otherStateFile, 'utf8')), replacementRecord);
+      await rm(join(root, 'replacement.json'));
+
+      const swap = launch(`
+        const result = await extractVerifiedZstdTarball(${JSON.stringify(archive)}, ${JSON.stringify(sha)}, ${JSON.stringify(paths.installDir)}, null, {
+          paths: ${JSON.stringify(paths)},
+          onBeforeSwap: async () => {
+            process.send({ swapping: true });
+            await new Promise(resolve => process.once('message', resolve));
+          },
+        });
+        process.send({ result });
+      `);
+      assert.deepEqual(await swap.message(), { swapping: true });
+      const startAfterSwap = launch(`
+        const result = await startOllama(${JSON.stringify(endpoints[0])}, ${JSON.stringify({ ...startOptions, binOverride: process.execPath })});
+        process.send({ result });
+      `);
+      await delay(100);
+      swap.child.send('release');
+      assert.ok((await swap.message()).result.bin);
+      assert.equal((await startAfterSwap.message()).result.alreadyRunning, false);
+      await Promise.all([swap.closed, startAfterSwap.closed]);
+      assert.equal(await readFile(join(paths.installDir, 'bin', 'ollama'), 'utf8'), '#!/bin/sh\necho new runtime\n');
+      const systemState = JSON.parse(await readFile(sf, 'utf8'));
+      assert.equal(systemState.runtimeDir, undefined);
+      await extractVerifiedZstdTarball(archive, sha, paths.installDir, null, { paths });
+      assert.equal((await probeOllama(endpoints[0])).running, true);
+      await stopOllama(endpoints[0], { paths });
+
+      const slowScript = join(root, 'slow-server.mjs');
+      const slowPidFile = join(root, 'slow.pid');
+      await writeFile(slowScript, `
+        import { writeFileSync } from 'node:fs';
+        writeFileSync(${JSON.stringify(slowPidFile)}, String(process.pid));
+        setInterval(() => {}, 1000);
+      `);
+      const controller = new AbortController();
+      const abortTimer = setTimeout(() => controller.abort(new Error('abort fresh startup')), 150);
+      try {
+        await assert.rejects(startOllama(endpoints[0], {
+          paths, binOverride: process.execPath, serveArgs: [slowScript], matchArgv: slowScript,
+          signal: controller.signal,
+        }), error => error === controller.signal.reason || error.cause === controller.signal.reason);
+      } finally {
+        clearTimeout(abortTimer);
+      }
+      const slowPid = Number(await readFile(slowPidFile, 'utf8'));
+      const reapDeadline = Date.now() + 2000;
+      while (await readProcIdentity(slowPid) && Date.now() < reapDeadline) await delay(20);
+      assert.equal(await readProcIdentity(slowPid), null);
+      await assert.rejects(lstat(sf), { code: 'ENOENT' });
+
+      await copyFile(process.execPath, runtimeBin, constants.COPYFILE_FICLONE);
+      const external = spawn(runtimeBin, [script, 'serve'], {
+        env: { ...process.env, OLLAMA_HOST: new URL(endpoints[0]).host },
+        stdio: 'ignore',
+      });
+      const externalClosed = new Promise(resolveClose => external.once('close', resolveClose));
+      try {
+        const deadline = Date.now() + 3000;
+        while (!(await probeOllama(endpoints[0])).running && Date.now() < deadline) await delay(30);
+        assert.equal((await probeOllama(endpoints[0])).running, true);
+        await assert.rejects(startOllama(endpoints[0], {
+          ...startOptions, fetchFn: async () => ({ ok: false }),
+        }), /unrecorded Ollama process/);
+        const externalStatus = await startOllama(endpoints[0], startOptions);
+        assert.equal(externalStatus.alreadyRunning, true);
+        assert.equal(externalStatus.managed, false);
+        await assert.rejects(lstat(sf), { code: 'ENOENT' });
+        assert.equal((await stopOllama(endpoints[0], { paths })).external, true);
+        assert.equal((await probeOllama(endpoints[0])).running, true);
+      } finally {
+        external.kill('SIGKILL');
+        await externalClosed;
+      }
+    }
+  } finally {
+    for (const worker of workers) worker.child.kill('SIGKILL');
+    await Promise.all(workers.map(worker => worker.closed));
+    for (const endpoint of endpoints) await stopOllama(endpoint, { paths, stopTimeoutMs: 1000 }).catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 function makeRawZstdFrame(data) {
   const frameHeader = Buffer.alloc(9);
@@ -256,6 +571,99 @@ test('installOllama verifies SHA-256, decompresses native zstd tarballs, and rej
         /simulated backup failure/,
       );
       assert.equal(await readFile(join(existingInstallDir, 'sentinel'), 'utf8'), 'keep runtime');
+      let retainedBackup;
+      await assert.rejects(
+        extractVerifiedZstdTarball(badArchive, expectedSha, existingInstallDir, null, {
+          renameFn: async (from, to) => {
+            if (from === existingInstallDir) {
+              retainedBackup = to;
+              return rename(from, to);
+            }
+            if (from === retainedBackup) throw new Error('simulated restore failure');
+            if (to === existingInstallDir) throw new Error('simulated staging swap failure');
+            return rename(from, to);
+          },
+        }),
+        error => {
+          assert.ok(error instanceof AggregateError);
+          assert.ok(error.message.includes(retainedBackup));
+          assert.ok(error.errors.some(cause => /simulated restore failure/.test(cause.message)));
+          return true;
+        },
+      );
+      assert.equal(await readFile(join(retainedBackup, 'sentinel'), 'utf8'), 'keep runtime');
+      await assert.rejects(lstat(existingInstallDir), { code: 'ENOENT' });
+      await rename(retainedBackup, existingInstallDir);
+      const lockLoss = launchOllamaWorker(`
+        const { rename, readFile } = await import('node:fs/promises');
+        await extractVerifiedZstdTarball(${JSON.stringify(badArchive)}, ${JSON.stringify(expectedSha)}, ${JSON.stringify(existingInstallDir)}, null, {
+          renameFn: async (from, to) => {
+            await rename(from, to);
+            if (from === ${JSON.stringify(existingInstallDir)}) {
+              process.send({ backup: to });
+              const children = (await readFile('/proc/' + process.pid + '/task/' + process.pid + '/children', 'utf8')).trim().split(/\\s+/).map(Number);
+              if (children.length !== 1) throw new Error('Unexpected lock-holder count');
+              process.kill(children[0], 'SIGKILL');
+              await new Promise(resolve => setTimeout(resolve, 30));
+            }
+          },
+        });
+      `);
+      try {
+        const { backup } = await lockLoss.message();
+        assert.ok(backup);
+        const { error } = await lockLoss.message();
+        assert.match(error, /No rollback was attempted without the lock/);
+        assert.ok(error.includes(backup));
+        assert.equal(await readFile(join(backup, 'sentinel'), 'utf8'), 'keep runtime');
+        await assert.rejects(lstat(existingInstallDir), { code: 'ENOENT' });
+        assert.equal((await lockLoss.closed).code, 0);
+      } finally {
+        lockLoss.child.kill('SIGKILL');
+        await lockLoss.closed;
+      }
+      const abortRecoveryDir = join(root, 'abort-recovery-runtime');
+      await mkdir(abortRecoveryDir);
+      await writeFile(join(abortRecoveryDir, 'sentinel'), 'keep runtime');
+      const abortThenLockLoss = launchOllamaWorker(`
+        const { rename, rm, readFile } = await import('node:fs/promises');
+        const controller = new AbortController();
+        let backup;
+        await extractVerifiedZstdTarball(${JSON.stringify(badArchive)}, ${JSON.stringify(expectedSha)}, ${JSON.stringify(abortRecoveryDir)}, null, {
+          signal: controller.signal,
+          renameFn: async (from, to) => {
+            await rename(from, to);
+            if (from === ${JSON.stringify(abortRecoveryDir)}) {
+              backup = to;
+              process.send({ backup });
+            } else if (from === backup) {
+              process.send({ unsafeRestore: true });
+            } else if (to === ${JSON.stringify(abortRecoveryDir)}) {
+              controller.abort(new Error('caller aborted before lock loss'));
+            }
+          },
+          rmFn: async (path, options) => {
+            await rm(path, options);
+            const children = (await readFile('/proc/' + process.pid + '/task/' + process.pid + '/children', 'utf8')).trim().split(/\\s+/).map(Number);
+            if (children.length !== 1) throw new Error('Unexpected lock-holder count');
+            process.kill(children[0], 'SIGKILL');
+            await new Promise(resolve => setTimeout(resolve, 30));
+          },
+        });
+      `);
+      try {
+        const { backup } = await abortThenLockLoss.message();
+        assert.ok(backup);
+        const { error } = await abortThenLockLoss.message();
+        assert.match(error, /lock was lost during rollback; recovery stopped/);
+        assert.ok(error.includes(backup));
+        assert.equal(await readFile(join(backup, 'sentinel'), 'utf8'), 'keep runtime');
+        await assert.rejects(lstat(abortRecoveryDir), { code: 'ENOENT' });
+        assert.equal((await abortThenLockLoss.closed).code, 0);
+      } finally {
+        abortThenLockLoss.child.kill('SIGKILL');
+        await abortThenLockLoss.closed;
+      }
     }
 
     // Rejects unexpected download origin, path traversal, and disallowed redirect hops.
@@ -388,6 +796,29 @@ test('startOllama, ollamaStatus, and stopOllama manage a real loopback process w
         return true;
       },
     );
+
+    let unverifiedSignals = 0;
+    await assert.rejects(startOllama(baseUrl, {
+      paths,
+      binOverride: process.execPath,
+      spawnFn: () => {
+        const child = new EventEmitter();
+        child.pid = 2147483647;
+        child.unref = () => {};
+        child.kill = () => {
+          unverifiedSignals++;
+          setImmediate(() => child.emit('close', 0));
+          return true;
+        };
+        return child;
+      },
+    }), error => {
+      assert.ok(error instanceof AggregateError);
+      assert.match(error.message, /could not be safely terminated/);
+      assert.ok(error.errors.some(cause => /no signal was sent/.test(cause.message)));
+      return true;
+    });
+    assert.equal(unverifiedSignals, 0);
 
     // Spawn error (ENOENT) rejects cleanly instead of crashing the process.
     await assert.rejects(

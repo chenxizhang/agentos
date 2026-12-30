@@ -113,7 +113,7 @@ test('main.js keeps Ollama hints and session tracking scoped to the active conve
   assert.match(source, /ephemeral === true/);
   assert.match(source, /if \(sessionHasTurns\) await rememberActiveSession\(activeSession, epoch, prefs\.provider\)/);
   assert.doesNotMatch(source, /if \(sessionHasTurns\) await rememberSession\(session, prefs\.provider\)/);
-  assert.match(source, /runningTurn = true;\s*const activeSession = session;\s*const epoch = sessionEpoch;\s*try \{\s*screen\.lastUsed = await turn\(activeSession,/);
+  assert.match(source, /runningTurn = true;\s*const activeSession = session;\s*const epoch = sessionEpoch;\s*const turnRevision = sessionConversationRevision;\s*try \{\s*screen\.lastUsed = await turn\(activeSession,/);
 });
 
 test('main.js history reconciliation preserves known state on failure and excludes ephemeral events', async () => {
@@ -185,6 +185,73 @@ test('main.js ignores an empty history snapshot superseded by a persisted event'
     this.run = run;
   `, context);
   assert.equal(await context.run(), true);
+});
+
+test('main.js successful known turns skip history while unknown and failed turns reconcile', async () => {
+  const source = await readFile(join(process.cwd(), 'tui', 'main.js'), 'utf8');
+  const start = source.indexOf('  runningTurn = true;');
+  const end = source.indexOf('  if (!signal.aborted)', start);
+  assert.ok(start >= 0 && end > start);
+  for (const scenario of [
+    { known: true, fail: false, reads: 0, writes: 1 },
+    { known: false, fail: false, reads: 1, writes: 1 },
+    { known: true, fail: true, reads: 1, writes: 1 },
+    { known: false, fail: true, reads: 1, writes: 1 },
+  ]) {
+    let reads = 0, writes = 0;
+    const failure = new Error('Turn failed');
+    const context = vm.createContext({
+      screen: {}, prompt: 'hi', ui: {}, prefs: { provider: { mode: 'local' } },
+      known: scenario.known,
+      turn: async () => { if (scenario.fail) throw failure; return 'model'; },
+      reconcileConversationState: async () => { reads += 1; return true; },
+      rememberActiveSession: async () => { writes += 1; },
+    });
+    vm.runInContext(`
+      let session = {}, sessionEpoch = 1, sessionHasTurns = known;
+      let runningTurn, sessionConversationRevision = 0;
+      async function run() { ${source.slice(start, end)} }
+      this.run = run;
+    `, context);
+    if (scenario.fail) await assert.rejects(context.run(), error => error === failure);
+    else await context.run();
+    assert.equal(reads, scenario.reads);
+    assert.equal(writes, scenario.writes);
+  }
+});
+
+test('main.js failed turns preserve events received before an empty history reconciliation', async () => {
+  const source = await readFile(join(process.cwd(), 'tui', 'main.js'), 'utf8');
+  const start = source.indexOf('  runningTurn = true;');
+  const end = source.indexOf('  if (!signal.aborted)', start);
+  assert.ok(start >= 0 && end > start);
+  for (const persisted of [false, true]) {
+    let reads = 0;
+    const failure = new Error('Turn failed');
+    const context = vm.createContext({
+      screen: {}, prompt: 'hi', ui: {}, prefs: { provider: {} },
+      persisted, failure,
+      reconcileConversationState: async () => { reads += 1; return false; },
+      rememberActiveSession: async () => { throw new Error('Unexpected remember write'); },
+    });
+    vm.runInContext(`
+      let session = {}, sessionEpoch = 1, sessionHasTurns = false;
+      let runningTurn, sessionConversationRevision = 0;
+      async function turn() {
+        if (persisted) {
+          sessionHasTurns = true;
+          sessionConversationRevision += 1;
+        }
+        throw failure;
+      }
+      async function run() { ${source.slice(start, end)} }
+      this.run = run;
+      this.hasTurns = () => sessionHasTurns;
+    `, context);
+    await assert.rejects(context.run(), error => error === failure);
+    assert.equal(reads, 1);
+    assert.equal(context.hasTurns(), persisted);
+  }
 });
 
 test('main.js resume retains a persisted event arriving after an empty timeline snapshot', async () => {

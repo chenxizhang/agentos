@@ -980,20 +980,26 @@ async function handle(input, signal) {
   runningTurn = true;
   const activeSession = session;
   const epoch = sessionEpoch;
+  const turnRevision = sessionConversationRevision;
   try {
     screen.lastUsed = await turn(activeSession, prompt, ui);
-    const revision = sessionConversationRevision;
-    const turns = await reconcileConversationState(activeSession);
-    if (session === activeSession && sessionEpoch === epoch && turns !== undefined
-      && (turns || sessionConversationRevision === revision)) {
-      sessionHasTurns = turns;
-      if (turns) await rememberActiveSession(activeSession, epoch, prefs.provider);
+    if (session === activeSession && sessionEpoch === epoch) {
+      if (sessionHasTurns) {
+        await rememberActiveSession(activeSession, epoch, prefs.provider);
+      } else {
+        const revision = sessionConversationRevision;
+        const turns = await reconcileConversationState(activeSession);
+        if (session === activeSession && sessionEpoch === epoch && turns !== undefined
+          && (turns || sessionConversationRevision === revision)) {
+          sessionHasTurns = turns;
+          if (turns) await rememberActiveSession(activeSession, epoch, prefs.provider);
+        }
+      }
     }
   } catch (error) {
-    const revision = sessionConversationRevision;
     const turns = await reconcileConversationState(activeSession);
     if (session === activeSession && sessionEpoch === epoch && turns !== undefined
-      && (turns || sessionConversationRevision === revision)) {
+      && (turns || sessionConversationRevision === turnRevision)) {
       sessionHasTurns = turns;
       if (turns) await rememberActiveSession(activeSession, epoch, prefs.provider);
     }

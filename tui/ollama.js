@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, createWriteStream } from 'node:fs';
-import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
@@ -43,6 +43,98 @@ export function stateFileForEndpoint(paths, origin) {
   const dir = paths.stateDir ?? join(paths.baseDir ?? dirname(paths.installDir), 'state');
   const hash = createHash('sha256').update(String(origin || 'default')).digest('hex').slice(0, 16);
   return join(dir, `server-${hash}.json`);
+}
+
+async function withRuntimeLock(paths, opts, action) {
+  opts.signal?.throwIfAborted();
+  const parent = dirname(resolve(paths.installDir));
+  await mkdir(parent, { recursive: true, mode: 0o700 });
+  if (await realpath(parent) !== parent) {
+    throw new Error('Ollama runtime lock directory must not contain symlinks.');
+  }
+  try {
+    await access('/usr/bin/flock', constants.X_OK);
+    await access('/usr/bin/cat', constants.X_OK);
+  } catch {
+    throw new Error('Ollama lifecycle management requires /usr/bin/flock (util-linux) and /usr/bin/cat (coreutils). Restore these system tools before retrying.');
+  }
+  const key = createHash('sha256').update(resolve(paths.installDir)).digest('hex').slice(0, 16);
+  const lockFile = join(parent, `.runtime-${key}.lock`);
+  const handle = await open(lockFile, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+  let keeper;
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.nlink !== 1) throw new Error('Ollama runtime lock must be a regular file with one link.');
+    await handle.chmod(0o600);
+    // --no-fork leaves just flock, then cat, holding the descriptor. The
+    // parent's pipe closing (including on crash) makes cat exit and unlock.
+    // Never unlink this file: all contenders must lock the same inode.
+    keeper = spawn('/usr/bin/flock', ['--exclusive', '--no-fork', '/proc/self/fd/3', '/usr/bin/cat'], {
+      stdio: ['pipe', 'pipe', 'pipe', handle.fd],
+    });
+  } finally {
+    await handle.close();
+  }
+
+  const lost = new AbortController();
+  const signal = opts.signal ? AbortSignal.any([opts.signal, lost.signal]) : lost.signal;
+  let released = false;
+  let acquired = false;
+  let stderr = '';
+  keeper.stderr.on('data', chunk => { stderr = (stderr + chunk.toString()).slice(-2048); });
+  keeper.stdin.on('error', () => {});
+  const closed = new Promise(resolveClose => {
+    keeper.once('error', error => lost.abort(error));
+    keeper.once('close', code => {
+      if (!released) {
+        const error = new Error(`Ollama runtime lock exited (${code}): ${clean(stderr).trim()}`);
+        error.code = 'OLLAMA_LOCK_LOST';
+        lost.abort(error);
+      }
+      resolveClose();
+    });
+  });
+  const cancel = () => {
+    if (acquired) return;
+    keeper.stdin.destroy();
+    keeper.kill('SIGTERM');
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  const timeout = setTimeout(() => lost.abort(new Error('Timed out acquiring the Ollama runtime lock.')), opts.lockTimeoutMs ?? 30000);
+  try {
+    signal.throwIfAborted();
+    const token = `${randomUUID()}\n`;
+    await new Promise((resolveReady, rejectReady) => {
+      let received = '';
+      const onAbort = () => { cleanup(); rejectReady(signal.reason); };
+      const onData = chunk => {
+        received += chunk.toString();
+        if (received === token) { cleanup(); resolveReady(); }
+      };
+      const cleanup = () => {
+        keeper.stdout.off('data', onData);
+        signal.removeEventListener('abort', onAbort);
+      };
+      keeper.stdout.on('data', onData);
+      signal.addEventListener('abort', onAbort, { once: true });
+      keeper.stdin.write(token);
+      if (signal.aborted) onAbort();
+    });
+    acquired = true;
+    clearTimeout(timeout);
+    signal.throwIfAborted();
+    const result = await action({ ...opts, signal, isLockLost: () => lost.signal.aborted });
+    signal.throwIfAborted();
+    return result;
+  } finally {
+    clearTimeout(timeout);
+    released = true;
+    signal.removeEventListener('abort', cancel);
+    keeper.stdin.end();
+    // Also release a contender which has not acquired the lock yet.
+    keeper.kill('SIGTERM');
+    await closed;
+  }
 }
 
 export function parseOllamaModel(model) {
@@ -336,6 +428,12 @@ async function writeManagedState(stateFile, record) {
   await rename(temp, stateFile);
 }
 
+async function removeOwnedState(stateFile, record, isLockLost) {
+  const current = await readManagedState(stateFile);
+  if (isLockLost()) throw new Error(`Ollama runtime lock was lost; retained PID record ${stateFile}.`);
+  if (JSON.stringify(current) === JSON.stringify(record)) await rm(stateFile, { force: true });
+}
+
 function matchesManagedOllama(identity, record) {
   if (!identity || !record) return false;
   if (identity.startTime !== record.startTime) return false;
@@ -348,16 +446,17 @@ function matchesManagedOllama(identity, record) {
 export async function isManagedOllamaRunning(stateFile, expectedOrigin) {
   const record = await readManagedState(stateFile);
   if (!record) return null;
-  if (expectedOrigin && record.origin && record.origin !== expectedOrigin) return null;
+  if (expectedOrigin && record.origin !== expectedOrigin) return null;
   const identity = await readProcIdentity(record.pid);
   if (!matchesManagedOllama(identity, record)) return null;
   return record;
 }
 
 async function terminateVerifiedProcess(pid, record, opts = {}) {
-  const { stopTimeoutMs = 5000, signal } = opts;
+  const { stopTimeoutMs = 5000, signal, isLockLost = () => false } = opts;
   const first = await readProcIdentity(pid);
   if (!matchesManagedOllama(first, record)) return false;
+  if (isLockLost()) throw new Error(`Ollama runtime lock was lost; no signal sent to PID ${pid}.`);
   try {
     process.kill(pid, 'SIGTERM');
   } catch (error) {
@@ -373,15 +472,84 @@ async function terminateVerifiedProcess(pid, record, opts = {}) {
   }
   const remaining = await readProcIdentity(pid);
   if (matchesManagedOllama(remaining, record)) {
+    if (isLockLost()) throw new Error(`Ollama runtime lock was lost; no further signal sent to PID ${pid}.`);
     try {
       process.kill(pid, 'SIGKILL');
     } catch (error) {
       if (error.code !== 'ESRCH') throw error;
     }
   }
-  return true;
+  const killDeadline = Date.now() + 2000;
+  while (Date.now() < killDeadline) {
+    if (!matchesManagedOllama(await readProcIdentity(pid), record)) return true;
+    await wait(50);
+  }
+  throw new Error(`Could not confirm Ollama process ${pid} exited; retained its PID record.`);
 }
 
+async function assertRuntimeUnused(paths) {
+  const runtime = resolve(paths.installDir);
+  const stateDir = paths.stateDir ?? join(paths.baseDir ?? dirname(runtime), 'state');
+  let names;
+  try {
+    names = await readdir(stateDir);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    names = [];
+  }
+  const stateFiles = new Set(names.filter(name => /^server-.*\.json$/.test(name)).map(name => join(stateDir, name)));
+  if (paths.stateFile) stateFiles.add(paths.stateFile);
+  for (const file of stateFiles) {
+    const record = await readManagedState(file);
+    if (
+      record
+      && (record.runtimeDir === runtime || (record.bin && isPathWithin(runtime, record.bin)))
+      && matchesManagedOllama(await readProcIdentity(record.pid), record)
+    ) throw new Error(`Ollama runtime is in use at ${record.origin || `PID ${record.pid}`}; stop its managed server before installing.`);
+  }
+  // Also catch real Ollama processes whose owner crashed before writing a
+  // record, or whose record resides in another explicitly configured directory.
+  for (const name of await readdir('/proc')) {
+    if (!/^\d+$/.test(name)) continue;
+    let exe;
+    try {
+      exe = await readlink(`/proc/${name}/exe`);
+    } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ESRCH') continue;
+      if (error.code === 'EACCES' || error.code === 'EPERM') {
+        const comm = await readFile(`/proc/${name}/comm`, 'utf8').catch(() => '');
+        if (!/^ollama(?:\n|_|$)/.test(comm)) continue;
+        throw new Error(`Cannot verify whether Ollama PID ${name} uses this runtime; stop it before installing.`);
+      }
+      throw error;
+    }
+    if (isPathWithin(runtime, exe.replace(/ \(deleted\)$/, ''))) {
+      throw new Error(`Ollama runtime is in use by PID ${name}; stop it before installing.`);
+    }
+  }
+}
+
+async function findUnrecordedRuntimeServer(paths, endpoint) {
+  const runtime = resolve(paths.installDir);
+  for (const name of await readdir('/proc')) {
+    if (!/^\d+$/.test(name)) continue;
+    const identity = await readProcIdentity(Number(name));
+    if (!identity?.exe || !isPathWithin(runtime, identity.exe) || !identity.argv.includes('serve')) continue;
+    const environ = await readFile(`/proc/${name}/environ`).catch(() => null);
+    if (!environ?.toString().split('\0').includes(`OLLAMA_HOST=${endpoint.host}`)) continue;
+    const record = {
+      pid: identity.pid,
+      startTime: identity.startTime,
+      bin: identity.exe,
+      host: endpoint.host,
+      origin: endpoint.origin,
+      runtimeDir: runtime,
+      startedAt: new Date().toISOString(),
+    };
+    if (matchesManagedOllama(await readProcIdentity(record.pid), record)) return record;
+  }
+  return null;
+}
 async function openProtectedLog(logFile) {
   await mkdir(dirname(logFile), { recursive: true, mode: 0o700 });
   const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW;
@@ -426,7 +594,8 @@ async function requireNativeZstd() {
 }
 
 export async function extractVerifiedZstdTarball(archivePath, expectedSha, installDir, binLink, opts = {}) {
-  const { signal, onStatus, onBeforeSwap, renameFn = rename } = opts;
+  const paths = { ...(opts.paths ?? {}), installDir };
+  const { signal, onStatus, onBeforeSwap, renameFn = rename, rmFn = rm } = opts;
   // Open archive once with O_NOFOLLOW and reuse the same fd for both hashing
   // and extraction so the verified bytes cannot be swapped between steps.
   const archiveHandle = await open(archivePath, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -482,50 +651,114 @@ export async function extractVerifiedZstdTarball(archivePath, expectedSha, insta
       }
       await chmod(stagedBin, 0o755);
 
-      // Only stop a running managed server after archive verification & staging succeed.
-      if (onBeforeSwap) await onBeforeSwap();
+      return await withRuntimeLock(paths, opts, async ({ signal, isLockLost }) => {
+        // Callbacks and runtime-use checks run under the same lock as starts.
+        if (onBeforeSwap) await onBeforeSwap();
+        signal.throwIfAborted();
+        await assertRuntimeUnused(paths);
+        signal.throwIfAborted();
 
-      const backupDir = join(parent, `.ollama.backup-${randomUUID()}`);
-      let hadExisting = false;
-      try {
-        await lstat(installDir);
-        hadExisting = true;
-      } catch (error) {
-        if (error.code !== 'ENOENT') throw error;
-      }
-      if (hadExisting) await renameFn(installDir, backupDir);
-      let stageInstalled = false;
-      let createdLink = false;
-      try {
-        await renameFn(stageDir, installDir);
-        stageInstalled = true;
-        const installedBin = join(installDir, 'bin', 'ollama');
-        if (binLink) {
-          await mkdir(dirname(binLink), { recursive: true, mode: 0o700 });
-          try {
-            await lstat(binLink);
-          } catch (error) {
-            if (error.code !== 'ENOENT') throw error;
+        const backupDir = join(parent, `.ollama.backup-${randomUUID()}`);
+        let hadExisting = false;
+        try {
+          await lstat(installDir);
+          hadExisting = true;
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+        }
+        signal.throwIfAborted();
+        if (hadExisting) await renameFn(installDir, backupDir);
+        let stageInstalled = false;
+        let createdLink = false;
+        try {
+          signal.throwIfAborted();
+          await renameFn(stageDir, installDir);
+          stageInstalled = true;
+          signal.throwIfAborted();
+          const installedBin = join(installDir, 'bin', 'ollama');
+          if (binLink) {
+            await mkdir(dirname(binLink), { recursive: true, mode: 0o700 });
             try {
-              await symlink(installedBin, binLink);
-              createdLink = true;
-            } catch (linkErr) {
-              if (linkErr.code !== 'EEXIST') throw linkErr;
+              await lstat(binLink);
+            } catch (error) {
+              if (error.code !== 'ENOENT') throw error;
+              try {
+                await symlink(installedBin, binLink);
+                createdLink = true;
+              } catch (linkErr) {
+                if (linkErr.code !== 'EEXIST') throw linkErr;
+              }
             }
           }
+          signal.throwIfAborted();
+          if (hadExisting) {
+            try {
+              await rm(backupDir, { recursive: true, force: true });
+            } catch (cause) {
+              const error = new Error(`Ollama installed at ${installDir}, but backup cleanup failed. Retained backup: ${backupDir}.`, { cause });
+              error.code = 'OLLAMA_BACKUP_CLEANUP_FAILED';
+              throw error;
+            }
+          }
+          return { bin: installedBin, sha256: actualSha };
+        } catch (swapError) {
+          if (swapError.code === 'OLLAMA_BACKUP_CLEANUP_FAILED') throw swapError;
+          if (isLockLost()) {
+            throw new Error(
+              `Ollama runtime lock was lost during installation. Runtime ${installDir} may be missing or partially swapped. ${hadExisting ? `Backup may be retained at ${backupDir}.` : 'No previous-runtime backup was created.'} No rollback was attempted without the lock; inspect these paths before retrying.`,
+              { cause: swapError },
+            );
+          }
+          const recoveryErrors = [];
+          const requireRecoveryLock = () => {
+            if (isLockLost()) {
+              throw new Error(
+                `Ollama runtime lock was lost during rollback; recovery stopped. Runtime: ${installDir}. Backup may remain at ${backupDir}. Inspect these paths before retrying.`,
+                { cause: swapError },
+              );
+            }
+          };
+          if (createdLink && (await readlink(binLink).catch(() => null)) === join(installDir, 'bin', 'ollama')) {
+            requireRecoveryLock();
+            try {
+              await rm(binLink, { force: true });
+            } catch (error) {
+              recoveryErrors.push(error);
+            }
+          }
+          let runtimeRemoved = !stageInstalled;
+          if (stageInstalled) {
+            requireRecoveryLock();
+            try {
+              await rmFn(installDir, { recursive: true, force: true });
+              runtimeRemoved = true;
+            } catch (error) {
+              recoveryErrors.push(error);
+            }
+          }
+          if (hadExisting && runtimeRemoved) {
+            requireRecoveryLock();
+            try {
+              await renameFn(backupDir, installDir);
+            } catch (error) {
+              recoveryErrors.push(error);
+            }
+          }
+          if (recoveryErrors.length) {
+            throw new AggregateError(
+              [swapError, ...recoveryErrors],
+              `Ollama installation failed and rollback or cleanup also failed. Runtime: ${installDir}. ${hadExisting ? `Previous-runtime backup may remain at ${backupDir}.` : 'No previous-runtime backup was created.'} Inspect these paths before retrying.`,
+            );
+          }
+          throw swapError;
         }
-        if (hadExisting) await rm(backupDir, { recursive: true, force: true }).catch(() => {});
-        return { bin: installedBin, sha256: actualSha };
-      } catch (swapError) {
-        if (createdLink && (await readlink(binLink).catch(() => null)) === join(installDir, 'bin', 'ollama')) {
-          await rm(binLink, { force: true }).catch(() => {});
-        }
-        if (stageInstalled) await rm(installDir, { recursive: true, force: true }).catch(() => {});
-        if (hadExisting) await renameFn(backupDir, installDir).catch(() => {});
-        throw swapError;
-      }
+      });
     } catch (error) {
-      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+      try {
+        await rm(stageDir, { recursive: true, force: true });
+      } catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], `${error.message} Staging cleanup also failed; retained staging path: ${stageDir}.`);
+      }
       throw error;
     }
   } finally {
@@ -607,17 +840,9 @@ export async function installOllama(opts = {}) {
 
     onStatus?.(`Verifying SHA-256 for Ollama ${tag}`);
     const installed = await extractVerifiedZstdTarball(archivePath, expectedSha, paths.installDir, paths.binLink, {
+      paths,
       signal,
       onStatus,
-      onBeforeSwap: async () => {
-        if (isLoopbackOllamaUrl(baseUrl)) {
-          const endpoint = ollamaEndpointInfo(baseUrl);
-          const sf = stateFileForEndpoint(paths, endpoint.origin);
-          if (await isManagedOllamaRunning(sf, endpoint.origin)) {
-            await stopOllama(baseUrl, { paths, signal }).catch(() => {});
-          }
-        }
-      },
     });
     return { tag, ...installed };
   } finally {
@@ -626,6 +851,12 @@ export async function installOllama(opts = {}) {
 }
 
 export async function startOllama(baseUrl = 'http://127.0.0.1:11434/v1', opts = {}) {
+  ollamaEndpointInfo(baseUrl);
+  const paths = opts.paths ?? defaultOllamaPaths();
+  return withRuntimeLock(paths, opts, lockedOpts => startOllamaLocked(baseUrl, { ...lockedOpts, paths }));
+}
+
+async function startOllamaLocked(baseUrl, opts) {
   const {
     paths = defaultOllamaPaths(),
     fetchFn = globalThis.fetch,
@@ -638,10 +869,28 @@ export async function startOllama(baseUrl = 'http://127.0.0.1:11434/v1', opts = 
   } = opts;
   const endpoint = ollamaEndpointInfo(baseUrl);
   const stateFile = stateFileForEndpoint(paths, endpoint.origin);
+  signal?.throwIfAborted();
+  let live = await isManagedOllamaRunning(stateFile, endpoint.origin);
+  let unrecorded = null;
+  if (!live) {
+    unrecorded = await findUnrecordedRuntimeServer(paths, endpoint);
+  }
   const existing = await probeOllama(endpoint.baseUrl, { fetchFn, signal });
+  signal?.throwIfAborted();
+  if (live && await isManagedOllamaRunning(stateFile, endpoint.origin)) {
+    if (!existing.running) {
+      throw new Error(`Managed Ollama process ${live.pid} is still running but is not responding; no duplicate server was started. Its PID record was retained.`);
+    }
+    return {
+      alreadyRunning: true, managed: true, pid: live.pid, endpoint, models: existing.models,
+    };
+  }
   if (existing.running) {
     const managed = await isManagedOllamaRunning(stateFile, endpoint.origin);
     return { alreadyRunning: true, managed: Boolean(managed), endpoint, models: existing.models };
+  }
+  if (unrecorded) {
+    throw new Error('An unrecorded Ollama process already uses this endpoint; stop it from the environment that launched it. AgentOS did not adopt its PID.');
   }
 
   const bin = binOverride ?? await findOllamaBinary({ paths });
@@ -655,6 +904,7 @@ export async function startOllama(baseUrl = 'http://127.0.0.1:11434/v1', opts = 
   let spawnError = null;
   let exitedCode = null;
   try {
+    signal?.throwIfAborted();
     child = spawnFn(bin, serveArgs, {
       detached: true,
       stdio: ['ignore', logHandle.fd, logHandle.fd],
@@ -668,15 +918,18 @@ export async function startOllama(baseUrl = 'http://127.0.0.1:11434/v1', opts = 
   }
 
   let record = null;
+  let recorded = false;
   const cleanupFailedStart = async () => {
     if (child?.pid && exitedCode === null && !spawnError) {
       if (record) {
-        await terminateVerifiedProcess(child.pid, record, { stopTimeoutMs: 2000 }).catch(() => {});
+        await terminateVerifiedProcess(child.pid, record, { stopTimeoutMs: 2000, isLockLost: opts.isLockLost });
       } else {
-        try { process.kill(child.pid, 'SIGTERM'); } catch {}
+        throw new Error(`Could not verify child process ${child.pid}; no signal was sent because its identity could not be established. It may still be running; inspect it from the launching environment.`);
       }
     }
-    await rm(stateFile, { force: true }).catch(() => {});
+    if (recorded && !matchesManagedOllama(await readProcIdentity(record.pid), record)) {
+      await removeOwnedState(stateFile, record, opts.isLockLost);
+    }
   };
 
   try {
@@ -698,10 +951,12 @@ export async function startOllama(baseUrl = 'http://127.0.0.1:11434/v1', opts = 
       bin: identity.exe || bin,
       host: endpoint.host,
       origin: endpoint.origin,
+      ...(isPathWithin(resolve(paths.installDir), identity.exe || bin) ? { runtimeDir: resolve(paths.installDir) } : {}),
       ...(matchArgv ? { matchArgv } : {}),
       startedAt: new Date().toISOString(),
     };
     await writeManagedState(stateFile, record);
+    recorded = true;
 
     const deadline = Date.now() + startupTimeoutMs;
     while (Date.now() < deadline) {
@@ -712,7 +967,11 @@ export async function startOllama(baseUrl = 'http://127.0.0.1:11434/v1', opts = 
         throw new Error(`Ollama server exited immediately (code ${exitedCode}).${tail ? `\n${tail}` : ''}`);
       }
       const check = await probeOllama(endpoint.baseUrl, { fetchFn, timeoutMs: 1000, signal });
+      signal?.throwIfAborted();
       if (check.running) {
+        if (!matchesManagedOllama(await readProcIdentity(child.pid), record)) {
+          throw new Error('Started Ollama process exited before readiness was confirmed.');
+        }
         return { alreadyRunning: false, managed: true, pid: child.pid, endpoint, models: check.models };
       }
       await wait(250, undefined, { signal });
@@ -720,17 +979,34 @@ export async function startOllama(baseUrl = 'http://127.0.0.1:11434/v1', opts = 
     const tail = await readLogTail(paths.logFile);
     throw new Error(`Timed out waiting for Ollama at ${endpoint.origin}.${tail ? `\n${tail}` : ''}`);
   } catch (error) {
-    await cleanupFailedStart();
+    if (opts.isLockLost()) throw error;
+    try {
+      await cleanupFailedStart();
+    } catch (cleanupError) {
+      throw new AggregateError(
+        [error, cleanupError],
+        recorded
+          ? 'Ollama startup failed and cleanup could not confirm termination; retained its PID record.'
+          : `Ollama startup failed and child process ${child?.pid} could not be safely terminated; no unverified signal was sent and existing PID records were left untouched. Inspect the child from the launching environment.`,
+      );
+    }
     throw error;
   }
 }
 
 export async function stopOllama(baseUrl = 'http://127.0.0.1:11434/v1', opts = {}) {
+  ollamaEndpointInfo(baseUrl);
+  const paths = opts.paths ?? defaultOllamaPaths();
+  return withRuntimeLock(paths, opts, lockedOpts => stopOllamaLocked(baseUrl, { ...lockedOpts, paths }));
+}
+
+async function stopOllamaLocked(baseUrl, opts) {
   const { paths = defaultOllamaPaths(), fetchFn = globalThis.fetch, signal, stopTimeoutMs = 5000 } = opts;
   const endpoint = ollamaEndpointInfo(baseUrl);
+  signal?.throwIfAborted();
   const stateFile = stateFileForEndpoint(paths, endpoint.origin);
   const record = await readManagedState(stateFile);
-  if (!record || (record.origin && record.origin !== endpoint.origin)) {
+  if (!record || record.origin !== endpoint.origin) {
     const check = await probeOllama(endpoint.baseUrl, { fetchFn, signal });
     if (check.running) {
       return { stopped: false, external: true, message: `Ollama at ${check.origin} was not started by AgentOS; stop it from the environment that launched it.` };
@@ -738,8 +1014,9 @@ export async function stopOllama(baseUrl = 'http://127.0.0.1:11434/v1', opts = {
     return { stopped: false, external: false, message: 'Local Ollama server is not running.' };
   }
 
-  const terminated = await terminateVerifiedProcess(record.pid, record, { stopTimeoutMs, signal });
-  await rm(stateFile, { force: true }).catch(() => {});
+  const terminated = await terminateVerifiedProcess(record.pid, record, { stopTimeoutMs, signal, isLockLost: opts.isLockLost });
+  if (opts.isLockLost()) throw new Error(`Ollama runtime lock was lost while stopping PID ${record.pid}; its PID record was retained.`);
+  await removeOwnedState(stateFile, record, opts.isLockLost);
   if (!terminated) {
     return { stopped: false, external: false, message: 'Local Ollama server is not running (cleared stale PID record).' };
   }
