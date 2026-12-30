@@ -4,10 +4,14 @@ import test from "node:test";
 import vm from "node:vm";
 
 const workflow = readFileSync(new URL("../.github/workflows/copilot-review-gate.yml", import.meta.url), "utf8");
+const discoverScript = workflow.split("node - <<'DISCOVER_EOF'\n")[1].split("\n          DISCOVER_EOF")[0]
+  .split("\n").map((line) => line.slice(10)).join("\n");
+const discoverDefinitions = discoverScript.slice(0, discoverScript.lastIndexOf("discoverHeads().then"));
 const script = workflow.split("node - <<'EOF'\n")[1].split("\n          EOF")[0]
   .split("\n").map((line) => line.slice(10)).join("\n");
 const definitions = script.slice(0, script.lastIndexOf("main().catch"));
 const headSha = "a".repeat(40);
+const secondHeadSha = "b".repeat(40);
 
 function reviewerCheck(id, status = "completed", conclusion = "success") {
   return {
@@ -17,9 +21,37 @@ function reviewerCheck(id, status = "completed", conclusion = "success") {
   };
 }
 
+function makeHeaders(rateLimitHeaders) {
+  if (!rateLimitHeaders) return undefined;
+  const entries = new Map(Object.entries(rateLimitHeaders).map(([k, v]) => [k.toLowerCase(), String(v)]));
+  return { get: (name) => entries.get(name.toLowerCase()) ?? null };
+}
+
+function discoverHarness({ pulls = [], targetSha = "", isSchedule = "", rateLimitHeaders = null, nowMs = 1_700_000_000_000 } = {}) {
+  class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [nowMs])); }
+    static now() { return nowMs; }
+  }
+  const context = vm.createContext({
+    URL, Set, Date: FakeDate,
+    require() { return { appendFileSync() {} }; },
+    console: { log() {}, error() {} },
+    process: { env: { OWNER: "chenxizhang", REPO: "agentos", TARGET_SHA: targetSha, IS_SCHEDULE: isSchedule }, exit(code) { throw new Error(`exit ${code}`); } },
+    async fetch(url) {
+      const parsed = new URL(url);
+      if (parsed.pathname.endsWith("/pulls")) {
+        return { ok: true, status: 200, headers: makeHeaders(rateLimitHeaders), async json() { return pulls; } };
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    },
+  });
+  vm.runInContext(discoverDefinitions, context);
+  return () => vm.runInContext("discoverHeads()", context);
+}
+
 function harness({ pulls, pullsSequence = null, checks = [reviewerCheck(1)], checkSequence = null, gateChecks = [], missingReviews = [], unresolved = [],
   untrusted = [], notFound = [], targetSha = "", pollPending = "", pollTimeoutMs = "", provenance = {}, allowSleep = false, apiError = false,
-  advanceOnReviewerFetch = 0 } = {}) {
+  advanceOnReviewerFetch = 0, rateLimitHeaders = null, rateLimitSequence = null } = {}) {
   const updates = [];
   const sleepDelays = [];
   let creates = 0;
@@ -27,13 +59,14 @@ function harness({ pulls, pullsSequence = null, checks = [reviewerCheck(1)], che
   let checkFetches = 0;
   let workflowFetches = 0;
   let pullFetches = 0;
+  let restRequests = 0;
   let fakeNow = 1_700_000_000_000;
   class FakeDate extends Date {
     constructor(...args) { super(...(args.length ? args : [fakeNow])); }
     static now() { return fakeNow; }
   }
   const context = vm.createContext({
-    URL, Map, Date: FakeDate,
+    URL, Map, Set, Date: FakeDate,
     console: { log() {}, error() {} },
     process: { env: { OWNER: "chenxizhang", REPO: "agentos", TARGET_SHA: targetSha, POLL_PENDING: pollPending, POLL_TIMEOUT_MS: pollTimeoutMs },
       exit(code) { throw new Error(`exit ${code}`); } },
@@ -47,11 +80,17 @@ function harness({ pulls, pullsSequence = null, checks = [reviewerCheck(1)], che
     async fetch(url, options = {}) {
       const parsed = new URL(url);
       const path = parsed.pathname;
+      const isGraphql = path.endsWith("/graphql");
+      const currentRateLimit = !isGraphql && rateLimitSequence
+        ? rateLimitSequence[Math.min(restRequests, rateLimitSequence.length - 1)]
+        : rateLimitHeaders;
+      if (!isGraphql) restRequests++;
+      const headers = !isGraphql ? makeHeaders(currentRateLimit) : undefined;
       if (apiError && path.includes("/commits/")) {
-        return { ok: false, status: 500, async text() { return "Internal Server Error"; } };
+        return { ok: false, status: 500, headers, async text() { return "Internal Server Error"; } };
       }
       let body;
-      if (path.endsWith("/graphql")) {
+      if (isGraphql) {
         const number = JSON.parse(options.body).variables.number;
         body = { data: { repository: { pullRequest: { reviewThreads: {
           nodes: [{ isResolved: !unresolved.includes(number) }],
@@ -72,7 +111,7 @@ function harness({ pulls, pullsSequence = null, checks = [reviewerCheck(1)], che
         workflowFetches++;
         const id = Number(path.split("/").at(-1));
         if (notFound.includes(id)) {
-          return { ok: false, status: 404, async text() { return "Not Found"; } };
+          return { ok: false, status: 404, headers, async text() { return "Not Found"; } };
         }
         body = {
           event: untrusted.includes(id) ? "pull_request" : "dynamic",
@@ -96,16 +135,66 @@ function harness({ pulls, pullsSequence = null, checks = [reviewerCheck(1)], che
       } else {
         throw new Error(`Unexpected request: ${url}`);
       }
-      return { ok: true, status: 200, async json() { return body; } };
+      return { ok: true, status: 200, headers, async json() { return body; } };
     },
   });
   vm.runInContext(definitions, context);
   return {
     run: () => vm.runInContext("main()", context),
     trusted: () => vm.runInContext(`getTrustedReviewerChecks("${headSha}")`, context),
-    updates, creates: () => creates, sleeps: () => sleeps, sleepDelays, workflowFetches: () => workflowFetches,
+    updates, creates: () => creates, sleeps: () => sleeps, sleepDelays,
+    workflowFetches: () => workflowFetches, restRequests: () => restRequests,
   };
 }
+
+test("discover job deduplicates open non-draft heads and filters targeted SHAs", async () => {
+  const pulls = [
+    { number: 1, draft: true, head: { sha: "c".repeat(40) } },
+    { number: 2, draft: false, head: { sha: headSha } },
+    { number: 3, draft: false, head: { sha: headSha } },
+    { number: 4, draft: false, head: { sha: secondHeadSha } },
+    { number: 5, draft: false, head: { sha: "not-a-sha" } },
+  ];
+  assert.deepEqual([...await discoverHarness({ pulls })()], [headSha, secondHeadSha]);
+  assert.deepEqual([...await discoverHarness({ pulls, targetSha: secondHeadSha })()], [secondHeadSha]);
+  assert.deepEqual([...await discoverHarness({ pulls, targetSha: "c".repeat(40) })()], []);
+});
+
+test("scheduled discovery skips sweeps at reserve and rotates capped heads under low REST budget", async () => {
+  const pulls = ["1", "2", "3", "4"].map((digit, idx) => ({
+    number: idx + 1,
+    draft: false,
+    head: { sha: digit.repeat(40) },
+  }));
+  const nowMs = 1_700_000_000_000;
+  const resetEpoch = Math.floor(nowMs / 1000) + 1800;
+
+  assert.deepEqual(
+    [...await discoverHarness({
+      pulls,
+      isSchedule: "1",
+      nowMs,
+      rateLimitHeaders: { "x-ratelimit-limit": 1000, "x-ratelimit-remaining": 200, "x-ratelimit-reset": resetEpoch },
+    })()],
+    []
+  );
+
+  const sliceA = [...await discoverHarness({
+    pulls,
+    isSchedule: "1",
+    nowMs,
+    rateLimitHeaders: { "x-ratelimit-limit": 1000, "x-ratelimit-remaining": 220, "x-ratelimit-reset": resetEpoch },
+  })()];
+  const sliceB = [...await discoverHarness({
+    pulls,
+    isSchedule: "1",
+    nowMs: nowMs + 5 * 60 * 1000,
+    rateLimitHeaders: { "x-ratelimit-limit": 1000, "x-ratelimit-remaining": 220, "x-ratelimit-reset": resetEpoch },
+  })()];
+  assert.equal(sliceA.length, 2);
+  assert.equal(sliceB.length, 2);
+  assert.notDeepEqual(sliceA, sliceB);
+});
 
 test("shared heads aggregate every PR before publishing success", async () => {
   const pulls = [9, 10].map((number) => ({ number, head: { sha: headSha }, draft: false }));
@@ -125,10 +214,13 @@ test("shared heads aggregate every PR before publishing success", async () => {
 });
 
 test("sweeps leave delayed review records pending without polling", async () => {
-  const gate = harness({ missingReviews: [9] });
-  await gate.run();
-  assert.equal(gate.creates(), 1);
-  assert.deepEqual(gate.updates, []);
+  for (const targetSha of ["", headSha]) {
+    const gate = harness({ targetSha, missingReviews: [9] });
+    await gate.run();
+    assert.equal(gate.creates(), 1);
+    assert.equal(gate.sleeps(), 0);
+    assert.deepEqual(gate.updates, []);
+  }
 });
 
 test("untargeted autopilot handoff leaves pending reviews without polling", async () => {
@@ -143,6 +235,7 @@ test("targeted CI handoff polls pending reviews", async () => {
   const gate = harness({
     pulls,
     targetSha: headSha,
+    pollPending: "1",
     allowSleep: true,
     checkSequence: [
       [reviewerCheck(1, "in_progress", null)],
@@ -217,13 +310,15 @@ test("missing workflow runs (404) are skipped so genuine trusted checks still pa
   assert.equal(trusted[0].id, 1);
 });
 
-test("workflow keeps the verifier trusted and grants read-only Actions access", () => {
+test("workflow serializes reconciliation per SHA across sweeps and CI runs with read-only Actions access", () => {
   assert.match(workflow, /workflow_run:/);
   assert.match(workflow, /workflows: \["CI", "Agent PR Autopilot"\]/);
   assert.match(workflow, /repository_dispatch:\n\s+types: \[copilot-review-gate\]/);
   assert.doesNotMatch(workflow, /workflow_dispatch:/);
   assert.match(workflow, /schedule:\n\s+- cron: "\*\/5 \* \* \* \*"/);
-  assert.match(workflow, /format\('sha-\{0\}', github\.event\.workflow_run\.head_sha\)/);
+  assert.match(workflow, /head_sha: \$\{\{ fromJson\(needs\.discover\.outputs\.heads\) \}\}/);
+  assert.match(workflow, /group: copilot-review-gate-sha-\$\{\{ matrix\.head_sha \}\}/);
+  assert.match(workflow, /cancel-in-progress: false/);
   assert.match(workflow, /timeout-minutes: 30/);
   assert.match(workflow, /actions: read/);
   assert.match(workflow, /contents: read/);
@@ -234,17 +329,19 @@ test("workflow keeps the verifier trusted and grants read-only Actions access", 
 test("poll timeout keeps gate pending while trusted reviewer is still active and fails if no reviewer started", async () => {
   const active = harness({
     targetSha: headSha,
+    pollPending: "1",
     allowSleep: true,
-    pollTimeoutMs: String(4 * 60 * 1000),
+    pollTimeoutMs: String(5 * 60 * 1000),
     checks: [reviewerCheck(1, "in_progress", null)],
   });
   await active.run();
   assert.equal(active.updates.length, 0);
-  assert.equal(active.sleepDelays[0], 15_000);
-  assert.ok(active.sleepDelays.includes(30_000));
+  assert.equal(active.sleepDelays[0], 30_000);
+  assert.ok(active.sleepDelays.includes(60_000));
 
   const missing = harness({
     targetSha: headSha,
+    pollPending: "1",
     allowSleep: true,
     pollTimeoutMs: String(30_000),
     checks: [],
@@ -254,14 +351,81 @@ test("poll timeout keeps gate pending while trusted reviewer is still active and
   assert.match(missing.updates.at(-1).output.summary, /Timed out waiting for Copilot review/);
 });
 
-test("existing in_progress gate check is not redundantly patched on sweep", async () => {
+test("shared REST rate-limit budget paces polling and yields pending at reserve without failing", async () => {
+  const resetEpoch = Math.floor(1_700_000_000_000 / 1000) + 1800;
+  const paced = harness({
+    targetSha: headSha,
+    pollPending: "1",
+    allowSleep: true,
+    pollTimeoutMs: String(10 * 60 * 1000),
+    checks: [reviewerCheck(1, "in_progress", null)],
+    rateLimitSequence: [
+      { "x-ratelimit-limit": 1000, "x-ratelimit-remaining": 350, "x-ratelimit-reset": resetEpoch },
+      { "x-ratelimit-limit": 1000, "x-ratelimit-remaining": 350, "x-ratelimit-reset": resetEpoch },
+      { "x-ratelimit-limit": 1000, "x-ratelimit-remaining": 350, "x-ratelimit-reset": resetEpoch },
+      { "x-ratelimit-limit": 1000, "x-ratelimit-remaining": 350, "x-ratelimit-reset": resetEpoch },
+      { "x-ratelimit-limit": 1000, "x-ratelimit-remaining": 350, "x-ratelimit-reset": resetEpoch },
+      { "x-ratelimit-limit": 1000, "x-ratelimit-remaining": 200, "x-ratelimit-reset": resetEpoch },
+    ],
+  });
+  await paced.run();
+  assert.equal(paced.updates.length, 0);
+  assert.ok(paced.sleepDelays.length >= 1);
+  assert.ok(paced.sleepDelays[0] > 60_000, `expected budget-paced delay > 60s, got ${paced.sleepDelays[0]}`);
+});
+
+test("25-minute review stays well within shared repository REST budget", async () => {
   const gate = harness({
+    targetSha: headSha,
+    pollPending: "1",
+    allowSleep: true,
+    pollTimeoutMs: String(25 * 60 * 1000),
+    checks: [reviewerCheck(1, "in_progress", null)],
+  });
+  await gate.run();
+  assert.equal(gate.updates.length, 0);
+  assert.ok(gate.restRequests() <= 60, `expected <= 60 REST requests per 25m review, got ${gate.restRequests()}`);
+});
+
+test("existing gate checks are not flickered on steady sweeps and transition back to in_progress on new reviews", async () => {
+  const pendingSweep = harness({
+    targetSha: headSha,
     checks: [reviewerCheck(1, "in_progress", null)],
     gateChecks: [{ id: 100, name: "copilot-review-gate", status: "in_progress" }],
   });
-  await gate.run();
-  assert.equal(gate.creates(), 0);
-  assert.deepEqual(gate.updates, []);
+  await pendingSweep.run();
+  assert.equal(pendingSweep.creates(), 0);
+  assert.deepEqual(pendingSweep.updates, []);
+
+  const passingSweep = harness({
+    targetSha: headSha,
+    checks: [reviewerCheck(1, "completed", "success")],
+    gateChecks: [{
+      id: 100,
+      name: "copilot-review-gate",
+      status: "completed",
+      conclusion: "success",
+      output: { summary: "PR #9: 0 unresolved review thread(s)." },
+    }],
+  });
+  await passingSweep.run();
+  assert.equal(passingSweep.creates(), 0);
+  assert.deepEqual(passingSweep.updates, []);
+
+  const restartedReview = harness({
+    targetSha: headSha,
+    checks: [reviewerCheck(2, "in_progress", null)],
+    gateChecks: [{
+      id: 100,
+      name: "copilot-review-gate",
+      status: "completed",
+      conclusion: "success",
+      output: { summary: "PR #9: 0 unresolved review thread(s)." },
+    }],
+  });
+  await restartedReview.run();
+  assert.equal(restartedReview.updates.length, 1);
+  assert.equal(restartedReview.updates[0].status, "in_progress");
 });
 
 test("revalidation prevents stale success when a second PR appears on the same head before publishing", async () => {
@@ -272,8 +436,9 @@ test("revalidation prevents stale success when a second PR appears on the same h
   ];
   const gate = harness({
     targetSha: headSha,
+    pollPending: "1",
     allowSleep: true,
-    pullsSequence: [onePr, onePr, twoPrs, twoPrs],
+    pullsSequence: [onePr, twoPrs],
     unresolved: [10],
   });
   await gate.run();
@@ -282,38 +447,52 @@ test("revalidation prevents stale success when a second PR appears on the same h
   assert.match(gate.updates[0].output.summary, /PR #10: 1 unresolved/);
 });
 
-test("revalidation leaves the gate pending when a new reviewer is active at the deadline", async () => {
-  for (const status of ["queued", "in_progress"]) {
+test("revalidation at the deadline keeps active or newer-passing reviewers pending and fails newer failed reviewers", async () => {
+  for (const [status, conclusion] of [
+    ["queued", null],
+    ["in_progress", null],
+    ["completed", "success"],
+  ]) {
     const gate = harness({
       targetSha: headSha,
+      pollPending: "1",
       pollTimeoutMs: "1",
       checkSequence: [
         [reviewerCheck(1)],
-        [reviewerCheck(2, status, null), reviewerCheck(1)],
+        [reviewerCheck(2, status, conclusion), reviewerCheck(1)],
       ],
       advanceOnReviewerFetch: 1,
     });
     await gate.run();
     assert.deepEqual(gate.updates, []);
   }
-});
 
-test("revalidation leaves changed reviewer or PR state pending at the deadline", async () => {
   const onePr = [{ number: 9, head: { sha: headSha }, draft: false }];
   const twoPrs = [...onePr, { number: 10, head: { sha: headSha }, draft: false }];
-  for (const options of [
-    { checkSequence: [[reviewerCheck(1)], [reviewerCheck(2), reviewerCheck(1)]] },
-    { checkSequence: [[reviewerCheck(1)], [reviewerCheck(1)]], pullsSequence: [onePr, onePr, twoPrs] },
-  ]) {
-    const gate = harness({
-      ...options,
-      targetSha: headSha,
-      pollTimeoutMs: "1",
-      advanceOnReviewerFetch: 1,
-    });
-    await gate.run();
-    assert.deepEqual(gate.updates, []);
-  }
+  const changedPrAtDeadline = harness({
+    targetSha: headSha,
+    pollPending: "1",
+    pollTimeoutMs: "1",
+    pullsSequence: [onePr, twoPrs],
+    checkSequence: [[reviewerCheck(1)], [reviewerCheck(1)]],
+    advanceOnReviewerFetch: 1,
+  });
+  await changedPrAtDeadline.run();
+  assert.deepEqual(changedPrAtDeadline.updates, []);
+
+  const failedReplacement = harness({
+    targetSha: headSha,
+    pollPending: "1",
+    pollTimeoutMs: "1",
+    checkSequence: [
+      [reviewerCheck(1)],
+      [reviewerCheck(2, "completed", "failure"), reviewerCheck(1)],
+    ],
+    advanceOnReviewerFetch: 1,
+  });
+  await failedReplacement.run();
+  assert.equal(failedReplacement.updates.at(-1).conclusion, "failure");
+  assert.match(failedReplacement.updates.at(-1).output.summary, /conclusion=failure/);
 });
 
 test("unexpected API failures still exit non-zero while blocked gates report via check-runs", async () => {
