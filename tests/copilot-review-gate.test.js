@@ -78,6 +78,8 @@ function makeCheck(id, name = "copilot-pull-request-reviewer", status = "complet
 
 function autopilotHarness({
   pulls = [makeDraftPull()],
+  pullsSequence = null,
+  pullSequence = null,
   agentRuns = [makeAgentRun()],
   agentRunSequence = null,
   commits = { [headSha]: makeCommit() },
@@ -90,7 +92,9 @@ function autopilotHarness({
   ciDefinitionChanged = false,
   targetSha = "",
   allowSleep = false,
+  onSleep = () => {},
   autoMergeError = null,
+  reviewerLookupErrorOnce = false,
 } = {}) {
   const readyCalls = [];
   const rollbackCalls = [];
@@ -99,6 +103,9 @@ function autopilotHarness({
   const outputMap = {};
   let sleeps = 0;
   let agentFetches = 0;
+  let pullFetches = 0;
+  let pullsFetches = 0;
+  let reviewerLookupFailed = false;
   let now = 1_700_000_000_000;
 
   class FakeDate extends Date {
@@ -127,6 +134,7 @@ function autopilotHarness({
       if (!allowSleep) throw new Error("Unexpected sleep");
       sleeps++;
       now += ms;
+      onSleep(pulls, sleeps);
       fn();
     },
     async fetch(url, options = {}) {
@@ -150,24 +158,31 @@ function autopilotHarness({
           };
         } else if (query.includes("markPullRequestReadyForReview")) {
           readyCalls.push(variables);
+          const pull = pulls.find((p) => p.node_id === variables.id);
+          if (pull) pull.draft = false;
           body = { data: { markPullRequestReadyForReview: { pullRequest: { id: variables.id } } } };
         } else if (query.includes("convertPullRequestToDraft")) {
           rollbackCalls.push(variables);
+          const pull = pulls.find((p) => p.node_id === variables.id);
+          if (pull) pull.draft = true;
           body = { data: { convertPullRequestToDraft: { pullRequest: { id: variables.id } } } };
         } else if (query.includes("enablePullRequestAutoMerge")) {
           autoMergeCalls.push(variables);
           if (autoMergeError) {
             body = { errors: [{ message: autoMergeError }] };
           } else {
+            const pull = pulls.find((p) => p.node_id === variables.pullRequestId);
+            if (pull) pull.auto_merge = { enabled: true };
             body = { data: { enablePullRequestAutoMerge: { pullRequest: { id: variables.pullRequestId } } } };
           }
         } else {
           throw new Error(`Unexpected GraphQL: ${query}`);
         }
       } else if (path.endsWith("/pulls")) {
-        body = pulls;
+        body = pullsSequence ? pullsSequence[Math.min(pullsFetches++, pullsSequence.length - 1)] : pulls;
       } else if (/\/pulls\/\d+$/.test(path)) {
-        body = pulls.find((p) => p.number === Number(path.split("/").at(-1)));
+        body = pullSequence ? pullSequence[Math.min(pullFetches++, pullSequence.length - 1)] :
+          pulls.find((p) => p.number === Number(path.split("/").at(-1)));
       } else if (path.endsWith("/contents/.github/workflows/ci.yml")) {
         body = { type: "file", sha: ciDefinitionChanged && parsed.searchParams.get("ref") === headSha ? "changed" : "base" };
       } else if (path.endsWith("/requested_reviewers") && options.method === "POST") {
@@ -203,13 +218,17 @@ function autopilotHarness({
           };
         }
       } else if (path.includes("/commits/") && path.endsWith("/check-runs")) {
+        if (reviewerLookupErrorOnce && !reviewerLookupFailed && parsed.searchParams.get("check_name") === "copilot-pull-request-reviewer") {
+          reviewerLookupFailed = true;
+          return { ok: false, status: 500, async text() { return "Reviewer lookup failed"; } };
+        }
         body = { check_runs: parsed.searchParams.get("check_name") === "test" ? ciChecks : reviewerChecks };
       } else if (/\/commits\/[0-9a-f]+$/.test(path)) {
         body = commits[path.split("/").at(-1)];
       } else {
         throw new Error(`Unexpected request: ${url}`);
       }
-      return { ok: true, status: 200, async json() { return body; } };
+      return { ok: true, status: 200, async json() { return structuredClone(body); } };
     },
   });
   vm.runInContext(autopilotDefs, context);
@@ -418,10 +437,12 @@ test("autopilot rejects spoofed, unverified, wrong-branch CI, CI-modified, WIP, 
 });
 
 test("autopilot rolls back draft on auto-merge error and allows retrying rollback-only drafts", async () => {
-  const failed = autopilotHarness({ autoMergeError: "Protected branch ruleset error" });
+  const pulls = [makeDraftPull()];
+  const failed = autopilotHarness({ pulls, autoMergeError: "Protected branch ruleset error" });
   await assert.rejects(failed.run(), /exit 1/);
   assert.equal(failed.readyCalls.length, 1);
   assert.equal(failed.rollbackCalls.length, 1);
+  assert.equal(pulls[0].draft, true);
 
   const retryable = autopilotHarness({ convertedToDraftActors: ["github-actions[bot]"] });
   await retryable.run();
@@ -448,6 +469,107 @@ test("autopilot polls in-progress agent runs on targeted CI and does not poll on
   await sweep.run();
   assert.equal(sweep.sleeps(), 0);
   assert.equal(sweep.readyCalls.length, 0);
+});
+
+test("autopilot waits through WIP while the agent runs but rejects WIP after completion and on the final snapshot", async () => {
+  const runs = [
+    [makeAgentRun({ status: "in_progress", conclusion: null })],
+    [makeAgentRun()],
+  ];
+  const cleaned = autopilotHarness({
+    pulls: [makeDraftPull({ title: "[WIP] Work" })], targetSha: headSha, allowSleep: true,
+    agentRunSequence: runs,
+    onSleep(pulls) { pulls[0].title = "Finished work"; },
+  });
+  await cleaned.run();
+  assert.equal(cleaned.sleeps(), 1);
+  assert.equal(cleaned.readyCalls.length, 1);
+
+  const stillWip = autopilotHarness({
+    pulls: [makeDraftPull({ title: "[WIP] Work" })], targetSha: headSha, allowSleep: true,
+    agentRunSequence: runs,
+  });
+  await stillWip.run();
+  assert.equal(stillWip.sleeps(), 1);
+  assert.equal(stillWip.readyCalls.length, 0);
+
+  const finalWip = autopilotHarness({
+    pullSequence: [makeDraftPull(), makeDraftPull({ title: "[WIP] Changed during verification" })],
+  });
+  await finalWip.run();
+  assert.equal(finalWip.readyCalls.length, 0);
+  assert.equal(finalWip.autoMergeCalls.length, 0);
+});
+
+test("autopilot retries a missing review request on a verified ready PR after promotion fails", async () => {
+  for (const targetSha of ["", headSha]) {
+    const pulls = [makeDraftPull()];
+    const run = autopilotHarness({
+      pulls, targetSha, reviewerLookupErrorOnce: true,
+      reviewerChecks: [makeCheck(20, "copilot-pull-request-reviewer", "completed", "failure")],
+    });
+    await assert.rejects(run.run(), /exit 1/);
+    assert.equal(pulls[0].draft, false);
+    assert.ok(pulls[0].auto_merge);
+    assert.equal(run.reviewRequests.length, 0);
+    await run.run();
+    assert.equal(run.readyCalls.length, 1);
+    assert.equal(run.autoMergeCalls.length, 1);
+    assert.equal(run.reviewRequests.length, 1);
+    assert.deepEqual(JSON.parse(run.outputMap.requested_after_map), { [headSha]: 20 });
+    assert.deepEqual(JSON.parse(run.outputMap.heads), [headSha]);
+  }
+});
+
+test("autopilot refuses reviewer retries for untrusted ready PRs", async () => {
+  for (const cfg of [
+    { agentRuns: [] },
+    { agentRuns: [makeAgentRun({ status: "in_progress", conclusion: null })] },
+    { agentRuns: [makeAgentRun({ conclusion: "failure" })] },
+    { agentRuns: [makeAgentRun({ actor: { id: 1, login: "other" } })] },
+    { agentRuns: [makeAgentRun({ pull_requests: [{ number: 16, head: { sha: secondHeadSha } }] })] },
+    { ciChecks: [makeCheck(10, "test", "completed", "failure")] },
+    { workflowRuns: { 10: { event: "push", path: ".github/workflows/ci.yml", head_sha: headSha, check_suite_id: 10 } } },
+    { ciDefinitionChanged: true },
+    { convertedToDraftActors: ["chenxizhang"] },
+    { pull: { title: "[WIP] Not ready" } },
+    { pull: { user: { login: "another-user" } } },
+    { pull: { user: { login: "openai-code-agent[bot]" } } },
+    { pull: { head: { ref: "copilot/update-copilot-sdk", sha: headSha, repo: { full_name: "fork/agentos" } } } },
+  ]) {
+    const { pull, ...options } = cfg;
+    const run = autopilotHarness({
+      ...options, pulls: [makeDraftPull({ draft: false, auto_merge: { enabled: true }, ...pull })],
+      reviewerChecks: [],
+    });
+    await run.run();
+    assert.equal(run.reviewRequests.length, 0, JSON.stringify(cfg));
+    assert.equal(run.readyCalls.length, 0);
+  }
+});
+
+test("autopilot refreshes output after another sweep promotes a PR during polling", async () => {
+  const pulls = [
+    makeDraftPull(),
+    { number: 20, state: "open", draft: true, head: { sha: headSha } },
+  ];
+  const run = autopilotHarness({
+    pulls, targetSha: headSha, allowSleep: true,
+    agentRunSequence: [
+      [makeAgentRun({ status: "in_progress", conclusion: null })],
+      [makeAgentRun({ conclusion: "failure" })],
+    ],
+    onSleep(current) { current[1].draft = false; },
+  });
+  await run.run();
+  assert.equal(run.sleeps(), 1);
+  assert.equal(run.readyCalls.length, 0);
+  assert.deepEqual(JSON.parse(run.outputMap.heads), [headSha]);
+
+  const draft = { number: 20, state: "open", draft: true, head: { sha: secondHeadSha } };
+  const sweep = autopilotHarness({ pullsSequence: [[draft], [{ ...draft, draft: false }]] });
+  await sweep.run();
+  assert.deepEqual(JSON.parse(sweep.outputMap.heads), [secondHeadSha]);
 });
 
 test("reconcile passes gate once substantive Copilot review lands and defers unresolved threads to native ruleset", async () => {
@@ -482,7 +604,7 @@ test("reconcile applies needs-human stop-loss label and one-time comment after 2
   assert.equal(alreadyFlagged.commentsPosted.length, 0);
 });
 
-test("reconcile rejects error-placeholder, PENDING, DISMISSED, missing-timestamp, and stale pre-run reviews", async () => {
+test("reconcile fails submitted error reviews and leaves unsubmitted or stale reviews pending", async () => {
   for (const reviews of [
     [{ user: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit_id: headSha, submitted_at: "2026-12-30T08:05:00Z", body: "Copilot encountered an error and was unable to review this pull request." }],
     [{ user: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit_id: headSha, submitted_at: "2026-12-30T08:05:00Z", body: "Copilot wasn't able to review any files in this pull request." }],
@@ -494,7 +616,12 @@ test("reconcile rejects error-placeholder, PENDING, DISMISSED, missing-timestamp
     const gate = gateHarness({ reviewsByPr: { 9: reviews } });
     await gate.run();
     assert.equal(gate.creates(), 1);
-    assert.deepEqual(gate.updates, []);
+    if (/Copilot (?:encountered|wasn't)/.test(reviews[0].body)) {
+      assert.equal(gate.updates.at(-1).conclusion, "failure");
+      assert.match(gate.updates.at(-1).output.summary, /Request a new Copilot review/);
+    } else {
+      assert.deepEqual(gate.updates, []);
+    }
   }
 });
 
@@ -545,6 +672,69 @@ test("reconcile allows shared-head PRs reviewed across consecutive passing runs 
   assert.equal(shared.updates.at(-1).conclusion, "success");
   assert.match(shared.updates.at(-1).output.summary, /PR #9/);
   assert.match(shared.updates.at(-1).output.summary, /PR #10/);
+});
+
+test("reconcile revalidates after thread and stop-loss lookups before success", async () => {
+  const pull = { number: 9, head: { sha: headSha }, draft: false, labels: [] };
+  for (const changed of ["reviewer", "pulls"]) {
+    const gate = gateHarness({
+      pullsSequence: changed === "pulls" ? [[pull], [pull], [pull], [pull, { ...pull, number: 10 }]] : null,
+      checkSequence: changed === "reviewer" ? [
+        [makeCheck(1)], [makeCheck(1)],
+        [makeCheck(2, "copilot-pull-request-reviewer", "in_progress", null), makeCheck(1)],
+      ] : null,
+      unresolved: [9],
+      reviewsByPr: { 9: [
+        { user: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit_id: headSha, submitted_at: "2026-12-30T08:04:00Z", body: "Round 1" },
+        { user: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED", commit_id: headSha, submitted_at: "2026-12-30T08:05:00Z", body: "Round 2" },
+      ] },
+    });
+    await gate.run();
+    assert.equal(gate.commentsPosted.length, 1);
+    assert.equal(gate.updates.length, 0, changed);
+    const notice = gate.requestOrder.findIndex((request) => request.includes("POST /repos/chenxizhang/agentos/issues/9/comments"));
+    assert.ok(gate.requestOrder.slice(notice + 1).some((request) => request.includes("check_name=copilot-pull-request-reviewer")));
+  }
+});
+
+test("sweeps retain the original timeout while targeted retries get a fresh window", async () => {
+  const oldStart = new Date(1_700_000_000_000 - 100_000).toISOString();
+  const failed = { id: 100, name: "copilot-review-gate", status: "completed", conclusion: "failure", started_at: oldStart };
+  for (let round = 0; round < 2; round++) {
+    const gate = gateHarness({ checks: [], gateChecks: [failed], pollTimeoutMs: "20000" });
+    await gate.run();
+    assert.equal(gate.updates[0].started_at, oldStart);
+    assert.equal(gate.updates.at(-1).conclusion, "failure");
+  }
+  const targeted = gateHarness({
+    checks: [], gateChecks: [failed], pollTimeoutMs: "20000", pollPending: "1", allowSleep: true,
+  });
+  await targeted.run();
+  assert.notEqual(targeted.updates[0].started_at, oldStart);
+  assert.ok(targeted.sleeps() > 0);
+});
+
+test("shared-head coverage survives removal but not a replacement reviewer or added PR", async () => {
+  const pull = { number: 9, head: { sha: headSha }, draft: false, labels: [] };
+  const prior = { id: 100, name: "copilot-review-gate", status: "completed", conclusion: "success",
+    external_id: "reviewer:2;pulls:9,10" };
+  const olderReview = { user: { login: "copilot-pull-request-reviewer[bot]" }, state: "COMMENTED",
+    commit_id: headSha, submitted_at: "2026-12-30T08:03:00Z", body: "PR 9 reviewed" };
+  for (const scenario of ["removed", "pending", "new-reviewer", "added"]) {
+    const gate = gateHarness({
+      pulls: scenario === "added" ? [pull, { ...pull, number: 11 }] : [pull],
+      gateChecks: [scenario === "pending" ? { ...prior, status: "in_progress", conclusion: null } : prior],
+      checks: [
+        ...(scenario === "new-reviewer" ? [makeCheck(3, "copilot-pull-request-reviewer", "completed", "success", { started_at: "2026-12-30T08:20:00Z" })] : []),
+        makeCheck(2, "copilot-pull-request-reviewer", "completed", "success", { started_at: "2026-12-30T08:10:00Z" }),
+        makeCheck(1),
+      ],
+      reviewsByPr: { 9: [olderReview], 11: [olderReview] },
+    });
+    await gate.run();
+    assert.equal(gate.updates.at(-1).conclusion === "success", scenario === "removed" || scenario === "pending");
+    if (scenario === "removed") assert.equal(gate.updates.at(-1).external_id, "reviewer:2;pulls:9");
+  }
 });
 
 test("reconcile honors per-SHA requested_after_map, caches trusted provenance, skips 404s, and stays within REST budget", async () => {
@@ -605,6 +795,7 @@ test("workflow structure enforces single trigger, unified per-SHA concurrency, z
   assert.match(workflow, /cron: "\*\/30 \* \* \* \*"/);
   assert.match(workflow, /head_sha: \$\{\{ fromJson\(needs\.autopilot\.outputs\.heads\) \}\}/);
   assert.match(workflow, /group: copilot-review-gate-\$\{\{ matrix\.head_sha \}\}/);
+  assert.match(workflow, /group: copilot-review-gate-.*\n\s+cancel-in-progress: false\n\s+queue: max/);
   assert.doesNotMatch(workflow, /uses: actions\/checkout/);
   assert.match(workflow, /expectedHeadOid/);
 

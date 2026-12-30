@@ -104,11 +104,10 @@ jobs:
             return items;
           }
 
-          function isEligibleDraft(pull) {
+          function isEligiblePull(pull) {
             const defaultBranch = pull.base?.repo?.default_branch || "main";
             return (
               pull.state === "open" &&
-              pull.draft === true &&
               pull.base?.ref === defaultBranch &&
               pull.base?.repo?.full_name?.toLowerCase() === repoFullName &&
               pull.head?.repo?.full_name?.toLowerCase() === repoFullName &&
@@ -321,8 +320,8 @@ jobs:
           async function reconcileDraftPull(prNumber, expectedSha, deadline) {
             while (true) {
               const pull = await apiRequest(`/repos/${owner}/${repo}/pulls/${prNumber}`);
-              if (!isEligibleDraft(pull) || pull.head.sha !== expectedSha) return { promoted: false, replacedId: 0 };
-              if (!(pull.changed_files > 0) || /^\[wip\]/i.test((pull.title || "").trim())) return { promoted: false, replacedId: 0 };
+              if (!isEligiblePull(pull) || pull.head.sha !== expectedSha) return { promoted: false, replacedId: 0 };
+              if (!(pull.changed_files > 0)) return { promoted: false, replacedId: 0 };
 
               const agentRuns = await getTrustedAgentRuns(pull.number, pull.head.ref);
               if (agentRuns.length === 0) return { promoted: false, replacedId: 0 };
@@ -334,17 +333,22 @@ jobs:
 
               const [latestAgent] = agentRuns;
               if (latestAgent.conclusion !== "success") return { promoted: false, replacedId: 0 };
+              if (/^\[wip\]/i.test((pull.title || "").trim())) return { promoted: false, replacedId: 0 };
               if (!(await agentRunCoversHead(latestAgent, pull.number, expectedSha))) return { promoted: false, replacedId: 0 };
               if (!(await hasTrustedPassingCi(pull, expectedSha))) return { promoted: false, replacedId: 0 };
 
               const latestPull = await apiRequest(`/repos/${owner}/${repo}/pulls/${prNumber}`);
-              if (!isEligibleDraft(latestPull) || latestPull.head.sha !== expectedSha ||
-                  latestPull.base.sha !== pull.base.sha) {
+              if (!isEligiblePull(latestPull) || latestPull.head.sha !== expectedSha ||
+                  latestPull.base.sha !== pull.base.sha ||
+                  !(latestPull.changed_files > 0) || /^\[wip\]/i.test((latestPull.title || "").trim())) {
                 return { promoted: false, replacedId: 0 };
               }
               if (!(await hasUnchangedCiDefinition(latestPull))) return { promoted: false, replacedId: 0 };
               if (await hasManualConvertToDraft(pull.number)) return { promoted: false, replacedId: 0 };
 
+              if (!latestPull.draft) {
+                return { promoted: false, replacedId: await ensureCopilotReviewRequested(pull.number, expectedSha) };
+              }
               await graphqlRequest(
                 `mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { id } } }`,
                 { id: latestPull.node_id }
@@ -374,15 +378,13 @@ jobs:
             const pulls = await paginate(`/repos/${owner}/${repo}/pulls?state=open`);
             const deadline = Date.now() + 10 * 60 * 1000;
             const requestedAfterMap = {};
-            const promotedShas = new Set();
             let failed = false;
 
             for (const pull of pulls) {
-              if (!isEligibleDraft(pull)) continue;
+              if (!isEligiblePull(pull)) continue;
               if (targetSha && pull.head.sha !== targetSha) continue;
               try {
-                const { promoted, replacedId } = await reconcileDraftPull(pull.number, pull.head.sha, deadline);
-                if (promoted) promotedShas.add(pull.head.sha);
+                const { replacedId } = await reconcileDraftPull(pull.number, pull.head.sha, deadline);
                 if (replacedId > 0) {
                   requestedAfterMap[pull.head.sha] = Math.max(requestedAfterMap[pull.head.sha] || 0, replacedId);
                 }
@@ -392,19 +394,19 @@ jobs:
               }
             }
 
+            const currentPulls = await paginate(`/repos/${owner}/${repo}/pulls?state=open`);
             const heads = [];
             const seen = new Set();
             if (targetSha) {
               if (/^[0-9a-f]{40}$/i.test(targetSha)) {
                 const hasActive =
-                  promotedShas.has(targetSha) ||
-                  pulls.some((pull) => !pull.draft && pull.head?.sha === targetSha);
+                  currentPulls.some((pull) => !pull.draft && pull.head?.sha === targetSha);
                 if (hasActive) heads.push(targetSha);
               }
             } else {
-              for (const pull of pulls) {
+              for (const pull of currentPulls) {
                 const sha = pull.head?.sha;
-                if ((!pull.draft || promotedShas.has(sha)) && /^[0-9a-f]{40}$/i.test(sha || "") && !seen.has(sha)) {
+                if (!pull.draft && /^[0-9a-f]{40}$/i.test(sha || "") && !seen.has(sha)) {
                   seen.add(sha);
                   heads.push(sha);
                 }
@@ -449,6 +451,7 @@ jobs:
     concurrency:
       group: copilot-review-gate-${{ matrix.head_sha }}
       cancel-in-progress: false
+      queue: max
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OWNER: ${{ github.repository_owner }}
@@ -594,13 +597,20 @@ jobs:
 
           async function inspectPullReviews(prNumber, headSha, minStartedAtMs, latestStartedAtMs) {
             const reviews = await paginate(`/repos/${owner}/${repo}/pulls/${prNumber}/reviews`);
+            const [latestHeadReview] = reviews.filter((review) =>
+              review.user?.login === "copilot-pull-request-reviewer[bot]" &&
+              SUBMITTED_REVIEW_STATES.has(review.state) &&
+              review.commit_id === headSha &&
+              Date.parse(review.submitted_at || "") >= latestStartedAtMs - 5_000
+            ).sort((a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at) || b.id - a.id);
             const substantive = reviews.filter(isSubstantiveCopilotReview);
             const headReviews = substantive.filter((review) => review.commit_id === headSha);
             const hasFloorReview = Number.isFinite(minStartedAtMs) &&
               headReviews.some((review) => Date.parse(review.submitted_at) >= minStartedAtMs - 5_000);
             const hasLatestReview = Number.isFinite(latestStartedAtMs) &&
               headReviews.some((review) => Date.parse(review.submitted_at) >= latestStartedAtMs - 5_000);
-            return { hasFloorReview, hasLatestReview, rounds: substantive.length };
+            const hasErrorReview = Boolean(latestHeadReview && COPILOT_ERROR_REVIEW_RE.test(latestHeadReview.body || ""));
+            return { hasFloorReview, hasLatestReview, hasErrorReview, rounds: substantive.length };
           }
 
           async function getUnresolvedThreadCount(prNumber) {
@@ -692,7 +702,8 @@ jobs:
 
           async function markGateInProgress(gateCheck) {
             if (gateCheck.status === "in_progress") return gateCheck;
-            const startedAt = new Date().toISOString();
+            const startedAt = !pollPending && Number.isFinite(Date.parse(gateCheck.started_at || ""))
+              ? gateCheck.started_at : new Date().toISOString();
             await apiRequest(`/repos/${owner}/${repo}/check-runs/${gateCheck.id}`, {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
@@ -701,13 +712,14 @@ jobs:
             return { ...gateCheck, status: "in_progress", conclusion: null, started_at: startedAt };
           }
 
-          async function completeGateCheck(gateCheck, conclusion, summary) {
+          async function completeGateCheck(gateCheck, conclusion, summary, externalId = gateCheck.external_id) {
             await apiRequest(`/repos/${owner}/${repo}/check-runs/${gateCheck.id}`, {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 status: "completed",
                 conclusion,
+                external_id: externalId,
                 completed_at: new Date().toISOString(),
                 output: {
                   title: conclusion === "success" ? "Copilot review verified" : "Copilot review gate blocked",
@@ -786,15 +798,23 @@ jobs:
                   return;
                 }
                 const latestStartedMs = Date.parse(latest.started_at || "");
-                const floorMs = pulls.length > 1 ? computeReviewFloorMs(checks) : latestStartedMs;
+                const floorMs = computeReviewFloorMs(checks);
                 const inspected = [];
                 for (const pull of pulls) {
                   const info = await inspectPullReviews(pull.number, headSha, floorMs, latestStartedMs);
                   inspected.push({ pull, ...info });
                 }
+                if (inspected.some((entry) => entry.hasErrorReview)) {
+                  await completeGateCheck(gateCheck, "failure",
+                    "Trusted Copilot reviewer submitted an error-placeholder review. Request a new Copilot review.");
+                  return;
+                }
+                const coverage = priorGate?.external_id?.match(/^reviewer:(\d+);pulls:([\d,]+)$/);
+                const preservedCoverage = coverage && Number(coverage[1]) === latest.id &&
+                  pulls.every((pull) => coverage[2].split(",").includes(String(pull.number)));
                 const allReviewed =
                   inspected.every((entry) => entry.hasFloorReview) &&
-                  inspected.some((entry) => entry.hasLatestReview);
+                  (inspected.some((entry) => entry.hasLatestReview) || preservedCoverage);
 
                 if (allReviewed) {
                   const currentPulls = await getActivePullsForHead(headSha);
@@ -822,8 +842,23 @@ jobs:
                         : `${unresolved} unresolved thread(s); enforced by ruleset`;
                       summaryLines.push(`PR #${pull.number}: Copilot review verified (round ${rounds}, ${threadNote}).`);
                     }
-                    await completeGateCheck(gateCheck, "success", summaryLines.join("\n"));
-                    return;
+                    const finalPulls = await getActivePullsForHead(headSha);
+                    const [finalLatest] = await getTrustedReviewerChecks(headSha);
+                    if (pullSetKey(finalPulls) === pullSetKey(pulls) &&
+                        finalLatest?.id === latest.id && finalLatest.status === "completed" &&
+                        finalLatest.conclusion === "success") {
+                      await completeGateCheck(gateCheck, "success", summaryLines.join("\n"),
+                        `reviewer:${latest.id};pulls:${pullSetKey(pulls)}`);
+                      return;
+                    }
+                    if (!pollPending || Date.now() >= deadline) return;
+                    pulls = finalPulls;
+                    lastPullRefreshAt = Date.now();
+                    if (pulls.length === 0) {
+                      await restoreIfNoActivePulls();
+                      return;
+                    }
+                    continue;
                   }
 
                   pulls = currentPulls;
