@@ -418,13 +418,24 @@ jobs:
           }
 
           async function reconcileHead(headSha, deadline = Date.now() + pollTimeoutMs) {
-            let gateCheck = await getLatestGateCheck(headSha);
-            if (gateCheck?.status === "completed" && gateCheck.conclusion === "success") {
+            const priorGateCheck = await getLatestGateCheck(headSha);
+            let gateCheck = priorGateCheck;
+            const reopenedSuccess = priorGateCheck?.status === "completed" && priorGateCheck.conclusion === "success";
+            if (reopenedSuccess) {
               gateCheck = await markGateInProgress(gateCheck);
             }
 
             let pulls = await getActivePullsForHead(headSha);
-            if (pulls.length === 0) return true;
+            if (pulls.length === 0) {
+              if (reopenedSuccess) {
+                await completeGateCheck(
+                  gateCheck,
+                  "success",
+                  priorGateCheck.output?.summary || "Copilot review verified."
+                );
+              }
+              return true;
+            }
             let lastPullRefreshAt = Date.now();
 
             if (!gateCheck) {

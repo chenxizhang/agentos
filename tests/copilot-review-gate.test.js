@@ -411,6 +411,23 @@ test("existing in_progress gates skip redundant patches while existing passing g
   const patchIndex = passingSweep.requestOrder.findIndex((req) => req.startsWith("PATCH /repos/chenxizhang/agentos/check-runs/100"));
   const pullsIndex = passingSweep.requestOrder.findIndex((req) => req.includes("/pulls?state=open"));
   assert.ok(patchIndex >= 0 && pullsIndex > patchIndex, "passing gate must be marked in_progress before fetching PRs");
+
+  const mergedCommitSweep = harness({
+    targetSha: headSha,
+    pulls: [],
+    gateChecks: [{
+      id: 100,
+      name: "copilot-review-gate",
+      status: "completed",
+      conclusion: "success",
+      output: { summary: "PR #9: 0 unresolved review thread(s)." },
+    }],
+  });
+  await mergedCommitSweep.run();
+  assert.equal(mergedCommitSweep.updates.length, 2);
+  assert.equal(mergedCommitSweep.updates[0].status, "in_progress");
+  assert.equal(mergedCommitSweep.updates[1].conclusion, "success");
+  assert.equal(mergedCommitSweep.updates[1].output.summary, "PR #9: 0 unresolved review thread(s).");
 });
 
 test("revalidation prevents stale success when a second PR appears on the same head before publishing", async () => {
