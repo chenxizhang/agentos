@@ -53,6 +53,7 @@ jobs:
           const fastPollWindowMs = 3 * 60 * 1000;
           const fastPollIntervalMs = 15_000;
           const slowPollIntervalMs = 30_000;
+          const trustedWorkflows = new Map();
           const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
           const graphqlUrl = process.env.GITHUB_GRAPHQL_URL || "https://api.github.com/graphql";
 
@@ -115,12 +116,14 @@ jobs:
                   !match || match[1] !== owner || match[2] !== repo ||
                   match[4] !== String(check.id)
                 ) continue;
-                let workflow;
-                try {
-                  workflow = await apiGet(`/repos/${owner}/${repo}/actions/runs/${match[3]}`);
-                } catch (error) {
-                  if (error.status === 404) continue;
-                  throw error;
+                let workflow = trustedWorkflows.get(match[3]);
+                if (!workflow) {
+                  try {
+                    workflow = await apiGet(`/repos/${owner}/${repo}/actions/runs/${match[3]}`);
+                  } catch (error) {
+                    if (error.status === 404) continue;
+                    throw error;
+                  }
                 }
                 if (
                   workflow.event === "dynamic" &&
@@ -129,7 +132,10 @@ jobs:
                   workflow.actor?.login === "Copilot" &&
                   workflow.head_sha === headSha &&
                   workflow.check_suite_id === check.check_suite?.id
-                ) runs.push(check);
+                ) {
+                  trustedWorkflows.set(match[3], workflow);
+                  runs.push(check);
+                }
               }
               if ((checks.check_runs || []).length < 100) break;
             }
@@ -288,6 +294,7 @@ jobs:
                     (pull) => !pull.draft && pull.head.sha === headSha
                   );
                   const [currentLatest] = await getTrustedReviewerChecks(headSha);
+                  lastReviewer = currentLatest || null;
                   const prevIds = pulls.map((pull) => pull.number).sort((a, b) => a - b);
                   const currIds = currentPulls.map((pull) => pull.number).sort((a, b) => a - b);
                   const samePulls = currIds.length === prevIds.length &&

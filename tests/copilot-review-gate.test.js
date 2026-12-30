@@ -18,12 +18,14 @@ function reviewerCheck(id, status = "completed", conclusion = "success") {
 }
 
 function harness({ pulls, pullsSequence = null, checks = [reviewerCheck(1)], checkSequence = null, gateChecks = [], missingReviews = [], unresolved = [],
-  untrusted = [], notFound = [], targetSha = "", pollPending = "", pollTimeoutMs = "", provenance = {}, allowSleep = false, apiError = false } = {}) {
+  untrusted = [], notFound = [], targetSha = "", pollPending = "", pollTimeoutMs = "", provenance = {}, allowSleep = false, apiError = false,
+  advanceOnReviewerFetch = 0 } = {}) {
   const updates = [];
   const sleepDelays = [];
   let creates = 0;
   let sleeps = 0;
   let checkFetches = 0;
+  let workflowFetches = 0;
   let pullFetches = 0;
   let fakeNow = 1_700_000_000_000;
   class FakeDate extends Date {
@@ -67,6 +69,7 @@ function harness({ pulls, pullsSequence = null, checks = [reviewerCheck(1)], che
           user: { login: "copilot-pull-request-reviewer[bot]" }, commit_id: headSha,
         }];
       } else if (/\/actions\/runs\/\d+$/.test(path)) {
+        workflowFetches++;
         const id = Number(path.split("/").at(-1));
         if (notFound.includes(id)) {
           return { ok: false, status: 404, async text() { return "Not Found"; } };
@@ -82,6 +85,7 @@ function harness({ pulls, pullsSequence = null, checks = [reviewerCheck(1)], che
         const currentChecks = isReviewer && checkSequence
           ? checkSequence[Math.min(checkFetches++, checkSequence.length - 1)]
           : checks;
+        if (isReviewer && checkFetches === 2) fakeNow += advanceOnReviewerFetch;
         body = { check_runs: isReviewer ? currentChecks : gateChecks };
       } else if (options.method === "POST" && path.endsWith("/check-runs")) {
         creates++;
@@ -99,7 +103,7 @@ function harness({ pulls, pullsSequence = null, checks = [reviewerCheck(1)], che
   return {
     run: () => vm.runInContext("main()", context),
     trusted: () => vm.runInContext(`getTrustedReviewerChecks("${headSha}")`, context),
-    updates, creates: () => creates, sleeps: () => sleeps, sleepDelays,
+    updates, creates: () => creates, sleeps: () => sleeps, sleepDelays, workflowFetches: () => workflowFetches,
   };
 }
 
@@ -175,6 +179,20 @@ test("reviewer provenance must match the dynamic workflow, actor, SHA, and suite
     const gate = harness({ provenance });
     assert.equal((await gate.trusted()).length, 0);
   }
+});
+
+test("only verified workflow provenance is cached and each check still matches its suite", async () => {
+  const gate = harness({
+    checkSequence: [[reviewerCheck(1)], [{ ...reviewerCheck(1), check_suite: { id: 2 } }]],
+  });
+  assert.equal((await gate.trusted()).length, 1);
+  assert.equal((await gate.trusted()).length, 0);
+  assert.equal(gate.workflowFetches(), 1);
+
+  const untrusted = harness({ untrusted: [1] });
+  assert.equal((await untrusted.trusted()).length, 0);
+  assert.equal((await untrusted.trusted()).length, 0);
+  assert.equal(untrusted.workflowFetches(), 2);
 });
 
 test("foreign and malformed reviewer check URLs are not trusted", async () => {
@@ -261,6 +279,22 @@ test("revalidation prevents stale success when a second PR appears on the same h
   assert.equal(gate.updates.length, 1);
   assert.equal(gate.updates[0].conclusion, "failure");
   assert.match(gate.updates[0].output.summary, /PR #10: 1 unresolved/);
+});
+
+test("revalidation leaves the gate pending when a new reviewer is active at the deadline", async () => {
+  for (const status of ["queued", "in_progress"]) {
+    const gate = harness({
+      targetSha: headSha,
+      pollTimeoutMs: "1",
+      checkSequence: [
+        [reviewerCheck(1)],
+        [reviewerCheck(2, status, null), reviewerCheck(1)],
+      ],
+      advanceOnReviewerFetch: 1,
+    });
+    await gate.run();
+    assert.deepEqual(gate.updates, []);
+  }
 });
 
 test("unexpected API failures still exit non-zero while blocked gates report via check-runs", async () => {
