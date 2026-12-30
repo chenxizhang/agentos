@@ -27,7 +27,7 @@ jobs:
       - name: Syntax check scripts and TUI
         run: |
           for f in tui/*.js; do node --check "$f"; done
-          bash -n rootfs/usr/local/bin/agentos build/build.sh build/pack-tui.sh tests/wsl.sh
+          for s in rootfs/usr/local/bin/agentos build/build.sh build/pack-tui.sh tests/wsl.sh; do bash -n "$s"; done
 
       - name: Run unit tests
         run: node --test tests/*.test.js
