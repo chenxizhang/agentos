@@ -25,3 +25,9 @@ jobs:
 
       - name: Install TUI dependencies
         run: npm ci --prefix tui --ignore-scripts --omit=optional --no-fund
+
+      - name: Verify TUI dependencies and syntax
+        run: |
+          for f in tui/*.js; do node --check "$f"; done
+          for s in rootfs/usr/local/bin/agentos build/build.sh build/pack-tui.sh tests/wsl.sh; do bash -n "$s"; done
+          node --test tests/agent.test.js tests/canvas.test.js tests/terminal.test.js
