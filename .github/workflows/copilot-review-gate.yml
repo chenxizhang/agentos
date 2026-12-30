@@ -4,7 +4,8 @@ on:
   workflow_run:
     workflows: ["CI", "Agent PR Autopilot"]
     types: [completed]
-  workflow_dispatch:
+  repository_dispatch:
+    types: [copilot-review-gate]
   schedule:
     - cron: "*/5 * * * *"
 
@@ -308,7 +309,7 @@ jobs:
                   }
                   console.log(`PR or reviewer state changed on ${headSha} before publishing success; re-evaluating.`);
                   if (!pollPending) return true;
-                  if (Date.now() >= deadline) break;
+                  if (Date.now() >= deadline) return true;
                   continue;
                 }
               }

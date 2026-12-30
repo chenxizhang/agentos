@@ -220,7 +220,8 @@ test("missing workflow runs (404) are skipped so genuine trusted checks still pa
 test("workflow keeps the verifier trusted and grants read-only Actions access", () => {
   assert.match(workflow, /workflow_run:/);
   assert.match(workflow, /workflows: \["CI", "Agent PR Autopilot"\]/);
-  assert.match(workflow, /workflow_dispatch:/);
+  assert.match(workflow, /repository_dispatch:\n\s+types: \[copilot-review-gate\]/);
+  assert.doesNotMatch(workflow, /workflow_dispatch:/);
   assert.match(workflow, /schedule:\n\s+- cron: "\*\/5 \* \* \* \*"/);
   assert.match(workflow, /format\('sha-\{0\}', github\.event\.workflow_run\.head_sha\)/);
   assert.match(workflow, /timeout-minutes: 30/);
@@ -290,6 +291,24 @@ test("revalidation leaves the gate pending when a new reviewer is active at the 
         [reviewerCheck(1)],
         [reviewerCheck(2, status, null), reviewerCheck(1)],
       ],
+      advanceOnReviewerFetch: 1,
+    });
+    await gate.run();
+    assert.deepEqual(gate.updates, []);
+  }
+});
+
+test("revalidation leaves changed reviewer or PR state pending at the deadline", async () => {
+  const onePr = [{ number: 9, head: { sha: headSha }, draft: false }];
+  const twoPrs = [...onePr, { number: 10, head: { sha: headSha }, draft: false }];
+  for (const options of [
+    { checkSequence: [[reviewerCheck(1)], [reviewerCheck(2), reviewerCheck(1)]] },
+    { checkSequence: [[reviewerCheck(1)], [reviewerCheck(1)]], pullsSequence: [onePr, onePr, twoPrs] },
+  ]) {
+    const gate = harness({
+      ...options,
+      targetSha: headSha,
+      pollTimeoutMs: "1",
       advanceOnReviewerFetch: 1,
     });
     await gate.run();
