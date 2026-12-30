@@ -23,10 +23,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      checks: read
       contents: read
       pull-requests: read
     outputs:
-      heads: ${{ steps.heads.outputs.heads }}
+      targets: ${{ steps.targets.outputs.targets }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OWNER: ${{ github.repository_owner }}
@@ -39,7 +40,7 @@ jobs:
           github.event.workflow_run.head_sha || ''
         }}
     steps:
-      - id: heads
+      - id: targets
         name: Discover open PR heads
         run: |
           node - <<'DISCOVER_EOF'
@@ -50,6 +51,7 @@ jobs:
           const targetSha = (process.env.TARGET_SHA || "").trim();
           const isUntargetedSweep = !targetSha;
           const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
+          const graphqlUrl = process.env.GITHUB_GRAPHQL_URL || "https://api.github.com/graphql";
           const maxHeads = 256;
           const sweepIntervalMs = 5 * 60 * 1000;
           const rateLimitReserve = 200;
@@ -61,78 +63,172 @@ jobs:
             "User-Agent": "copilot-review-gate",
           };
 
-          function parseHeaderInt(headersObj, name) {
-            const raw = headersObj?.get?.(name);
-            if (typeof raw !== "string" || !/^\d+$/.test(raw.trim())) return null;
-            return Number(raw.trim());
+          async function getRestRateLimit() {
+            const response = await fetch(`${apiBase}/rate_limit`, { headers });
+            if (!response.ok) {
+              throw new Error(`GET /rate_limit failed: ${response.status} ${await response.text()}`);
+            }
+            const payload = await response.json();
+            const core = payload?.resources?.core;
+            if (
+              typeof core?.limit === "number" && core.limit > 0 &&
+              typeof core?.remaining === "number" && core.remaining >= 0 &&
+              typeof core?.reset === "number" && core.reset > 0
+            ) {
+              return { limit: core.limit, remaining: core.remaining, resetAtMs: core.reset * 1000 };
+            }
+            return null;
           }
 
-          async function discoverHeads() {
-            const pulls = [];
-            let rateLimit = null;
-            for (let page = 1; ; page++) {
-              const response = await fetch(
-                `${apiBase}/repos/${owner}/${repo}/pulls?state=open&sort=updated&direction=desc&per_page=100&page=${page}`,
-                { headers }
-              );
-              const limit = parseHeaderInt(response.headers, "x-ratelimit-limit");
-              const remaining = parseHeaderInt(response.headers, "x-ratelimit-remaining");
-              const reset = parseHeaderInt(response.headers, "x-ratelimit-reset");
-              if (limit !== null && limit > 0 && remaining !== null && reset !== null && reset > 0) {
-                rateLimit = { limit, remaining, resetAtMs: reset * 1000 };
+          async function getOpenPullHeadStatuses() {
+            const query = `
+              query($owner: String!, $repo: String!, $cursor: String) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequests(states: OPEN, first: 100, after: $cursor, orderBy: { field: UPDATED_AT, direction: DESC }) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes {
+                      isDraft
+                      headRefOid
+                      commits(last: 1) {
+                        nodes {
+                          commit {
+                            statusCheckRollup {
+                              contexts(first: 100) {
+                                pageInfo { hasNextPage }
+                                nodes {
+                                  ... on CheckRun {
+                                    databaseId
+                                    name
+                                    status
+                                    conclusion
+                                    completedAt
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
               }
+            `;
+            const bySha = new Map();
+            let cursor = null;
+            while (true) {
+              const response = await fetch(graphqlUrl, {
+                method: "POST",
+                headers: { ...headers, "Content-Type": "application/json" },
+                body: JSON.stringify({ query, variables: { owner, repo, cursor } }),
+              });
               if (!response.ok) {
-                throw new Error(`GET pulls failed: ${response.status} ${await response.text()}`);
+                throw new Error(`GraphQL discovery failed: ${response.status} ${await response.text()}`);
               }
-              const batch = await response.json();
-              pulls.push(...batch);
-              if (batch.length < 100) break;
+              const payload = await response.json();
+              if (payload.errors?.length) {
+                throw new Error(`GraphQL discovery errors: ${JSON.stringify(payload.errors)}`);
+              }
+              const connection = payload.data.repository.pullRequests;
+              for (const pull of connection.nodes || []) {
+                const sha = pull.headRefOid;
+                if (pull.isDraft || !sha || !/^[0-9a-f]{40}$/i.test(sha)) continue;
+                if (targetSha && sha !== targetSha) continue;
+                const contexts = pull.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts;
+                const gateRuns = (contexts?.nodes || [])
+                  .filter((node) => node?.name === "copilot-review-gate")
+                  .sort((a, b) => (b.databaseId || 0) - (a.databaseId || 0));
+                const latestGate = gateRuns[0] || null;
+                const truncated = Boolean(contexts?.pageInfo?.hasNextPage);
+                const latestIsPassing = Boolean(
+                  latestGate?.status === "COMPLETED" && latestGate?.conclusion === "SUCCESS"
+                );
+                const hasPassingGate = latestIsPassing || (truncated && !latestGate);
+                const observedCheckId = latestIsPassing && latestGate?.databaseId ? String(latestGate.databaseId) : "";
+                const observedCompletedAt = latestIsPassing && latestGate?.completedAt ? String(latestGate.completedAt) : "";
+                const prev = bySha.get(sha);
+                bySha.set(sha, {
+                  head_sha: sha,
+                  hasPassingGate: Boolean(prev?.hasPassingGate || hasPassingGate),
+                  expected_check_id: prev?.expected_check_id || observedCheckId,
+                  expected_completed_at: prev?.expected_completed_at || observedCompletedAt,
+                });
+              }
+              if (!connection.pageInfo?.hasNextPage) break;
+              cursor = connection.pageInfo.endCursor;
             }
+            return [...bySha.values()];
+          }
+
+          async function discoverTargets() {
+            const heads = await getOpenPullHeadStatuses();
+            if (heads.length === 0) return [];
             const now = Date.now();
             let headBudget = maxHeads;
-            if (isUntargetedSweep && rateLimit && rateLimit.resetAtMs > now) {
-              const reserve = Math.min(rateLimitReserve, Math.floor(rateLimit.limit * 0.2));
-              if (rateLimit.remaining <= reserve) {
-                console.log(
-                  `Shared REST rate-limit remaining (${rateLimit.remaining}/${rateLimit.limit}) reached reserve; skipping untargeted sweep.`
-                );
-                return [];
-              }
-              const remainingSweeps = Math.max(1, Math.ceil((rateLimit.resetAtMs - now) / sweepIntervalMs));
-              const headroom = rateLimit.remaining - reserve;
-              const perSweepCallBudget = Math.floor(headroom / remainingSweeps);
-              headBudget = Math.min(maxHeads, Math.floor(perSweepCallBudget / estimatedCallsPerSweepHead));
-              if (headBudget < 1) {
-                console.log(
-                  `Shared REST rate-limit headroom (${headroom} across ${remainingSweeps} remaining sweep window(s)) is below one head; skipping untargeted sweep.`
-                );
-                return [];
+            if (isUntargetedSweep) {
+              const rateLimit = await getRestRateLimit();
+              if (rateLimit && rateLimit.resetAtMs > now) {
+                const reserve = Math.min(rateLimitReserve, Math.floor(rateLimit.limit * 0.2));
+                if (rateLimit.remaining <= reserve) {
+                  headBudget = 0;
+                  console.log(
+                    `Shared REST rate-limit remaining (${rateLimit.remaining}/${rateLimit.limit}) reached reserve; limiting untargeted sweep to stale-success invalidation.`
+                  );
+                } else {
+                  const remainingSweeps = Math.max(1, Math.ceil((rateLimit.resetAtMs - now) / sweepIntervalMs));
+                  const headroom = rateLimit.remaining - reserve;
+                  const perSweepCallBudget = Math.floor(headroom / remainingSweeps);
+                  headBudget = Math.min(maxHeads, Math.floor(perSweepCallBudget / estimatedCallsPerSweepHead));
+                  if (headBudget < 1) {
+                    headBudget = 0;
+                    console.log(
+                      `Shared REST rate-limit headroom (${headroom} across ${remainingSweeps} remaining sweep window(s)) is below one full head; limiting untargeted sweep to stale-success invalidation.`
+                    );
+                  }
+                }
               }
             }
-            const heads = [];
-            const seen = new Set();
-            for (const pull of pulls) {
-              const sha = pull.head?.sha;
-              if (pull.draft || !sha || !/^[0-9a-f]{40}$/i.test(sha)) continue;
-              if (targetSha && sha !== targetSha) continue;
-              if (seen.has(sha)) continue;
-              seen.add(sha);
-              heads.push(sha);
-            }
-            if (heads.length > headBudget) {
-              const offset = (Math.floor(now / sweepIntervalMs) * headBudget) % heads.length;
-              const rotated = [];
-              for (let i = 0; i < headBudget; i++) {
-                rotated.push(heads[(offset + i) % heads.length]);
+
+            const fullShas = new Set();
+            const fullTargets = [];
+            if (headBudget > 0) {
+              if (heads.length > headBudget) {
+                const offset = (Math.floor(now / sweepIntervalMs) * headBudget) % heads.length;
+                for (let i = 0; i < headBudget; i++) {
+                  const entry = heads[(offset + i) % heads.length];
+                  fullShas.add(entry.head_sha);
+                  fullTargets.push({ head_sha: entry.head_sha, mode: "full", expected_check_id: "", expected_completed_at: "" });
+                }
+              } else {
+                for (const entry of heads) {
+                  fullShas.add(entry.head_sha);
+                  fullTargets.push({ head_sha: entry.head_sha, mode: "full", expected_check_id: "", expected_completed_at: "" });
+                }
               }
-              console.log(`Selected ${rotated.length}/${heads.length} open PR heads for this run (offset=${offset}).`);
-              return rotated;
             }
-            return heads;
+
+            const invalidateTargets = [];
+            for (const entry of heads) {
+              if (fullShas.has(entry.head_sha) || !entry.hasPassingGate) continue;
+              invalidateTargets.push({
+                head_sha: entry.head_sha,
+                mode: "invalidate",
+                expected_check_id: entry.expected_check_id || "",
+                expected_completed_at: entry.expected_completed_at || "",
+              });
+            }
+
+            const combined = [...fullTargets, ...invalidateTargets].slice(0, maxHeads);
+            if (invalidateTargets.length > 0 || combined.length < heads.length) {
+              console.log(
+                `Selected ${fullTargets.length} full and ${invalidateTargets.length} stale-success invalidation target(s) across ${heads.length} open PR head(s).`
+              );
+            }
+            return combined;
           }
 
-          discoverHeads().then((heads) => {
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `heads=${JSON.stringify(heads)}\n`);
+          discoverTargets().then((targets) => {
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `targets=${JSON.stringify(targets)}\n`);
           }).catch((error) => {
             console.error(error.stack || error.message);
             process.exit(1);
@@ -141,7 +237,7 @@ jobs:
 
   reconcile-copilot-review-gate:
     needs: discover
-    if: ${{ needs.discover.outputs.heads != '[]' && needs.discover.outputs.heads != '' }}
+    if: ${{ needs.discover.outputs.targets != '[]' && needs.discover.outputs.targets != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -152,16 +248,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        head_sha: ${{ fromJson(needs.discover.outputs.heads) }}
+        target: ${{ fromJson(needs.discover.outputs.targets) }}
     concurrency:
-      group: copilot-review-gate-sha-${{ matrix.head_sha }}
+      group: copilot-review-gate-sha-${{ matrix.target.head_sha }}
       cancel-in-progress: false
       queue: max
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OWNER: ${{ github.repository_owner }}
       REPO: ${{ github.event.repository.name }}
-      TARGET_SHA: ${{ matrix.head_sha }}
+      TARGET_SHA: ${{ matrix.target.head_sha }}
+      GATE_MODE: ${{ matrix.target.mode }}
+      EXPECTED_CHECK_ID: ${{ matrix.target.expected_check_id }}
+      EXPECTED_COMPLETED_AT: ${{ matrix.target.expected_completed_at }}
       POLL_PENDING: >-
         ${{
           github.event_name == 'workflow_run' &&
@@ -177,7 +276,10 @@ jobs:
           const owner = process.env.OWNER;
           const repo = process.env.REPO;
           const targetSha = (process.env.TARGET_SHA || "").trim() || null;
-          const pollPending = Boolean(targetSha) && process.env.POLL_PENDING === "1";
+          const gateMode = (process.env.GATE_MODE || "full").trim();
+          const expectedCheckId = (process.env.EXPECTED_CHECK_ID || "").trim();
+          const expectedCompletedAt = (process.env.EXPECTED_COMPLETED_AT || "").trim();
+          const pollPending = gateMode === "full" && Boolean(targetSha) && process.env.POLL_PENDING === "1";
           const pollTimeoutMs = Number(process.env.POLL_TIMEOUT_MS) || 25 * 60 * 1000;
           const fastPollWindowMs = 3 * 60 * 1000;
           const fastPollIntervalMs = 30_000;
@@ -454,139 +556,138 @@ jobs:
 
           async function reconcileHead(headSha, deadline = Date.now() + pollTimeoutMs) {
             let gateCheck = await getLatestGateCheck(headSha);
-            try {
-              let pulls = await getActivePullsForHead(headSha);
-              if (pulls.length === 0) return true;
-              let lastPullRefreshAt = Date.now();
+            if (gateMode === "invalidate") {
+              if (gateCheck?.status === "completed" && gateCheck.conclusion === "success") {
+                const matchesObserved = !expectedCheckId || (
+                  String(gateCheck.id) === expectedCheckId &&
+                  (!expectedCompletedAt || gateCheck.completed_at === expectedCompletedAt)
+                );
+                if (matchesObserved) {
+                  await markGateInProgress(gateCheck);
+                }
+              }
+              return true;
+            }
+            if (gateCheck?.status === "completed" && gateCheck.conclusion === "success") {
+              gateCheck = await markGateInProgress(gateCheck);
+            }
 
-              if (!gateCheck) {
-                gateCheck = await createGateCheck(headSha);
+            let pulls = await getActivePullsForHead(headSha);
+            if (pulls.length === 0) return true;
+            let lastPullRefreshAt = Date.now();
+
+            if (!gateCheck) {
+              gateCheck = await createGateCheck(headSha);
+            }
+
+            const startedAt = Date.now();
+            const parsedStartedAt = gateCheck.started_at ? Date.parse(gateCheck.started_at) : Number.NaN;
+            let waitStartedAt = Number.isFinite(parsedStartedAt) ? parsedStartedAt : startedAt;
+            let sweepDeadline = waitStartedAt + pollTimeoutMs;
+            let lastReviewer = null;
+
+            async function ensureGateInProgress() {
+              if (gateCheck.status === "in_progress") return;
+              gateCheck = await markGateInProgress(gateCheck);
+              const reopenedAt = gateCheck.started_at ? Date.parse(gateCheck.started_at) : Number.NaN;
+              waitStartedAt = Number.isFinite(reopenedAt) ? reopenedAt : Date.now();
+              sweepDeadline = waitStartedAt + pollTimeoutMs;
+            }
+
+            while (true) {
+              const loopNow = Date.now();
+              if ((loopNow - lastPullRefreshAt) >= pullRefreshIntervalMs) {
+                pulls = await getActivePullsForHead(headSha);
+                lastPullRefreshAt = Date.now();
+                if (pulls.length === 0) return true;
               }
 
-              const startedAt = Date.now();
-              const parsedStartedAt = gateCheck.started_at ? Date.parse(gateCheck.started_at) : Number.NaN;
-              let waitStartedAt = Number.isFinite(parsedStartedAt) ? parsedStartedAt : startedAt;
-              let effectiveDeadline = Math.min(deadline, waitStartedAt + pollTimeoutMs);
-              let lastReviewer = null;
-
-              async function ensureGateInProgress() {
-                if (gateCheck.status === "in_progress") return;
-                gateCheck = await markGateInProgress(gateCheck);
-                const reopenedAt = gateCheck.started_at ? Date.parse(gateCheck.started_at) : Number.NaN;
-                waitStartedAt = Number.isFinite(reopenedAt) ? reopenedAt : Date.now();
-                effectiveDeadline = Math.min(deadline, waitStartedAt + pollTimeoutMs);
-              }
-
-              while (true) {
-                const loopNow = Date.now();
-                if ((loopNow - lastPullRefreshAt) >= pullRefreshIntervalMs) {
+              const [latest] = await getTrustedReviewerChecks(headSha);
+              lastReviewer = latest || null;
+              if (latest?.status === "completed" && latest.conclusion !== "success") {
+                if (lastPullRefreshAt < loopNow) {
                   pulls = await getActivePullsForHead(headSha);
                   lastPullRefreshAt = Date.now();
                   if (pulls.length === 0) return true;
                 }
-
-                const [latest] = await getTrustedReviewerChecks(headSha);
-                lastReviewer = latest || null;
-                if (latest?.status === "completed" && latest.conclusion !== "success") {
-                  if (lastPullRefreshAt < loopNow) {
-                    pulls = await getActivePullsForHead(headSha);
-                    lastPullRefreshAt = Date.now();
-                    if (pulls.length === 0) return true;
-                  }
-                  const summary = `Trusted Copilot reviewer completed with conclusion=${latest.conclusion}.`;
+                const summary = `Trusted Copilot reviewer completed with conclusion=${latest.conclusion}.`;
+                gateCheck = await completeGateCheck(gateCheck, "failure", summary);
+                return false;
+              }
+              if (latest?.status === "completed" && latest.conclusion === "success") {
+                if (lastPullRefreshAt < loopNow) {
+                  pulls = await getActivePullsForHead(headSha);
+                  lastPullRefreshAt = Date.now();
+                  if (pulls.length === 0) return true;
+                }
+                const results = [];
+                for (const pull of pulls) {
+                  results.push(await evaluatePullRequest(pull.number, headSha));
+                }
+                const summary = results.map((result) => result.summary).join("\n");
+                if (results.some((result) => result.state === "failure")) {
                   gateCheck = await completeGateCheck(gateCheck, "failure", summary);
                   return false;
                 }
-                if (latest?.status === "completed" && latest.conclusion === "success") {
-                  if (lastPullRefreshAt < loopNow) {
-                    pulls = await getActivePullsForHead(headSha);
-                    lastPullRefreshAt = Date.now();
-                    if (pulls.length === 0) return true;
+                if (results.every((result) => result.state === "success")) {
+                  const currentPulls = await getActivePullsForHead(headSha);
+                  const [currentLatest] = await getTrustedReviewerChecks(headSha);
+                  lastReviewer = currentLatest || null;
+                  const prevIds = pulls.map((pull) => pull.number).sort((a, b) => a - b);
+                  const currIds = currentPulls.map((pull) => pull.number).sort((a, b) => a - b);
+                  const samePulls = currIds.length === prevIds.length &&
+                    currIds.every((num, idx) => num === prevIds[idx]);
+                  const sameReviewer = currentLatest?.id === latest.id &&
+                    currentLatest?.status === "completed" &&
+                    currentLatest?.conclusion === "success";
+                  if (samePulls && sameReviewer) {
+                    gateCheck = await completeGateCheck(gateCheck, "success", summary);
+                    return true;
                   }
-                  const results = [];
-                  for (const pull of pulls) {
-                    results.push(await evaluatePullRequest(pull.number, headSha));
-                  }
-                  const summary = results.map((result) => result.summary).join("\n");
-                  if (results.some((result) => result.state === "failure")) {
-                    gateCheck = await completeGateCheck(gateCheck, "failure", summary);
+                  console.log(`PR or reviewer state changed on ${headSha} before publishing success; re-evaluating.`);
+                  if (currentPulls.length === 0) return true;
+                  if (currentLatest?.status === "completed" && currentLatest.conclusion !== "success") {
+                    const failureSummary = `Trusted Copilot reviewer completed with conclusion=${currentLatest.conclusion}.`;
+                    gateCheck = await completeGateCheck(gateCheck, "failure", failureSummary);
                     return false;
                   }
-                  if (results.every((result) => result.state === "success")) {
-                    const currentPulls = await getActivePullsForHead(headSha);
-                    const [currentLatest] = await getTrustedReviewerChecks(headSha);
-                    lastReviewer = currentLatest || null;
-                    const prevIds = pulls.map((pull) => pull.number).sort((a, b) => a - b);
-                    const currIds = currentPulls.map((pull) => pull.number).sort((a, b) => a - b);
-                    const samePulls = currIds.length === prevIds.length &&
-                      currIds.every((num, idx) => num === prevIds[idx]);
-                    const sameReviewer = currentLatest?.id === latest.id &&
-                      currentLatest?.status === "completed" &&
-                      currentLatest?.conclusion === "success";
-                    if (samePulls && sameReviewer) {
-                      gateCheck = await completeGateCheck(gateCheck, "success", summary);
-                      return true;
-                    }
-                    console.log(`PR or reviewer state changed on ${headSha} before publishing success; re-evaluating.`);
-                    if (currentPulls.length === 0) return true;
-                    if (currentLatest?.status === "completed" && currentLatest.conclusion !== "success") {
-                      const failureSummary = `Trusted Copilot reviewer completed with conclusion=${currentLatest.conclusion}.`;
-                      gateCheck = await completeGateCheck(gateCheck, "failure", failureSummary);
-                      return false;
-                    }
-                    pulls = currentPulls;
-                    lastPullRefreshAt = Date.now();
-                    await ensureGateInProgress();
-                    if (!pollPending) return true;
-                    if (Date.now() >= effectiveDeadline) {
-                      console.log(`Deadline reached while revalidating ${headSha}; leaving gate pending for next sweep.`);
-                      return true;
-                    }
-                    continue;
+                  pulls = currentPulls;
+                  lastPullRefreshAt = Date.now();
+                  await ensureGateInProgress();
+                  if (!pollPending) return true;
+                  if (Date.now() >= deadline) {
+                    console.log(`Deadline reached while revalidating ${headSha}; leaving gate pending for next sweep.`);
+                    return true;
                   }
+                  continue;
                 }
-                const reviewerActive = Boolean(lastReviewer && lastReviewer.status !== "completed");
-                if (
-                  !reviewerActive &&
-                  Date.now() >= effectiveDeadline &&
-                  gateCheck.conclusion !== "success" &&
-                  (!pollPending || gateCheck.status === "in_progress")
-                ) {
-                  const summary = `Timed out waiting for Copilot review on ${headSha}.`;
-                  gateCheck = await completeGateCheck(gateCheck, "failure", summary);
-                  return false;
-                }
-                await ensureGateInProgress();
-                console.log(`Waiting for trusted Copilot checks and reviews on ${headSha}.`);
-                if (!pollPending) return true;
-                const action = computePollAction(startedAt, effectiveDeadline, Date.now());
-                if (action.stop === "deadline") break;
-                if (action.stop === "budget") {
-                  console.log(
-                    `Shared REST rate-limit remaining (${rateLimit.remaining}/${rateLimit.limit}) reached reserve on ${headSha}; leaving gate pending for next sweep.`
-                  );
-                  return true;
-                }
-                await sleep(action.delayMs);
               }
-
-              if (lastReviewer && lastReviewer.status !== "completed") {
-                console.log(`Trusted Copilot reviewer is still ${lastReviewer.status} on ${headSha}; leaving gate pending for next sweep.`);
+              if (!pollPending && !lastReviewer && Date.now() >= sweepDeadline) {
+                const summary = `Timed out waiting for Copilot review on ${headSha}.`;
+                gateCheck = await completeGateCheck(gateCheck, "failure", summary);
+                return false;
+              }
+              await ensureGateInProgress();
+              console.log(`Waiting for trusted Copilot checks and reviews on ${headSha}.`);
+              if (!pollPending) return true;
+              const action = computePollAction(startedAt, deadline, Date.now());
+              if (action.stop === "deadline") break;
+              if (action.stop === "budget") {
+                console.log(
+                  `Shared REST rate-limit remaining (${rateLimit.remaining}/${rateLimit.limit}) reached reserve on ${headSha}; leaving gate pending for next sweep.`
+                );
                 return true;
               }
-              const summary = `Timed out waiting for Copilot review on ${headSha}.`;
-              gateCheck = await completeGateCheck(gateCheck, "failure", summary);
-              return false;
-            } catch (error) {
-              if (gateCheck?.status === "completed" && gateCheck.conclusion === "success") {
-                try {
-                  gateCheck = await markGateInProgress(gateCheck);
-                } catch (invalidateError) {
-                  console.error(`${headSha}: failed to invalidate stale success gate: ${invalidateError.message}`);
-                }
-              }
-              throw error;
+              await sleep(action.delayMs);
             }
+
+            if (lastReviewer) {
+              console.log(`Trusted Copilot reviewer (${lastReviewer.status}) exists on ${headSha}; leaving gate pending for next sweep.`);
+              return true;
+            }
+            const summary = `Timed out waiting for Copilot review on ${headSha}.`;
+            gateCheck = await completeGateCheck(gateCheck, "failure", summary);
+            return false;
           }
 
           async function main() {
