@@ -5,11 +5,12 @@ const run = promisify(execFile);
 const local = new Set(`help new clear exit quit search model models resume login logout user
   settings config footer statusline theme version copy diff pr ask tasks agent lsp instructions
   fork rewind terminal-setup diagnose subagents skills skill limits environments restart refine feedback
-  collect-debug-logs ide undo permission harness effort memory update provider`.split(/\s+/));
+  collect-debug-logs ide undo permission harness effort memory update provider local`.split(/\s+/));
 const extras = {
   help: 'Browse commands and skills',
   model: 'Choose the model for this workspace',
   provider: 'Switch between local/cloud/custom model providers',
+  local: 'Install, start, stop, or pull models for the local Ollama server',
   effort: 'Set model reasoning effort (auto, low, medium, high, xhigh)',
   harness: 'Switch between FreeHand minimal and Standard agent harness',
   permission: 'Choose Safe, Balanced, or YOLO permission mode',
