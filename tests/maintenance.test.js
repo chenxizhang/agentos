@@ -123,6 +123,19 @@ test("scheduled maintenance is a no-op when all tracked dependencies and artifac
   assert.equal(m.assignCalls.length, 0);
 });
 
+test("scheduled maintenance closes a resolved issue but leaves it untouched in dry-run mode", async () => {
+  const openIssues = [{ number: 42, body: "<!-- agentos-weekly-maintenance -->\nold", assignees: [] }];
+  const resolved = maintHarness({ openIssues });
+  await resolved.run();
+  assert.deepEqual(resolved.updated, [{ number: 42, state: "closed" }]);
+  assert.equal(resolved.created.length, 0);
+
+  const dryRun = maintHarness({ openIssues, dryRun: true });
+  await dryRun.run();
+  assert.equal(dryRun.updated.length, 0);
+  assert.equal(dryRun.created.length, 0);
+});
+
 test("scheduled maintenance creates a deduplicated agent-ready issue and honors dry_run", async () => {
   const dry = maintHarness({ sdkLatest: "2.1.0", dryRun: true });
   await dry.run();
@@ -149,6 +162,61 @@ test("scheduled maintenance creates a deduplicated agent-ready issue and honors 
   assert.equal(updatedRun.created.length, 0);
   assert.equal(updatedRun.updated.length, 1);
   assert.equal(updatedRun.updated[0].number, 42);
+});
+
+test("maintenance issue applies strict semver validation to dependency and release versions", async () => {
+  for (const options of [
+    { sdkCurrent: "02.0.16" },
+    { sdkLatest: "2.1.0-01" },
+    { sdkLatest: "1.2.3-.." },
+    { sdkLatest: "1.2.3\n" },
+    { sdkLatest: "1.2.3\r" },
+    { sdkLatest: "1.2.3\r\n" },
+    { latestTags: { ...fullLatestTags, "github/copilot-cli": "v01.2.3" } },
+    { latestTags: { ...fullLatestTags, "github/copilot-cli": "v1.0.130-01" } },
+    { latestTags: { ...fullLatestTags, "github/copilot-cli": "v1.2.3\n" } },
+    { latestTags: { ...fullLatestTags, "github/copilot-cli": "v1.2.3\r" } },
+    { latestTags: { ...fullLatestTags, "github/copilot-cli": "v1.2.3\r\n" } },
+  ]) {
+    const invalidVersion = maintHarness({
+      ...options,
+      openIssues: [{ number: 42, body: "<!-- agentos-weekly-maintenance -->\nold", assignees: [] }],
+    });
+    await assert.rejects(invalidVersion.run(), /exit 1/);
+    assert.equal(invalidVersion.updated.length, 0);
+    assert.equal(invalidVersion.created.length, 0);
+  }
+
+  const validSdkVersion = maintHarness({
+    sdkCurrent: "1.2.3-alpha.1+build.7",
+    sdkLatest: "1.2.3-alpha.1+build.7",
+  });
+  await validSdkVersion.run();
+  assert.equal(validSdkVersion.created.length, 0);
+
+  const validReleaseTag = maintHarness({
+    latestTags: { ...fullLatestTags, "github/copilot-cli": "v1.0.130-rc.1+build.5" },
+  });
+  await validReleaseTag.run();
+  assert.match(validReleaseTag.created[0].body, /v1\.0\.130-rc\.1\+build\.5/);
+});
+
+test("maintenance issue validates every tracked artifact tag and requests maintainer WSL validation", async () => {
+  const mixedPin = maintHarness({
+    artifactsText: `${fullArtifacts}\nextra https://github.com/github/copilot-cli/releases/download/v01.0.130/extra`,
+    openIssues: [{ number: 42, body: "<!-- agentos-weekly-maintenance -->\nold", assignees: [] }],
+  });
+  await assert.rejects(mixedPin.run(), /exit 1/);
+  assert.equal(mixedPin.updated.length, 0);
+  assert.equal(mixedPin.created.length, 0);
+
+  const artifactUpdate = maintHarness({
+    latestTags: { ...fullLatestTags, "github/copilot-cli": "v1.0.130" },
+  });
+  await artifactUpdate.run();
+  const body = artifactUpdate.created[0].body;
+  assert.match(body, /Maintainer: before merge, run `bash build\/build\.sh core && bash tests\/wsl\.sh core --browser` and record the result on the PR/);
+  assert.match(body, /Maintainer: before merge, run `bash build\/build\.sh full && bash tests\/wsl\.sh --browser` and record the result on the PR/);
 });
 
 test("scheduled maintenance fails closed on malformed tags, missing pins, or audit errors without clobbering issues", async () => {

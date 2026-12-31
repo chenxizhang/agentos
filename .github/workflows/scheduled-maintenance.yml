@@ -55,12 +55,13 @@ jobs:
           const ISSUE_MARKER = "<!-- agentos-weekly-maintenance -->";
           const ISSUE_LABEL = "agent-ready";
           const ISSUE_TITLE = "[maintenance] Update dependencies and pinned artifacts";
-          const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
-          const TAG_RE = /^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
+          const SEMVER_SOURCE = String.raw`(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?`;
+          const SEMVER_RE = new RegExp(`^(?:${SEMVER_SOURCE})(?![\\s\\S])`);
+          const TAG_RE = new RegExp(`^v(?:${SEMVER_SOURCE})(?![\\s\\S])`);
           const TRACKED_REPOS = [
-            { name: "copilot-cli", repo: "github/copilot-cli", re: /github\/copilot-cli\/releases\/download\/(v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\//g },
-            { name: "gh", repo: "cli/cli", re: /cli\/cli\/releases\/download\/(v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\//g },
-            { name: "agent-browser", repo: "vercel-labs/agent-browser", re: /vercel-labs\/agent-browser\/releases\/download\/(v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\//g },
+            { name: "copilot-cli", repo: "github/copilot-cli", re: /github\/copilot-cli\/releases\/download\/([^/]+)\//g },
+            { name: "gh", repo: "cli/cli", re: /cli\/cli\/releases\/download\/([^/]+)\//g },
+            { name: "agent-browser", repo: "vercel-labs/agent-browser", re: /vercel-labs\/agent-browser\/releases\/download\/([^/]+)\//g },
           ];
 
           function ghHeaders(authToken) {
@@ -89,8 +90,13 @@ jobs:
             const pinned = [];
             const errors = [];
             for (const item of TRACKED_REPOS) {
-              const matches = [...content.matchAll(item.re)];
-              const versions = [...new Set(matches.map((m) => m[1]))];
+              const matches = [...content.matchAll(item.re)].map((m) => m[1]);
+              const invalid = matches.filter((tag) => !TAG_RE.test(tag));
+              if (invalid.length > 0) {
+                errors.push(`Invalid pinned version for ${item.name} in build/artifacts: ${invalid.join(", ")}`);
+                continue;
+              }
+              const versions = [...new Set(matches)];
               if (versions.length !== 1) {
                 errors.push(`Expected 1 pinned version for ${item.name} in build/artifacts, found ${versions.length}`);
                 continue;
@@ -107,7 +113,7 @@ jobs:
               throw new Error(`Invalid pinned @microsoft/copilot-sdk version: ${current}`);
             }
             const data = await fetchJson(`${npmRegistry}/%40microsoft%2Fcopilot-sdk/latest`);
-            const latest = typeof data?.version === "string" ? data.version.trim() : "";
+            const latest = typeof data?.version === "string" ? data.version : "";
             if (!SEMVER_RE.test(latest)) {
               throw new Error(`Invalid npm registry version for @microsoft/copilot-sdk: ${latest}`);
             }
@@ -178,7 +184,7 @@ jobs:
                 const release = await fetchJson(`${apiBase}/repos/${item.repo}/releases/latest`, {
                   headers: ghHeaders(token),
                 });
-                const latest = typeof release?.tag_name === "string" ? release.tag_name.trim() : "";
+                const latest = typeof release?.tag_name === "string" ? release.tag_name : "";
                 if (!TAG_RE.test(latest)) {
                   errors.push(`Unexpected release tag for ${item.repo}: ${JSON.stringify(latest)}`);
                   continue;
@@ -200,6 +206,7 @@ jobs:
 
           function buildIssueBody(findings) {
             const rows = findings.map((f) => `| ${f.area} | \`${f.item}\` | \`${f.current}\` | \`${f.latest}\` |`);
+            const hasArtifactUpdate = findings.some((f) => f.area === "Pinned artifact (`build/artifacts`)");
             return [
               ISSUE_MARKER,
               "## Goal",
@@ -223,6 +230,12 @@ jobs:
               "- [ ] `for f in tui/*.js; do node --check \"$f\"; done`",
               "- [ ] `node --test tests/*.test.js`",
               "- [ ] `bash build/pack-tui.sh dist/agentos-tui.tar.gz`",
+              ...(hasArtifactUpdate
+                ? [
+                    "- [ ] Maintainer: before merge, run `bash build/build.sh core && bash tests/wsl.sh core --browser` and record the result on the PR.",
+                    "- [ ] Maintainer: before merge, run `bash build/build.sh full && bash tests/wsl.sh --browser` and record the result on the PR.",
+                  ]
+                : []),
               "",
               "_Managed by `.github/workflows/scheduled-maintenance.yml`. If Copilot is not assigned yet, assign this issue to Copilot or configure the `COPILOT_ASSIGN_TOKEN` repository secret._",
             ].join("\n");
@@ -303,6 +316,18 @@ jobs:
             }
 
             if (findings.length === 0) {
+              if (!dryRun) {
+                const existing = await findOpenMaintenanceIssue();
+                if (existing) {
+                  await fetchJson(`${apiBase}/repos/${owner}/${repo}/issues/${existing.number}`, {
+                    method: "PATCH",
+                    headers: { ...ghHeaders(token), "Content-Type": "application/json" },
+                    body: JSON.stringify({ state: "closed" }),
+                  });
+                  console.log(`Closed resolved maintenance issue #${existing.number}.`);
+                  return;
+                }
+              }
               console.log("All tracked dependencies and pinned artifacts are up to date.");
               return;
             }

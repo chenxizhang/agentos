@@ -6,10 +6,11 @@ GH_USER="chenxizhang"
 
 usage() {
   cat <<'EOF'
-Usage: scripts/pr.sh [--title <title>] [--body-file <path>] [--confirm-wsl]
+Usage: scripts/pr.sh --confirm-review [--title <title>] [--body-file <path>] [--confirm-wsl]
 
 Validate the current feature branch locally, push it, open (or reuse) a non-draft
 PR against main, enable squash auto-merge pinned to HEAD, and return to main.
+Use --confirm-review only after completing an adversarial review of the current HEAD.
 Use --confirm-wsl only when both core and full image builds and core/full WSL checks have already been completed elsewhere.
 EOF
 }
@@ -24,6 +25,10 @@ validate_changed_paths() {
   fi
   if grep -qE '^(build/|rootfs/)' <<<"$changed_files"; then
     validate_images=1
+  fi
+
+  if grep -qE '^tui/(package\.json|package-lock\.json)$' <<<"$changed_files"; then
+    npm ci --prefix tui --ignore-scripts --omit=optional --no-fund
   fi
 
   if grep -q '^tui/' <<<"$changed_files"; then
@@ -111,15 +116,22 @@ main() {
 TITLE=""
 BODY_FILE=""
 CONFIRM_WSL=0
+CONFIRM_REVIEW=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     --title) TITLE="${2:?--title requires a value}"; shift 2 ;;
     --body-file) BODY_FILE="${2:?--body-file requires a value}"; shift 2 ;;
     --confirm-wsl) CONFIRM_WSL="1"; shift ;;
+    --confirm-review) CONFIRM_REVIEW="1"; shift ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if [[ "$CONFIRM_REVIEW" != "1" ]]; then
+  echo "Complete an adversarial review of the current HEAD, then pass --confirm-review before pushing." >&2
+  exit 1
+fi
 
 ROOT="$(git rev-parse --show-toplevel)"
 INVOCATION_DIR="$(pwd -P)"
@@ -173,7 +185,7 @@ if [[ "$CHANGED_LINES" -gt 300 ]]; then
   echo "Warning: diff exceeds the 300-line small-PR target in agents.md. Consider splitting if feasible." >&2
 fi
 
-CHANGED_FILES="$(git diff --name-only origin/main...HEAD)"
+CHANGED_FILES="$(git diff --no-renames --name-only origin/main...HEAD)"
 validate_changed_paths "$CHANGED_FILES"
 
 SHA="$(git rev-parse HEAD)"

@@ -95,6 +95,72 @@ rootfs/etc/skel/.copilot/settings.json"
   assert.match(output, /Confirmed: core and full image builds and core\/full WSL checks were completed elsewhere/);
 });
 
+test("TUI manifest changes install lockfile dependencies before testing", () => {
+  for (const changedPath of ["tui/package.json", "tui/package-lock.json"]) {
+    const output = runBash(`
+npm() { printf 'npm:%s\\n' "$*"; }
+bash() { :; }
+node() { printf 'node:%s\\n' "$*"; }
+validate_changed_paths ${JSON.stringify(changedPath)}
+`);
+    const install = output.indexOf("npm:ci --prefix tui --ignore-scripts --omit=optional --no-fund");
+    const tests = output.indexOf("node:--test");
+    assert.ok(install >= 0 && tests > install, output);
+  }
+  const unrelated = runBash(`
+npm() { printf 'unexpected npm\\n'; }
+bash() { :; }
+node() { :; }
+validate_changed_paths "tui/package.json.backup
+tui/agent.js"
+`);
+  assert.doesNotMatch(unrelated, /unexpected npm/);
+});
+
+test("dependency installation failure stops validation before tests", () => {
+  const result = spawnSync("bash", ["-c", `
+source ${JSON.stringify(scriptFile)}
+npm() { return 1; }
+node() { printf 'unexpected node\\n'; }
+validate_changed_paths "tui/package-lock.json"
+`], { encoding: "utf8" });
+  assert.notEqual(result.status, 0);
+  assert.doesNotMatch(result.stdout, /unexpected node/);
+});
+
+test("push requires review confirmation and classifies both sides of renames", () => {
+  const setup = `
+source ${JSON.stringify(scriptFile)}
+git() {
+  case "$*" in
+    "rev-parse --show-toplevel") printf '%s\\n' ${JSON.stringify(repoDir)} ;;
+    "branch --show-current") echo feature ;;
+    "status --porcelain") : ;;
+    "config --local --get user.email") echo person@example.com ;;
+    "remote get-url origin"|"remote get-url --push origin") echo https://github.com/chenxizhang/agentos.git ;;
+    "fetch --quiet origin main") : ;;
+    "rev-list --count origin/main..HEAD") echo 1 ;;
+    "diff --numstat origin/main...HEAD"|"diff --name-only origin/main...HEAD") : ;;
+    "diff --no-renames --name-only origin/main...HEAD") printf 'build/old\\ndocs/new\\n' ;;
+    "rev-parse HEAD") echo abc123 ;;
+    "push -u origin feature") echo pushed; return 42 ;;
+    *) echo "unexpected git: $*" >&2; return 1 ;;
+  esac
+}
+gh-as() { :; }
+validate_changed_paths() { printf 'classified:%s\\n' "$1"; }
+`;
+  const missing = spawnSync("bash", ["-c", `${setup}\nmain`], { encoding: "utf8" });
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /adversarial review.*--confirm-review/);
+  assert.doesNotMatch(missing.stdout, /pushed/);
+
+  const confirmed = spawnSync("bash", ["-c", `${setup}\nmain --confirm-review`], { encoding: "utf8" });
+  assert.equal(confirmed.status, 42, confirmed.stderr);
+  assert.match(confirmed.stdout, /classified:build\/old\ndocs\/new/);
+  assert.match(confirmed.stdout, /pushed/);
+});
+
 test("reused drafts are promoted only when isDraft is true", () => {
   const output = runBash(`
 gh-as() { printf 'gh-as:%s\n' "$*"; }
