@@ -7,13 +7,13 @@ const SEMVER_CORE = "(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)";
 const PRERELEASE = "(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?";
 const BUILD = "(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?";
 
-export const SEMVER_RE = new RegExp(`^${SEMVER_CORE}${PRERELEASE}${BUILD}$`);
-export const TAG_RE = new RegExp(`^v${SEMVER_CORE}${PRERELEASE}${BUILD}$`);
+export const SEMVER_RE = new RegExp(`^${SEMVER_CORE}${PRERELEASE}${BUILD}(?![\\s\\S])`);
+export const TAG_RE = new RegExp(`^v${SEMVER_CORE}${PRERELEASE}${BUILD}(?![\\s\\S])`);
 
 export const TRACKED_ARTIFACTS = [
-  { name: "copilot-cli", repo: "github/copilot-cli", re: /github\/copilot-cli\/releases\/download\/([^\s/]+)\//g },
-  { name: "gh", repo: "cli/cli", re: /cli\/cli\/releases\/download\/([^\s/]+)\//g },
-  { name: "agent-browser", repo: "vercel-labs/agent-browser", re: /vercel-labs\/agent-browser\/releases\/download\/([^\s/]+)\//g },
+  { name: "copilot-cli", repo: "github/copilot-cli", re: /github\/copilot-cli\/releases\/download\/([^/]+)\//g },
+  { name: "gh", repo: "cli/cli", re: /cli\/cli\/releases\/download\/([^/]+)\//g },
+  { name: "agent-browser", repo: "vercel-labs/agent-browser", re: /vercel-labs\/agent-browser\/releases\/download\/([^/]+)\//g },
 ];
 
 export function parsePinnedArtifacts(content) {
@@ -37,15 +37,20 @@ export function parsePinnedArtifacts(content) {
 }
 
 export function parseNpmAuditResult(result) {
-  if (result.error) throw result.error;
+  if (result.error) throw new Error("npm audit could not execute");
   if (result.status !== 0 && result.status !== 1) {
     throw new Error(`npm audit exited with unexpected status ${result.status}`);
   }
   const raw = (result.stdout || "").trim();
   if (!raw) throw new Error(`npm audit produced empty output (status=${result.status})`);
-  const parsed = JSON.parse(raw);
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("npm audit produced invalid JSON");
+  }
   if (parsed.error) {
-    throw new Error(`npm audit error: ${parsed.error.code || "unknown"}`);
+    throw new Error("npm audit reported an error");
   }
   const counts = parsed?.metadata?.vulnerabilities;
   if (!counts || typeof counts !== "object") {
@@ -83,7 +88,11 @@ export async function runAudit({
   async function fetchJson(url, headers = {}) {
     const res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(15_000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();
+    try {
+      return await res.json();
+    } catch {
+      throw new Error("Invalid JSON response");
+    }
   }
 
   try {
@@ -91,13 +100,13 @@ export async function runAudit({
     const current = pkg.dependencies?.["@microsoft/copilot-sdk"] || "";
     if (!SEMVER_RE.test(current)) throw new Error("Invalid pinned @microsoft/copilot-sdk version");
     const data = await fetchJson(`${npmRegistry}/%40microsoft%2Fcopilot-sdk/latest`);
-    const latest = typeof data?.version === "string" ? data.version.trim() : "";
+    const latest = typeof data?.version === "string" ? data.version : "";
     if (!SEMVER_RE.test(latest)) throw new Error("Invalid npm registry version for @microsoft/copilot-sdk");
     if (latest !== current) {
       findings.push({ area: "TUI SDK (`tui/package.json`)", item: "@microsoft/copilot-sdk", current, latest });
     }
-  } catch (error) {
-    errors.push(`Copilot SDK check failed: ${error.message}`);
+  } catch {
+    errors.push("Copilot SDK check failed");
   }
 
   try {
@@ -108,8 +117,8 @@ export async function runAudit({
     );
     const finding = parseNpmAuditResult(auditResult);
     if (finding) findings.push(finding);
-  } catch (error) {
-    errors.push(`npm audit check failed: ${error.message}`);
+  } catch {
+    errors.push("npm audit check failed");
   }
 
   try {
@@ -125,7 +134,7 @@ export async function runAudit({
     for (const item of pinned) {
       try {
         const release = await fetchJson(`${apiBase}/repos/${item.repo}/releases/latest`, ghHeaders);
-        const latest = typeof release?.tag_name === "string" ? release.tag_name.trim() : "";
+        const latest = typeof release?.tag_name === "string" ? release.tag_name : "";
         if (!TAG_RE.test(latest)) {
           errors.push(`Unexpected release tag format for ${item.repo}`);
           continue;
@@ -133,12 +142,12 @@ export async function runAudit({
         if (latest !== item.current) {
           findings.push({ area: "Pinned artifact (`build/artifacts`)", item: item.name, current: item.current, latest });
         }
-      } catch (error) {
-        errors.push(`Release lookup failed for ${item.repo}: ${error.message}`);
+      } catch {
+        errors.push(`Release lookup failed for ${item.repo}`);
       }
     }
-  } catch (error) {
-    errors.push(`Pinned artifacts check failed: ${error.message}`);
+  } catch {
+    errors.push("Pinned artifacts check failed");
   }
 
   return {

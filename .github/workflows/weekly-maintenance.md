@@ -61,12 +61,12 @@ Manage the single rolling maintenance issue for `chenxizhang/agentos` strictly f
 2. If `errors` is non-empty:
    - Call `report_incomplete` summarizing the failed checks.
    - Do **not** create, update, or close any maintenance issue.
-3. Use read-only GitHub issue tools (`list_issues` with `state: "open"` and `labels: ["agent-ready"]`) to check whether an open issue whose title starts with `[maintenance] ` already exists.
+3. Use `list_issues` with `state: "OPEN"`, `labels: ["agent-ready"]`, and `fields: ["number", "title"]` to check whether an open issue whose title starts with `[maintenance] ` already exists. Do not read issue bodies.
 4. Apply the exact lifecycle transition:
    - **No findings (`findings` is empty) and no open `[maintenance] ` issue:** call `noop` with a brief confirmation that all tracked dependencies and pinned artifacts are current.
    - **No findings (`findings` is empty) and an open `[maintenance] ` issue exists:** call `close_issue` on that issue noting all tracked updates are now resolved on `main`.
    - **Findings exist and no open `[maintenance] ` issue exists:** call `create_issue` with title `Update dependencies and pinned artifacts` (prefix `[maintenance] ` is added automatically).
-   - **Findings exist and an open `[maintenance] ` issue exists:** call `update_issue` on that existing issue (replacing its `body`) so there is always at most one rolling maintenance issue.
+   - **Findings exist and an open `[maintenance] ` issue exists:** call `update_issue` with that existing `issue_number`, `operation: "replace"`, and the full new `body` so there is always at most one rolling maintenance issue.
 
 ## Issue body format (matching `.github/issue_template.md`)
 
