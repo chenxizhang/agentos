@@ -8,7 +8,7 @@
 | `rootfs/` | Files overlaid onto the Ubuntu 26.04.1 LTS WSL rootfs (`/usr/local/bin/agentos`, `/etc/skel/.copilot/settings.json`, skills, OOBE) |
 | `build/` | Docker multi-stage build (`dockerfile`), SHA-256 pinned inputs (`artifacts`, `core-artifacts`), `build.sh`, and `pack-tui.sh` |
 | `tests/` | Node unit/Canvas tests (`*.test.js`), container launcher check (`launcher.sh`), and real WSL end-to-end verification (`wsl.sh`) |
-| `.github/workflows/` | Cloud CI (`ci.yml`), unified Copilot draft promotion and review gate (`copilot-review-gate.yml`), `gh-aw` PAT-free weekly maintenance audit (`weekly-maintenance.md` / `weekly-maintenance.lock.yml`), automated Core/Full/TUI release (`release.yml`), and Copilot Cloud Agent setup (`copilot-setup-steps.yml`) |
+| `.github/workflows/` | Cloud CI (`ci.yml`), unified Copilot draft promotion and review gate (`copilot-review-gate.yml`), PAT-free `gh-aw` workflows (`weekly-maintenance.md`, `release-coordinator.md` and compiled `*.lock.yml`), automated Core/Full/TUI release (`release.yml`), and Copilot Cloud Agent setup (`copilot-setup-steps.yml`) |
 
 ### Security & runtime design
 
