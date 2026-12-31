@@ -144,7 +144,7 @@ jobs:
           async function hasTrustedTestCheck(headSha) {
             const checks = await apiGet(`/repos/${owner}/${repo}/commits/${headSha}/check-runs?check_name=test&per_page=100`);
             return (checks.check_runs || []).some(
-              (c) => c.name === "test" && c.app?.id === GITHUB_ACTIONS_APP_ID
+              (c) => c.name === "test" && c.app?.id === GITHUB_ACTIONS_APP_ID && c.status === "completed" && c.conclusion === "success"
             );
           }
 
@@ -439,7 +439,8 @@ jobs:
               if (!requested) throw new Error(`PR #${prNumber}: unable to request Copilot review.`);
             }
 
-            if (!pull.auto_merge) {
+            const hasThreatLabel = (pull.labels || []).some((l) => l.name === "agentic-threat-detected");
+            if (!pull.auto_merge && !hasThreatLabel) {
               try {
                 await graphqlRequest(
                   `mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) {
@@ -455,6 +456,8 @@ jobs:
               } catch (err) {
                 if (!/already enabled/i.test(err.message || "")) throw err;
               }
+            } else if (hasThreatLabel) {
+              console.log(`PR #${prNumber}: skipping auto-merge due to agentic-threat-detected label.`);
             }
 
             await apiRequest(`/repos/${owner}/${repo}/dispatches`, {

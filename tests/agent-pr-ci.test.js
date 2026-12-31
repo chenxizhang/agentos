@@ -152,12 +152,19 @@ test("agent-pr-discover binds strictly to the triggering Issue Worker run and ig
   assert.equal(ok.pr_number, "28");
   assert.equal(ok.head_sha, headSha);
 
-  // Untrusted third-party check named 'test' must not suppress discovery
-  const spoofedTest = await runDiscover({ existingChecks: [{ name: "test", app: { id: 99999 } }] });
-  assert.equal(spoofedTest.head_sha, headSha);
+  // Untrusted third-party check or pending/action_required Actions check must not suppress discovery
+  for (const existingChecks of [
+    [{ name: "test", app: { id: 99999 }, status: "completed", conclusion: "success" }],
+    [{ name: "test", app: { id: 15368 }, status: "queued", conclusion: null }],
+    [{ name: "test", app: { id: 15368 }, status: "completed", conclusion: "action_required" }],
+    [{ name: "test", app: { id: 15368 }, status: "completed", conclusion: "failure" }],
+  ]) {
+    const allowed = await runDiscover({ existingChecks });
+    assert.equal(allowed.head_sha, headSha);
+  }
 
   for (const cfg of [
-    { existingChecks: [{ name: "test", app: { id: 15368 } }] },
+    { existingChecks: [{ name: "test", app: { id: 15368 }, status: "completed", conclusion: "success" }] },
     { ciChanged: true },
     { pulls: [makeAgentPr({ body: "Unrelated PR without run URL" })] },
     { pulls: [makeAgentPr({ body: `https://github.com/chenxizhang/agentos/actions/runs/${runId}0` })] },
@@ -261,6 +268,12 @@ test("agent-pr-publish verifies provenance and base SHA, ignores spoofed reviewe
   assert.equal(fail.checkRuns[0].conclusion, "failure");
   assert.equal(fail.autoMergeCalls.length, 0);
   assert.equal(fail.dispatches.length, 0);
+
+  // Threat-flagged PR must NOT have auto-merge enabled automatically
+  const threatPr = runPublish({ pull: makeAgentPr({ labels: [{ name: "agent-pr" }, { name: "agentic-threat-detected" }] }) });
+  await threatPr.run();
+  assert.equal(threatPr.checkRuns[0].conclusion, "success");
+  assert.equal(threatPr.autoMergeCalls.length, 0);
 });
 
 test("ci.yml tests synthetic merge with read-only permissions, avoids PR cache writes, and targets the review gate", () => {
