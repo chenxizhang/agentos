@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { readFileSync, statSync } from "node:fs";
 import test from "node:test";
 
 const issueWorkerMd = readFileSync(new URL("../.github/workflows/issue-worker.md", import.meta.url), "utf8");
@@ -28,9 +29,13 @@ test("gh-aw issue-worker workflow is PAT-free, offline during agent execution, a
   assert.match(issueWorkerLock, /\\"labels\\":\[\\"agent-pr\\"\]/);
   assert.match(issueWorkerLock, /\\"reviewers\\":\[\\"copilot\\"\]/);
   assert.match(issueWorkerLock, /\\"report-as-issue\\":\\"false\\"/);
-  assert.match(issueWorkerLock, /shell\(node --check:\*\)/);
-  assert.match(issueWorkerLock, /shell\(node --test:\*\)/);
-  assert.match(issueWorkerLock, /shell\(bash -n:\*\)/);
+  assert.match(issueWorkerLock, /shell\(bash scripts\/validate\.sh\)/);
+  assert.match(issueWorkerLock, /shell\(bash build\/pack-tui\.sh dist\/agentos-tui\.tar\.gz\)/);
+  assert.doesNotMatch(issueWorkerLock, /shell\(node --test:\*\)|shell\(node --check:\*\)|shell\(bash -n:\*\)/);
+
+  const validatePath = new URL("../scripts/validate.sh", import.meta.url);
+  execFileSync("bash", ["-n", validatePath.pathname]);
+  assert.ok((statSync(validatePath).mode & 0o111) !== 0, "scripts/validate.sh must be executable");
 });
 
 test("offline issue worker defers build and rootfs issues that require image and WSL validation", () => {
