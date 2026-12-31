@@ -2,272 +2,197 @@ name: Copilot Review Gate
 
 on:
   workflow_run:
-    workflows: ["CI", "Agent PR Autopilot"]
+    workflows: ["CI"]
     types: [completed]
   repository_dispatch:
     types: [copilot-review-gate]
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/30 * * * *"
 
 permissions:
   contents: read
 
 jobs:
-  discover:
+  autopilot:
     if: >-
       ${{
         github.event_name != 'workflow_run' ||
-        (github.event.workflow_run.path == '.github/workflows/ci.yml' && github.event.workflow_run.event == 'pull_request') ||
-        (github.event.workflow_run.path == '.github/workflows/agent-pr-autopilot.yml' && github.event.workflow_run.conclusion == 'success')
+        (github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+         github.event.workflow_run.event == 'pull_request' &&
+         github.event.workflow_run.conclusion == 'success')
       }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
-      contents: read
-      pull-requests: read
+      actions: read
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: autopilot-${{ github.event.workflow_run.head_sha || 'sweep' }}
+      cancel-in-progress: false
     outputs:
-      heads: ${{ steps.heads.outputs.heads }}
+      heads: ${{ steps.promote.outputs.heads }}
+      requested_after_map: ${{ steps.promote.outputs.requested_after_map }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OWNER: ${{ github.repository_owner }}
       REPO: ${{ github.event.repository.name }}
-      TARGET_SHA: >-
-        ${{
-          github.event_name == 'workflow_run' &&
-          github.event.workflow_run.path == '.github/workflows/ci.yml' &&
-          github.event.workflow_run.event == 'pull_request' &&
-          github.event.workflow_run.head_sha || ''
-        }}
+      TARGET_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
     steps:
-      - id: heads
-        name: Discover open PR heads
+      - id: promote
+        name: Promote completed Copilot drafts and discover active PR heads
         run: |
-          node - <<'DISCOVER_EOF'
+          node - <<'AUTOPILOT_EOF'
           const fs = require("node:fs");
           const token = process.env.GH_TOKEN;
           const owner = process.env.OWNER;
           const repo = process.env.REPO;
-          const targetSha = (process.env.TARGET_SHA || "").trim();
-          const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
-          const maxHeads = 256;
-          const sweepIntervalMs = 15 * 60 * 1000;
-          const headers = {
-            Authorization: `Bearer ${token}`,
-            Accept: "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "copilot-review-gate",
-          };
-
-          async function discoverHeads() {
-            if (targetSha) {
-              return /^[0-9a-f]{40}$/i.test(targetSha) ? [targetSha] : [];
-            }
-            const pulls = [];
-            for (let page = 1; ; page++) {
-              const response = await fetch(
-                `${apiBase}/repos/${owner}/${repo}/pulls?state=open&sort=updated&direction=desc&per_page=100&page=${page}`,
-                { headers }
-              );
-              if (!response.ok) {
-                throw new Error(`GET pulls failed: ${response.status} ${await response.text()}`);
-              }
-              const batch = await response.json();
-              pulls.push(...batch);
-              if (batch.length < 100) break;
-            }
-            const heads = [];
-            const seen = new Set();
-            for (const pull of pulls) {
-              const sha = pull.head?.sha;
-              if (pull.draft || !sha || !/^[0-9a-f]{40}$/i.test(sha)) continue;
-              if (seen.has(sha)) continue;
-              seen.add(sha);
-              heads.push(sha);
-            }
-            if (heads.length > maxHeads) {
-              const offset = (Math.floor(Date.now() / sweepIntervalMs) * maxHeads) % heads.length;
-              const rotated = [];
-              for (let i = 0; i < maxHeads; i++) {
-                rotated.push(heads[(offset + i) % heads.length]);
-              }
-              console.log(`Selected ${rotated.length}/${heads.length} open PR heads for matrix cap (offset=${offset}).`);
-              return rotated;
-            }
-            return heads;
-          }
-
-          discoverHeads().then((heads) => {
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `heads=${JSON.stringify(heads)}\n`);
-          }).catch((error) => {
-            console.error(error.stack || error.message);
-            process.exit(1);
-          });
-          DISCOVER_EOF
-
-  reconcile-copilot-review-gate:
-    needs: discover
-    if: ${{ needs.discover.outputs.heads != '[]' && needs.discover.outputs.heads != '' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      actions: read
-      contents: read
-      checks: write
-      pull-requests: read
-    strategy:
-      fail-fast: false
-      matrix:
-        head_sha: ${{ fromJson(needs.discover.outputs.heads) }}
-    concurrency:
-      group: copilot-review-gate-sha-${{ matrix.head_sha }}
-      cancel-in-progress: false
-      queue: max
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      OWNER: ${{ github.repository_owner }}
-      REPO: ${{ github.event.repository.name }}
-      TARGET_SHA: ${{ matrix.head_sha }}
-      POLL_PENDING: >-
-        ${{
-          github.event_name == 'workflow_run' &&
-          github.event.workflow_run.path == '.github/workflows/ci.yml' &&
-          github.event.workflow_run.event == 'pull_request' &&
-          '1' || ''
-        }}
-    steps:
-      - name: Reconcile Copilot review status
-        run: |
-          node - <<'EOF'
-          const token = process.env.GH_TOKEN;
-          const owner = process.env.OWNER;
-          const repo = process.env.REPO;
           const targetSha = (process.env.TARGET_SHA || "").trim() || null;
-          const pollPending = Boolean(targetSha) && process.env.POLL_PENDING === "1";
-          const pollTimeoutMs = Number(process.env.POLL_TIMEOUT_MS) || 25 * 60 * 1000;
-          const fastPollWindowMs = 3 * 60 * 1000;
-          const fastPollIntervalMs = 30_000;
-          const slowPollIntervalMs = 60_000;
-          const maxPollIntervalMs = 180_000;
-          const pullRefreshIntervalMs = 120_000;
-          const rateLimitReserve = 200;
-          const budgetCallsPerInterval = 12;
-          const trustedWorkflows = new Map();
-          let rateLimit = null;
           const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
           const graphqlUrl = process.env.GITHUB_GRAPHQL_URL || "https://api.github.com/graphql";
+          const repoFullName = `${owner}/${repo}`.toLowerCase();
+
+          const COPILOT_AGENT_ACTOR_ID = 198982749;
+          const COPILOT_AGENT_WORKFLOW_PATH = "dynamic/copilot-swe-agent/copilot";
+          const COPILOT_REVIEWER_ACTOR_ID = 175728472;
+          const COPILOT_REVIEWER_WORKFLOW_PATH = "dynamic/agents/copilot-pull-request-reviewer";
+          const CI_WORKFLOW_PATH = ".github/workflows/ci.yml";
+          const COPILOT_COAUTHOR_RE =
+            /^Co-authored-by:\s*copilot-swe-agent\[bot\]\s*<198982749\+Copilot@users\.noreply\.github\.com>\s*$/im;
 
           const headers = {
             Authorization: `Bearer ${token}`,
             Accept: "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "copilot-review-gate",
+            "User-Agent": "copilot-review-gate-autopilot",
           };
-
           const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-          function parseHeaderInt(headersObj, name) {
-            const raw = headersObj?.get?.(name);
-            if (typeof raw !== "string" || !/^\d+$/.test(raw.trim())) return null;
-            return Number(raw.trim());
-          }
-
-          function recordRateLimit(response) {
-            const limit = parseHeaderInt(response.headers, "x-ratelimit-limit");
-            const remaining = parseHeaderInt(response.headers, "x-ratelimit-remaining");
-            const reset = parseHeaderInt(response.headers, "x-ratelimit-reset");
-            if (limit !== null && limit > 0 && remaining !== null && reset !== null && reset > 0) {
-              rateLimit = { limit, remaining, resetAtMs: reset * 1000 };
-            }
-          }
-
-          function computePollAction(startedAt, deadline, now) {
-            const remaining = deadline - now;
-            if (remaining <= 0) return { stop: "deadline", delayMs: 0 };
-            let interval = (now - startedAt) < fastPollWindowMs ? fastPollIntervalMs : slowPollIntervalMs;
-            if (rateLimit && rateLimit.resetAtMs > now) {
-              const reserve = Math.min(rateLimitReserve, Math.floor(rateLimit.limit * 0.2));
-              if (rateLimit.remaining <= reserve) {
-                return { stop: "budget", delayMs: 0 };
-              }
-              if (rateLimit.remaining < Math.floor(rateLimit.limit * 0.5)) {
-                const headroom = rateLimit.remaining - reserve;
-                const windowMs = Math.max(rateLimit.resetAtMs - now, slowPollIntervalMs);
-                const pacedInterval = Math.ceil((windowMs * budgetCallsPerInterval) / headroom);
-                interval = Math.min(Math.max(interval, pacedInterval), maxPollIntervalMs);
-              }
-            }
-            return { stop: null, delayMs: Math.min(interval, remaining) };
-          }
 
           async function apiRequest(path, options = {}) {
             const response = await fetch(`${apiBase}${path}`, {
               ...options,
               headers: { ...headers, ...(options.headers || {}) },
             });
-            recordRateLimit(response);
             if (!response.ok) {
               const error = new Error(`${options.method || "GET"} ${path} failed: ${response.status} ${await response.text()}`);
               error.status = response.status;
               throw error;
             }
-            if (response.status === 204) return null;
-            return response.json();
+            return response.status === 204 ? null : response.json();
           }
 
-          async function apiGet(path) {
-            return apiRequest(path);
+          async function graphqlRequest(query, variables) {
+            const response = await fetch(graphqlUrl, {
+              method: "POST",
+              headers: { ...headers, "Content-Type": "application/json" },
+              body: JSON.stringify({ query, variables }),
+            });
+            if (!response.ok) throw new Error(`GraphQL failed: ${response.status} ${await response.text()}`);
+            const payload = await response.json();
+            if (payload.errors?.length) throw new Error(`GraphQL errors: ${JSON.stringify(payload.errors)}`);
+            return payload.data;
           }
 
-          async function getOpenPullRequests() {
-            const pulls = [];
+          async function paginate(path) {
+            const sep = path.includes("?") ? "&" : "?";
+            const items = [];
             for (let page = 1; ; page++) {
-              const batch = await apiGet(`/repos/${owner}/${repo}/pulls?state=open&per_page=100&page=${page}`);
-              pulls.push(...batch);
+              const batch = await apiRequest(`${path}${sep}per_page=100&page=${page}`);
+              items.push(...batch);
               if (batch.length < 100) break;
             }
-            return pulls;
+            return items;
           }
 
-          async function getTrustedReviewerChecks(headSha) {
+          function isEligiblePull(pull) {
+            const defaultBranch = pull.base?.repo?.default_branch || "main";
+            return (
+              pull.state === "open" &&
+              pull.base?.ref === defaultBranch &&
+              pull.base?.repo?.full_name?.toLowerCase() === repoFullName &&
+              pull.head?.repo?.full_name?.toLowerCase() === repoFullName &&
+              pull.user?.login?.toLowerCase() === owner.toLowerCase()
+            );
+          }
+
+          async function getTrustedAgentRuns(prNumber, headBranch) {
+            const runs = [];
+            for (let page = 1; page <= 10; page++) {
+              const payload = await apiRequest(
+                `/repos/${owner}/${repo}/actions/runs?branch=${encodeURIComponent(headBranch)}&event=dynamic&per_page=100&page=${page}`
+              );
+              const batch = payload.workflow_runs || [];
+              for (const run of batch) {
+                if (
+                  run.event === "dynamic" &&
+                  run.path === COPILOT_AGENT_WORKFLOW_PATH &&
+                  run.actor?.id === COPILOT_AGENT_ACTOR_ID &&
+                  run.actor?.login === "Copilot" &&
+                  run.head_branch === headBranch &&
+                  run.head_repository?.full_name?.toLowerCase() === repoFullName &&
+                  (run.pull_requests || []).some((pr) => pr.number === prNumber)
+                ) {
+                  runs.push(run);
+                }
+              }
+              if (batch.length < 100) break;
+            }
+            return runs.sort((a, b) => b.id - a.id);
+          }
+
+          async function agentRunCoversHead(run, prNumber, expectedSha) {
+            if (run.head_sha === expectedSha) return true;
+            if (!(run.pull_requests || []).some((pr) => pr.number === prNumber && pr.head?.sha === expectedSha)) {
+              return false;
+            }
+            const runStart = Date.parse(run.created_at || "");
+            const runEnd = Date.parse(run.updated_at || "");
+            if (!Number.isFinite(runStart) || !Number.isFinite(runEnd)) return false;
+            const commit = await apiRequest(`/repos/${owner}/${repo}/commits/${expectedSha}`);
+            const commitTime = Date.parse(commit.commit?.committer?.date || "");
+            return (
+              commit.committer?.login === "web-flow" &&
+              commit.commit?.verification?.verified === true &&
+              COPILOT_COAUTHOR_RE.test(commit.commit?.message || "") &&
+              Number.isFinite(commitTime) &&
+              commitTime >= runStart - 60_000 &&
+              commitTime <= runEnd
+            );
+          }
+
+          async function getTrustedWorkflowChecks(headSha, checkName, validateWorkflow) {
             const runs = [];
             for (let page = 1; ; page++) {
-              const checks = await apiGet(
-                `/repos/${owner}/${repo}/commits/${headSha}/check-runs?check_name=copilot-pull-request-reviewer&filter=all&per_page=100&page=${page}`
+              const checks = await apiRequest(
+                `/repos/${owner}/${repo}/commits/${headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&filter=all&per_page=100&page=${page}`
               );
               for (const check of checks.check_runs || []) {
-                if (check.name !== "copilot-pull-request-reviewer") continue;
+                if (check.name !== checkName) continue;
                 let details;
-                try {
-                  details = new URL(check.details_url);
-                } catch {
+                try { details = new URL(check.details_url); } catch { continue; }
+                const match = details.pathname.match(/^\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)\/job\/(\d+)$/);
+                if (details.origin !== "https://github.com" || !match || match[1] !== owner || match[2] !== repo) {
                   continue;
                 }
-                const match = details.pathname.match(
-                  /^\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)\/job\/(\d+)$/
-                );
-                if (
-                  details.origin !== "https://github.com" ||
-                  !match || match[1] !== owner || match[2] !== repo ||
-                  match[4] !== String(check.id)
-                ) continue;
-                let workflow = trustedWorkflows.get(match[3]);
-                if (!workflow) {
-                  try {
-                    workflow = await apiGet(`/repos/${owner}/${repo}/actions/runs/${match[3]}`);
-                  } catch (error) {
-                    if (error.status === 404) continue;
-                    throw error;
-                  }
+                let workflow;
+                let job;
+                try {
+                  [workflow, job] = await Promise.all([
+                    apiRequest(`/repos/${owner}/${repo}/actions/runs/${match[3]}`),
+                    apiRequest(`/repos/${owner}/${repo}/actions/jobs/${match[4]}`),
+                  ]);
+                } catch (error) {
+                  if (error.status === 404) continue;
+                  throw error;
                 }
                 if (
-                  workflow.event === "dynamic" &&
-                  workflow.path === "dynamic/agents/copilot-pull-request-reviewer" &&
-                  workflow.actor?.id === 175728472 &&
-                  workflow.actor?.login === "Copilot" &&
+                  String(job.run_id) === match[3] &&
+                  job.head_sha === headSha &&
+                  job.check_run_url === `${apiBase}/repos/${owner}/${repo}/check-runs/${check.id}` &&
                   workflow.head_sha === headSha &&
-                  workflow.check_suite_id === check.check_suite?.id
+                  workflow.check_suite_id === check.check_suite?.id &&
+                  validateWorkflow(workflow)
                 ) {
-                  trustedWorkflows.set(match[3], workflow);
                   runs.push(check);
                 }
               }
@@ -276,14 +201,416 @@ jobs:
             return runs.sort((a, b) => b.id - a.id);
           }
 
-          async function getAllReviews(prNumber) {
-            const reviews = [];
+          async function hasTrustedPassingCi(pull, headSha) {
+            const defaultBranch = pull.base?.repo?.default_branch || "main";
+            const [latest] = await getTrustedWorkflowChecks(
+              headSha,
+              "test",
+              (wf) =>
+                wf.event === "pull_request" &&
+                wf.path === CI_WORKFLOW_PATH &&
+                (!wf.head_branch || wf.head_branch === pull.head.ref) &&
+                (!(wf.pull_requests?.length) ||
+                  wf.pull_requests.some((pr) => pr.number === pull.number && (!pr.base?.ref || pr.base.ref === defaultBranch)))
+            );
+            return latest?.status === "completed" && latest?.conclusion === "success";
+          }
+
+          async function hasUnchangedCiDefinition(pull) {
+            if (!pull.base?.sha || !pull.head?.sha) return false;
+            const path = `/repos/${owner}/${repo}/contents/${CI_WORKFLOW_PATH}`;
+            try {
+              const [base, head] = await Promise.all([
+                apiRequest(`${path}?ref=${encodeURIComponent(pull.base.sha)}`),
+                apiRequest(`${path}?ref=${encodeURIComponent(pull.head.sha)}`),
+              ]);
+              return base.type === "file" && head.type === "file" && Boolean(base.sha) && base.sha === head.sha;
+            } catch (error) {
+              if (error.status === 404) return false;
+              throw error;
+            }
+          }
+
+          async function hasManualConvertToDraft(prNumber) {
+            const query = `
+              query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) {
+                    timelineItems(itemTypes: [CONVERT_TO_DRAFT_EVENT], first: 100, after: $cursor) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes { ... on ConvertToDraftEvent { actor { login } } }
+                    }
+                  }
+                }
+              }
+            `;
+            let cursor = null;
+            while (true) {
+              const data = await graphqlRequest(query, { owner, repo, number: prNumber, cursor });
+              const connection = data.repository.pullRequest.timelineItems;
+              for (const node of connection.nodes || []) {
+                const actor = node.actor?.login?.toLowerCase() || "";
+                if (actor !== "github-actions" && actor !== "github-actions[bot]") return true;
+              }
+              if (!connection.pageInfo?.hasNextPage) break;
+              cursor = connection.pageInfo.endCursor;
+            }
+            return false;
+          }
+
+          async function enableSquashAutoMerge(pullRequestId, expectedHeadOid) {
+            const mutation = `
+              mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) {
+                enablePullRequestAutoMerge(input: {
+                  pullRequestId: $pullRequestId,
+                  mergeMethod: SQUASH,
+                  expectedHeadOid: $expectedHeadOid
+                }) { pullRequest { id } }
+              }
+            `;
+            try {
+              await graphqlRequest(mutation, { pullRequestId, expectedHeadOid });
+            } catch (error) {
+              if (/already enabled/i.test(error.message || "")) return;
+              throw error;
+            }
+          }
+
+          async function ensureCopilotReviewRequested(prNumber, headSha) {
+            const [latest] = await getTrustedWorkflowChecks(
+              headSha,
+              "copilot-pull-request-reviewer",
+              (wf) =>
+                wf.event === "dynamic" &&
+                wf.path === COPILOT_REVIEWER_WORKFLOW_PATH &&
+                wf.actor?.id === COPILOT_REVIEWER_ACTOR_ID &&
+                wf.actor?.login === "Copilot"
+            );
+            if (latest && (latest.status !== "completed" || latest.conclusion === "success")) {
+              return 0;
+            }
+            const priorFailedId = latest?.id || 0;
+            for (const attempt of [
+              {
+                path: `/repos/${owner}/${repo}/pulls/${prNumber}/requested_reviewers`,
+                body: { reviewers: ["copilot-pull-request-reviewer[bot]"] },
+                extraHeaders: {},
+              },
+              {
+                path: `/repos/${owner}/${repo}/pulls/${prNumber}/copilot-code-review`,
+                body: {},
+                extraHeaders: { "X-GitHub-Api-Version": "2026-03-10" },
+              },
+            ]) {
+              try {
+                await apiRequest(attempt.path, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json", ...attempt.extraHeaders },
+                  body: JSON.stringify(attempt.body),
+                });
+                console.log(`PR #${prNumber}: requested Copilot code review on ${headSha}.`);
+                return priorFailedId;
+              } catch (error) {
+                console.log(`PR #${prNumber}: review request fallback (${error.status || error.message}).`);
+              }
+            }
+            return 0;
+          }
+
+          async function reconcileDraftPull(prNumber, expectedSha, deadline) {
+            while (true) {
+              const pull = await apiRequest(`/repos/${owner}/${repo}/pulls/${prNumber}`);
+              if (!isEligiblePull(pull) || pull.head.sha !== expectedSha) return { promoted: false, replacedId: 0 };
+              if (!(pull.changed_files > 0)) return { promoted: false, replacedId: 0 };
+
+              const agentRuns = await getTrustedAgentRuns(pull.number, pull.head.ref);
+              if (agentRuns.length === 0) return { promoted: false, replacedId: 0 };
+              if (agentRuns.some((run) => run.status !== "completed")) {
+                if (!targetSha || Date.now() >= deadline) return { promoted: false, replacedId: 0 };
+                await sleep(15_000);
+                continue;
+              }
+
+              const [latestAgent] = agentRuns;
+              if (latestAgent.conclusion !== "success") return { promoted: false, replacedId: 0 };
+              if (/^\[wip\]/i.test((pull.title || "").trim())) return { promoted: false, replacedId: 0 };
+              if (!(await agentRunCoversHead(latestAgent, pull.number, expectedSha))) return { promoted: false, replacedId: 0 };
+              if (!(await hasTrustedPassingCi(pull, expectedSha))) return { promoted: false, replacedId: 0 };
+
+              const latestPull = await apiRequest(`/repos/${owner}/${repo}/pulls/${prNumber}`);
+              if (!isEligiblePull(latestPull) || latestPull.head.sha !== expectedSha ||
+                  latestPull.base.sha !== pull.base.sha ||
+                  !(latestPull.changed_files > 0) || /^\[wip\]/i.test((latestPull.title || "").trim())) {
+                return { promoted: false, replacedId: 0 };
+              }
+              if (!(await hasUnchangedCiDefinition(latestPull))) return { promoted: false, replacedId: 0 };
+              if (await hasManualConvertToDraft(pull.number)) return { promoted: false, replacedId: 0 };
+
+              if (!latestPull.draft) {
+                return { promoted: false, replacedId: await ensureCopilotReviewRequested(pull.number, expectedSha) };
+              }
+              await graphqlRequest(
+                `mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { id } } }`,
+                { id: latestPull.node_id }
+              );
+              try {
+                if (!latestPull.auto_merge) {
+                  await enableSquashAutoMerge(latestPull.node_id, expectedSha);
+                }
+              } catch (error) {
+                try {
+                  await graphqlRequest(
+                    `mutation($id: ID!) { convertPullRequestToDraft(input: { pullRequestId: $id }) { pullRequest { id } } }`,
+                    { id: latestPull.node_id }
+                  );
+                } catch (rollbackError) {
+                  console.error(`PR #${prNumber}: draft rollback failed: ${rollbackError.message}`);
+                }
+                throw error;
+              }
+              const replacedId = await ensureCopilotReviewRequested(pull.number, expectedSha);
+              console.log(`PR #${prNumber}: promoted to ready for review with squash auto-merge enabled.`);
+              return { promoted: true, replacedId };
+            }
+          }
+
+          async function main() {
+            const pulls = await paginate(`/repos/${owner}/${repo}/pulls?state=open`);
+            const deadline = Date.now() + 10 * 60 * 1000;
+            const requestedAfterMap = {};
+            let failed = false;
+
+            for (const pull of pulls) {
+              if (!isEligiblePull(pull)) continue;
+              if (targetSha && pull.head.sha !== targetSha) continue;
+              try {
+                const { replacedId } = await reconcileDraftPull(pull.number, pull.head.sha, deadline);
+                if (replacedId > 0) {
+                  requestedAfterMap[pull.head.sha] = Math.max(requestedAfterMap[pull.head.sha] || 0, replacedId);
+                }
+              } catch (error) {
+                console.error(`PR #${pull.number}: ${error.stack || error.message}`);
+                failed = true;
+              }
+            }
+
+            const currentPulls = await paginate(`/repos/${owner}/${repo}/pulls?state=open`);
+            const heads = [];
+            const seen = new Set();
+            if (targetSha) {
+              if (/^[0-9a-f]{40}$/i.test(targetSha)) {
+                const hasActive =
+                  currentPulls.some((pull) => !pull.draft && pull.head?.sha === targetSha);
+                if (hasActive) heads.push(targetSha);
+              }
+            } else {
+              for (const pull of currentPulls) {
+                const sha = pull.head?.sha;
+                if (!pull.draft && /^[0-9a-f]{40}$/i.test(sha || "") && !seen.has(sha)) {
+                  seen.add(sha);
+                  heads.push(sha);
+                }
+              }
+            }
+
+            if (process.env.GITHUB_OUTPUT) {
+              fs.appendFileSync(
+                process.env.GITHUB_OUTPUT,
+                `heads=${JSON.stringify(heads)}\nrequested_after_map=${JSON.stringify(requestedAfterMap)}\n`
+              );
+            }
+            if (failed) process.exit(1);
+          }
+
+          main().catch((error) => {
+            console.error(error.stack || error.message);
+            process.exit(1);
+          });
+          AUTOPILOT_EOF
+
+  reconcile:
+    needs: autopilot
+    if: >-
+      ${{
+        always() &&
+        needs.autopilot.result != 'cancelled' &&
+        needs.autopilot.outputs.heads != '' &&
+        needs.autopilot.outputs.heads != '[]'
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      checks: write
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        head_sha: ${{ fromJson(needs.autopilot.outputs.heads) }}
+    concurrency:
+      group: copilot-review-gate-${{ matrix.head_sha }}
+      cancel-in-progress: false
+      queue: max
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OWNER: ${{ github.repository_owner }}
+      REPO: ${{ github.event.repository.name }}
+      TARGET_SHA: ${{ matrix.head_sha }}
+      POLL_PENDING: ${{ github.event_name == 'workflow_run' && '1' || '' }}
+      REQUESTED_AFTER_MAP: ${{ needs.autopilot.outputs.requested_after_map || '{}' }}
+    steps:
+      - name: Reconcile Copilot review gate
+        run: |
+          node - <<'GATE_EOF'
+          const token = process.env.GH_TOKEN;
+          const owner = process.env.OWNER;
+          const repo = process.env.REPO;
+          const targetSha = (process.env.TARGET_SHA || "").trim() || null;
+          const pollPending = Boolean(targetSha) && process.env.POLL_PENDING === "1";
+          const pollTimeoutMs = Number(process.env.POLL_TIMEOUT_MS) || 25 * 60 * 1000;
+          let requestedAfterMap = {};
+          try { requestedAfterMap = JSON.parse(process.env.REQUESTED_AFTER_MAP || "{}"); } catch {}
+          const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
+          const graphqlUrl = process.env.GITHUB_GRAPHQL_URL || "https://api.github.com/graphql";
+
+          const COPILOT_REVIEWER_ACTOR_ID = 175728472;
+          const COPILOT_REVIEWER_WORKFLOW_PATH = "dynamic/agents/copilot-pull-request-reviewer";
+          const COPILOT_ERROR_REVIEW_RE = /Copilot (?:encountered an error|wasn't able to review)/i;
+          const SUBMITTED_REVIEW_STATES = new Set(["APPROVED", "COMMENTED", "CHANGES_REQUESTED"]);
+          const STOP_LOSS_MARKER = "<!-- agentos-stop-loss -->";
+          const STOP_LOSS_LABEL = "needs-human";
+          const RATE_LIMIT_RESERVE = 150;
+
+          const trustedWorkflows = new Map();
+          const trustedJobs = new Map();
+          let rateLimitRemaining = null;
+
+          const headers = {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "copilot-review-gate",
+          };
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          async function apiRequest(path, options = {}) {
+            const response = await fetch(`${apiBase}${path}`, {
+              ...options,
+              headers: { ...headers, ...(options.headers || {}) },
+            });
+            const rem = response.headers?.get?.("x-ratelimit-remaining");
+            if (typeof rem === "string" && /^\d+$/.test(rem.trim())) {
+              rateLimitRemaining = Number(rem.trim());
+            }
+            if (!response.ok) {
+              const error = new Error(`${options.method || "GET"} ${path} failed: ${response.status} ${await response.text()}`);
+              error.status = response.status;
+              throw error;
+            }
+            return response.status === 204 ? null : response.json();
+          }
+
+          async function paginate(path) {
+            const sep = path.includes("?") ? "&" : "?";
+            const items = [];
             for (let page = 1; ; page++) {
-              const batch = await apiGet(`/repos/${owner}/${repo}/pulls/${prNumber}/reviews?per_page=100&page=${page}`);
-              reviews.push(...batch);
+              const batch = await apiRequest(`${path}${sep}per_page=100&page=${page}`);
+              items.push(...batch);
               if (batch.length < 100) break;
             }
-            return reviews;
+            return items;
+          }
+
+          async function getActivePullsForHead(headSha) {
+            const pulls = await paginate(`/repos/${owner}/${repo}/pulls?state=open`);
+            return pulls.filter((pull) => !pull.draft && pull.head?.sha === headSha);
+          }
+
+          async function getTrustedReviewerChecks(headSha) {
+            const ignoreUpToId = Number(requestedAfterMap[headSha]) || 0;
+            const runs = [];
+            for (let page = 1; ; page++) {
+              const checks = await apiRequest(
+                `/repos/${owner}/${repo}/commits/${headSha}/check-runs?check_name=copilot-pull-request-reviewer&filter=all&per_page=100&page=${page}`
+              );
+              for (const check of checks.check_runs || []) {
+                if (check.name !== "copilot-pull-request-reviewer") continue;
+                if (ignoreUpToId > 0 && check.id <= ignoreUpToId) continue;
+                let details;
+                try { details = new URL(check.details_url); } catch { continue; }
+                const match = details.pathname.match(/^\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)\/job\/(\d+)$/);
+                if (details.origin !== "https://github.com" || !match || match[1] !== owner || match[2] !== repo) {
+                  continue;
+                }
+                let workflow = trustedWorkflows.get(match[3]);
+                let job = trustedJobs.get(match[4]);
+                try {
+                  if (!workflow) workflow = await apiRequest(`/repos/${owner}/${repo}/actions/runs/${match[3]}`);
+                  if (!job) job = await apiRequest(`/repos/${owner}/${repo}/actions/jobs/${match[4]}`);
+                } catch (error) {
+                  if (error.status === 404) continue;
+                  throw error;
+                }
+                if (
+                  String(job.run_id) === match[3] &&
+                  job.head_sha === headSha &&
+                  job.check_run_url === `${apiBase}/repos/${owner}/${repo}/check-runs/${check.id}` &&
+                  workflow.event === "dynamic" &&
+                  workflow.path === COPILOT_REVIEWER_WORKFLOW_PATH &&
+                  workflow.actor?.id === COPILOT_REVIEWER_ACTOR_ID &&
+                  workflow.actor?.login === "Copilot" &&
+                  workflow.head_sha === headSha &&
+                  workflow.check_suite_id === check.check_suite?.id
+                ) {
+                  trustedWorkflows.set(match[3], workflow);
+                  trustedJobs.set(match[4], job);
+                  runs.push(check);
+                }
+              }
+              if ((checks.check_runs || []).length < 100) break;
+            }
+            return runs.sort((a, b) => b.id - a.id);
+          }
+
+          function isSubstantiveCopilotReview(review) {
+            return (
+              review.user?.login === "copilot-pull-request-reviewer[bot]" &&
+              SUBMITTED_REVIEW_STATES.has(review.state) &&
+              Number.isFinite(Date.parse(review.submitted_at || "")) &&
+              !COPILOT_ERROR_REVIEW_RE.test(review.body || "")
+            );
+          }
+
+          function computeReviewFloorMs(checks) {
+            const latest = checks[0];
+            let floor = Date.parse(latest?.started_at || "");
+            for (const check of checks) {
+              if (check.status !== "completed" || check.conclusion !== "success") break;
+              const started = Date.parse(check.started_at || "");
+              if (Number.isFinite(started) && (!Number.isFinite(floor) || started < floor)) {
+                floor = started;
+              }
+            }
+            return floor;
+          }
+
+          async function inspectPullReviews(prNumber, headSha, minStartedAtMs, latestStartedAtMs) {
+            const reviews = await paginate(`/repos/${owner}/${repo}/pulls/${prNumber}/reviews`);
+            const [latestHeadReview] = reviews.filter((review) =>
+              review.user?.login === "copilot-pull-request-reviewer[bot]" &&
+              SUBMITTED_REVIEW_STATES.has(review.state) &&
+              review.commit_id === headSha &&
+              Date.parse(review.submitted_at || "") >= latestStartedAtMs - 5_000
+            ).sort((a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at) || b.id - a.id);
+            const substantive = reviews.filter(isSubstantiveCopilotReview);
+            const headReviews = substantive.filter((review) => review.commit_id === headSha);
+            const hasFloorReview = Number.isFinite(minStartedAtMs) &&
+              headReviews.some((review) => Date.parse(review.submitted_at) >= minStartedAtMs - 5_000);
+            const hasLatestReview = Number.isFinite(latestStartedAtMs) &&
+              headReviews.some((review) => Date.parse(review.submitted_at) >= latestStartedAtMs - 5_000);
+            const hasErrorReview = Boolean(latestHeadReview && COPILOT_ERROR_REVIEW_RE.test(latestHeadReview.body || ""));
+            return { hasFloorReview, hasLatestReview, hasErrorReview, rounds: substantive.length };
           }
 
           async function getUnresolvedThreadCount(prNumber) {
@@ -305,30 +632,57 @@ jobs:
               const response = await fetch(graphqlUrl, {
                 method: "POST",
                 headers: { ...headers, "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  query,
-                  variables: { owner, repo, number: prNumber, cursor },
-                }),
+                body: JSON.stringify({ query, variables: { owner, repo, number: prNumber, cursor } }),
               });
-              if (!response.ok) {
-                throw new Error(`GraphQL failed: ${response.status} ${await response.text()}`);
-              }
+              if (!response.ok) throw new Error(`GraphQL failed: ${response.status}`);
               const payload = await response.json();
-              if (payload.errors?.length) {
-                throw new Error(`GraphQL errors: ${JSON.stringify(payload.errors)}`);
+              if (payload.errors?.length) throw new Error(`GraphQL errors: ${JSON.stringify(payload.errors)}`);
+              const conn = payload.data.repository.pullRequest.reviewThreads;
+              for (const node of conn.nodes || []) {
+                if (!node.isResolved) unresolved++;
               }
-              const connection = payload.data.repository.pullRequest.reviewThreads;
-              for (const thread of connection.nodes) {
-                if (!thread.isResolved) unresolved++;
-              }
-              if (!connection.pageInfo.hasNextPage) break;
-              cursor = connection.pageInfo.endCursor;
+              if (!conn.pageInfo?.hasNextPage) break;
+              cursor = conn.pageInfo.endCursor;
             }
             return unresolved;
           }
 
+          async function maybeFlagStopLoss(pull, rounds, unresolved) {
+            if (rounds < 2 || !(unresolved > 0)) return;
+            try {
+              const hasLabel = (pull.labels || []).some((l) => l.name === STOP_LOSS_LABEL);
+              if (!hasLabel) {
+                await apiRequest(`/repos/${owner}/${repo}/issues/${pull.number}/labels`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ labels: [STOP_LOSS_LABEL] }),
+                });
+              }
+              const comments = await paginate(`/repos/${owner}/${repo}/issues/${pull.number}/comments`);
+              if (!comments.some((c) => (c.body || "").includes(STOP_LOSS_MARKER))) {
+                const body = [
+                  STOP_LOSS_MARKER,
+                  `**2-round convergence stop-loss reached:** Copilot Code Review completed ${rounds} substantive review rounds with ${unresolved} unresolved thread(s) remaining.`,
+                  "",
+                  "Per `agents.md`, stop automatic fix iterations and either resolve non-blocking threads (auto-merge will proceed immediately) or split this PR.",
+                ].join("\n");
+                await apiRequest(`/repos/${owner}/${repo}/issues/${pull.number}/comments`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ body }),
+                });
+              }
+            } catch (error) {
+              console.log(`PR #${pull.number}: stop-loss notice skipped (${error.status || error.message}).`);
+            }
+          }
+
+          function pullSetKey(pulls) {
+            return pulls.map((p) => p.number).sort((a, b) => a - b).join(",");
+          }
+
           async function getLatestGateCheck(headSha) {
-            const checks = await apiGet(
+            const checks = await apiRequest(
               `/repos/${owner}/${repo}/commits/${headSha}/check-runs?check_name=copilot-review-gate&per_page=100`
             );
             return (checks.check_runs || [])
@@ -337,53 +691,35 @@ jobs:
           }
 
           async function createGateCheck(headSha) {
-            const startedAtIso = new Date().toISOString();
+            const startedAt = new Date().toISOString();
             const created = await apiRequest(`/repos/${owner}/${repo}/check-runs`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                name: "copilot-review-gate",
-                head_sha: headSha,
-                status: "in_progress",
-                started_at: startedAtIso,
-              }),
+              body: JSON.stringify({ name: "copilot-review-gate", head_sha: headSha, status: "in_progress", started_at: startedAt }),
             });
-            return {
-              ...created,
-              status: "in_progress",
-              conclusion: null,
-              started_at: created.started_at || startedAtIso,
-            };
+            return { ...created, status: "in_progress", conclusion: null, started_at: created.started_at || startedAt };
           }
 
           async function markGateInProgress(gateCheck) {
             if (gateCheck.status === "in_progress") return gateCheck;
-            const startedAtIso = new Date().toISOString();
+            const startedAt = !pollPending && Number.isFinite(Date.parse(gateCheck.started_at || ""))
+              ? gateCheck.started_at : new Date().toISOString();
             await apiRequest(`/repos/${owner}/${repo}/check-runs/${gateCheck.id}`, {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                status: "in_progress",
-                started_at: startedAtIso,
-              }),
+              body: JSON.stringify({ status: "in_progress", started_at: startedAt }),
             });
-            return { ...gateCheck, status: "in_progress", conclusion: null, started_at: startedAtIso };
+            return { ...gateCheck, status: "in_progress", conclusion: null, started_at: startedAt };
           }
 
-          async function completeGateCheck(gateCheck, conclusion, summary) {
-            if (
-              gateCheck.status === "completed" &&
-              gateCheck.conclusion === conclusion &&
-              gateCheck.output?.summary === summary
-            ) {
-              return gateCheck;
-            }
+          async function completeGateCheck(gateCheck, conclusion, summary, externalId = gateCheck.external_id) {
             await apiRequest(`/repos/${owner}/${repo}/check-runs/${gateCheck.id}`, {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 status: "completed",
                 conclusion,
+                external_id: externalId,
                 completed_at: new Date().toISOString(),
                 output: {
                   title: conclusion === "success" ? "Copilot review verified" : "Copilot review gate blocked",
@@ -394,190 +730,187 @@ jobs:
             return { ...gateCheck, status: "completed", conclusion, output: { summary } };
           }
 
-          async function evaluatePullRequest(prNumber, headSha) {
-            const reviews = await getAllReviews(prNumber);
-            const hasReviewForHead = reviews.some(
-              (review) =>
-                review.user?.login === "copilot-pull-request-reviewer[bot]" &&
-                review.commit_id === headSha
-            );
-            if (!hasReviewForHead) {
-              return { state: "pending", summary: `PR #${prNumber}: waiting for the Copilot review record.` };
-            }
-            const unresolved = await getUnresolvedThreadCount(prNumber);
-            return {
-              state: unresolved > 0 ? "failure" : "success",
-              summary: `PR #${prNumber}: ${unresolved} unresolved review thread(s).`,
-            };
-          }
+          async function reconcileHead(headSha) {
+            const priorGate = await getLatestGateCheck(headSha);
+            const priorSuccess = priorGate?.status === "completed" && priorGate.conclusion === "success" ? priorGate : null;
+            let gateCheck = priorSuccess ? await markGateInProgress(priorGate) : priorGate;
 
-          async function getActivePullsForHead(headSha) {
-            return (await getOpenPullRequests()).filter(
-              (pull) => !pull.draft && pull.head.sha === headSha
-            );
-          }
-
-          async function reconcileHead(headSha, deadline = Date.now() + pollTimeoutMs) {
-            const priorGateCheck = await getLatestGateCheck(headSha);
-            let gateCheck = priorGateCheck;
-            const reopenedSuccess = priorGateCheck?.status === "completed" && priorGateCheck.conclusion === "success";
-            if (reopenedSuccess) {
-              gateCheck = await markGateInProgress(gateCheck);
+            async function restoreIfNoActivePulls() {
+              if (priorSuccess) {
+                await completeGateCheck(
+                  gateCheck,
+                  "success",
+                  priorSuccess.output?.summary || "Copilot review verified."
+                );
+              }
             }
 
             let pulls = await getActivePullsForHead(headSha);
             if (pulls.length === 0) {
-              if (reopenedSuccess) {
-                await completeGateCheck(
-                  gateCheck,
-                  "success",
-                  priorGateCheck.output?.summary || "Copilot review verified."
-                );
-              }
-              return true;
+              await restoreIfNoActivePulls();
+              return;
             }
-            let lastPullRefreshAt = Date.now();
 
             if (!gateCheck) {
               gateCheck = await createGateCheck(headSha);
-            }
-
-            const startedAt = Date.now();
-            const parsedStartedAt = gateCheck.started_at ? Date.parse(gateCheck.started_at) : Number.NaN;
-            let waitStartedAt = Number.isFinite(parsedStartedAt) ? parsedStartedAt : startedAt;
-            let sweepDeadline = waitStartedAt + pollTimeoutMs;
-            let lastReviewer = null;
-
-            async function ensureGateInProgress() {
-              if (gateCheck.status === "in_progress") return;
+            } else if (gateCheck.status !== "in_progress") {
               gateCheck = await markGateInProgress(gateCheck);
-              const reopenedAt = gateCheck.started_at ? Date.parse(gateCheck.started_at) : Number.NaN;
-              waitStartedAt = Number.isFinite(reopenedAt) ? reopenedAt : Date.now();
-              sweepDeadline = waitStartedAt + pollTimeoutMs;
             }
+
+            const runStartedAt = Date.now();
+            const parsedStart = Date.parse(gateCheck.started_at || "");
+            const waitStartedAt = Number.isFinite(parsedStart) ? parsedStart : runStartedAt;
+            const deadline = runStartedAt + pollTimeoutMs;
+            let lastPullRefreshAt = runStartedAt;
 
             while (true) {
-              const loopNow = Date.now();
-              if ((loopNow - lastPullRefreshAt) >= pullRefreshIntervalMs) {
+              if (Date.now() - lastPullRefreshAt >= 120_000) {
                 pulls = await getActivePullsForHead(headSha);
                 lastPullRefreshAt = Date.now();
-                if (pulls.length === 0) return true;
+                if (pulls.length === 0) {
+                  await restoreIfNoActivePulls();
+                  return;
+                }
               }
 
-              const [latest] = await getTrustedReviewerChecks(headSha);
-              lastReviewer = latest || null;
+              const checks = await getTrustedReviewerChecks(headSha);
+              const latest = checks[0] ?? null;
+
               if (latest?.status === "completed" && latest.conclusion !== "success") {
-                if (lastPullRefreshAt < loopNow) {
-                  pulls = await getActivePullsForHead(headSha);
-                  lastPullRefreshAt = Date.now();
-                  if (pulls.length === 0) return true;
+                pulls = await getActivePullsForHead(headSha);
+                if (pulls.length === 0) {
+                  await restoreIfNoActivePulls();
+                  return;
                 }
-                const summary = `Trusted Copilot reviewer completed with conclusion=${latest.conclusion}.`;
-                gateCheck = await completeGateCheck(gateCheck, "failure", summary);
-                return false;
+                await completeGateCheck(
+                  gateCheck,
+                  "failure",
+                  `Trusted Copilot reviewer completed with conclusion=${latest.conclusion}.`
+                );
+                return;
               }
+
               if (latest?.status === "completed" && latest.conclusion === "success") {
-                if (lastPullRefreshAt < loopNow) {
-                  pulls = await getActivePullsForHead(headSha);
-                  lastPullRefreshAt = Date.now();
-                  if (pulls.length === 0) return true;
+                pulls = await getActivePullsForHead(headSha);
+                lastPullRefreshAt = Date.now();
+                if (pulls.length === 0) {
+                  await restoreIfNoActivePulls();
+                  return;
                 }
-                const results = [];
+                const latestStartedMs = Date.parse(latest.started_at || "");
+                const floorMs = computeReviewFloorMs(checks);
+                const inspected = [];
                 for (const pull of pulls) {
-                  results.push(await evaluatePullRequest(pull.number, headSha));
+                  const info = await inspectPullReviews(pull.number, headSha, floorMs, latestStartedMs);
+                  inspected.push({ pull, ...info });
                 }
-                const summary = results.map((result) => result.summary).join("\n");
-                if (results.some((result) => result.state === "failure")) {
-                  gateCheck = await completeGateCheck(gateCheck, "failure", summary);
-                  return false;
+                if (inspected.some((entry) => entry.hasErrorReview)) {
+                  await completeGateCheck(gateCheck, "failure",
+                    "Trusted Copilot reviewer submitted an error-placeholder review. Request a new Copilot review.");
+                  return;
                 }
-                if (results.every((result) => result.state === "success")) {
+                const coverage = priorGate?.external_id?.match(/^reviewer:(\d+);pulls:([\d,]+)$/);
+                const preservedCoverage = coverage && Number(coverage[1]) === latest.id &&
+                  pulls.every((pull) => coverage[2].split(",").includes(String(pull.number)));
+                const allReviewed =
+                  inspected.every((entry) => entry.hasFloorReview) &&
+                  (inspected.some((entry) => entry.hasLatestReview) || preservedCoverage);
+
+                if (allReviewed) {
                   const currentPulls = await getActivePullsForHead(headSha);
                   const [currentLatest] = await getTrustedReviewerChecks(headSha);
-                  lastReviewer = currentLatest || null;
-                  const prevIds = pulls.map((pull) => pull.number).sort((a, b) => a - b);
-                  const currIds = currentPulls.map((pull) => pull.number).sort((a, b) => a - b);
-                  const samePulls = currIds.length === prevIds.length &&
-                    currIds.every((num, idx) => num === prevIds[idx]);
-                  const sameReviewer = currentLatest?.id === latest.id &&
+                  const sameState =
+                    currentLatest?.id === latest.id &&
                     currentLatest?.status === "completed" &&
-                    currentLatest?.conclusion === "success";
-                  if (samePulls && sameReviewer) {
-                    gateCheck = await completeGateCheck(gateCheck, "success", summary);
-                    return true;
+                    currentLatest?.conclusion === "success" &&
+                    pullSetKey(currentPulls) === pullSetKey(pulls);
+
+                  if (sameState) {
+                    const summaryLines = [];
+                    for (const { pull, rounds } of inspected) {
+                      let unresolved = null;
+                      try {
+                        unresolved = await getUnresolvedThreadCount(pull.number);
+                      } catch (error) {
+                        console.log(`PR #${pull.number}: unresolved thread lookup skipped (${error.message}).`);
+                      }
+                      if (unresolved !== null) {
+                        await maybeFlagStopLoss(pull, rounds, unresolved);
+                      }
+                      const threadNote = unresolved === null
+                        ? "thread resolution enforced by ruleset"
+                        : `${unresolved} unresolved thread(s); enforced by ruleset`;
+                      summaryLines.push(`PR #${pull.number}: Copilot review verified (round ${rounds}, ${threadNote}).`);
+                    }
+                    const finalPulls = await getActivePullsForHead(headSha);
+                    const [finalLatest] = await getTrustedReviewerChecks(headSha);
+                    if (pullSetKey(finalPulls) === pullSetKey(pulls) &&
+                        finalLatest?.id === latest.id && finalLatest.status === "completed" &&
+                        finalLatest.conclusion === "success") {
+                      await completeGateCheck(gateCheck, "success", summaryLines.join("\n"),
+                        `reviewer:${latest.id};pulls:${pullSetKey(pulls)}`);
+                      return;
+                    }
+                    if (!pollPending || Date.now() >= deadline) return;
+                    pulls = finalPulls;
+                    lastPullRefreshAt = Date.now();
+                    if (pulls.length === 0) {
+                      await restoreIfNoActivePulls();
+                      return;
+                    }
+                    continue;
                   }
-                  console.log(`PR or reviewer state changed on ${headSha} before publishing success; re-evaluating.`);
-                  if (currentPulls.length === 0) return true;
-                  if (currentLatest?.status === "completed" && currentLatest.conclusion !== "success") {
-                    const failureSummary = `Trusted Copilot reviewer completed with conclusion=${currentLatest.conclusion}.`;
-                    gateCheck = await completeGateCheck(gateCheck, "failure", failureSummary);
-                    return false;
-                  }
+
                   pulls = currentPulls;
                   lastPullRefreshAt = Date.now();
-                  await ensureGateInProgress();
-                  if (!pollPending) return true;
-                  if (Date.now() >= deadline) {
-                    console.log(`Deadline reached while revalidating ${headSha}; leaving gate pending for next sweep.`);
-                    return true;
+                  if (pulls.length === 0) {
+                    await restoreIfNoActivePulls();
+                    return;
                   }
+                  if (currentLatest?.status === "completed" && currentLatest.conclusion !== "success") {
+                    await completeGateCheck(
+                      gateCheck,
+                      "failure",
+                      `Trusted Copilot reviewer completed with conclusion=${currentLatest.conclusion}.`
+                    );
+                    return;
+                  }
+                  if (!pollPending || Date.now() >= deadline) return;
                   continue;
                 }
               }
-              if (!pollPending && !lastReviewer && Date.now() >= sweepDeadline) {
-                const summary = `Timed out waiting for Copilot review on ${headSha}.`;
-                gateCheck = await completeGateCheck(gateCheck, "failure", summary);
-                return false;
-              }
-              await ensureGateInProgress();
-              console.log(`Waiting for trusted Copilot checks and reviews on ${headSha}.`);
-              if (!pollPending) return true;
-              const action = computePollAction(startedAt, deadline, Date.now());
-              if (action.stop === "deadline") break;
-              if (action.stop === "budget") {
-                console.log(
-                  `Shared REST rate-limit remaining (${rateLimit.remaining}/${rateLimit.limit}) reached reserve on ${headSha}; leaving gate pending for next sweep.`
-                );
-                return true;
-              }
-              await sleep(action.delayMs);
-            }
 
-            if (lastReviewer) {
-              console.log(`Trusted Copilot reviewer (${lastReviewer.status}) exists on ${headSha}; leaving gate pending for next sweep.`);
-              return true;
+              if (!pollPending) {
+                if (!latest && Date.now() - waitStartedAt >= pollTimeoutMs) {
+                  await completeGateCheck(gateCheck, "failure", `Timed out waiting for Copilot review on ${headSha}.`);
+                }
+                return;
+              }
+
+              const remaining = deadline - Date.now();
+              if (remaining <= 0) {
+                if (!latest) {
+                  await completeGateCheck(gateCheck, "failure", `Timed out waiting for Copilot review on ${headSha}.`);
+                }
+                return;
+              }
+              if (rateLimitRemaining !== null && rateLimitRemaining <= RATE_LIMIT_RESERVE) {
+                console.log(`REST rate-limit reserve reached (${rateLimitRemaining}); leaving gate pending for sweep.`);
+                return;
+              }
+
+              const interval = (Date.now() - runStartedAt) < 180_000 ? 20_000 : 45_000;
+              await sleep(Math.min(interval, remaining));
             }
-            const summary = `Timed out waiting for Copilot review on ${headSha}.`;
-            gateCheck = await completeGateCheck(gateCheck, "failure", summary);
-            return false;
           }
 
           async function main() {
-            const headShas = new Set();
-            if (targetSha) {
-              headShas.add(targetSha);
-            } else {
-              const pullRequests = await getOpenPullRequests();
-              for (const pull of pullRequests) {
-                if (pull.draft) continue;
-                headShas.add(pull.head.sha);
-              }
-            }
-            const deadline = Date.now() + pollTimeoutMs;
-            let errored = false;
-            await Promise.all([...headShas].map(async (headSha) => {
-              try {
-                await reconcileHead(headSha, deadline);
-              } catch (error) {
-                console.error(`${headSha}: ${error.stack || error.message}`);
-                errored = true;
-              }
-            }));
-            if (errored) process.exit(1);
+            if (!targetSha || !/^[0-9a-f]{40}$/i.test(targetSha)) return;
+            await reconcileHead(targetSha);
           }
 
           main().catch((error) => {
             console.error(error.stack || error.message);
             process.exit(1);
           });
-          EOF
+          GATE_EOF

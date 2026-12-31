@@ -8,7 +8,7 @@
 | `rootfs/` | Files overlaid onto the Ubuntu 26.04.1 LTS WSL rootfs (`/usr/local/bin/agentos`, `/etc/skel/.copilot/settings.json`, skills, OOBE) |
 | `build/` | Docker multi-stage build (`dockerfile`), SHA-256 pinned inputs (`artifacts`, `core-artifacts`), `build.sh`, and `pack-tui.sh` |
 | `tests/` | Node unit/Canvas tests (`*.test.js`), container launcher check (`launcher.sh`), and real WSL end-to-end verification (`wsl.sh`) |
-| `.github/workflows/` | Cloud CI (`ci.yml`), Copilot draft PR promotion (`agent-pr-autopilot.yml`), trusted review gate (`copilot-review-gate.yml`), automated Core/Full/TUI release (`release.yml`), and Copilot Cloud Agent setup (`copilot-setup-steps.yml`) |
+| `.github/workflows/` | Cloud CI (`ci.yml`), unified Copilot draft promotion and review gate (`copilot-review-gate.yml`), automated Core/Full/TUI release (`release.yml`), and Copilot Cloud Agent setup (`copilot-setup-steps.yml`) |
 
 ### Security & runtime design
 
@@ -21,7 +21,7 @@
 
 ### PR automation limitations
 
-The autopilot uses `GITHUB_TOKEN`. Its promotion does not trigger the `ready_for_review` CI event, and its auto-merge may not trigger the push CI workflow on `main`. The review gate also reconciles on a schedule; an untargeted autopilot handoff does not poll pending reviews. PRs changing `.github/workflows/ci.yml` are not automatically promoted and require separate review.
+PR promotion and review gating run inside `.github/workflows/copilot-review-gate.yml` using `GITHUB_TOKEN`. Its promotion does not trigger the `ready_for_review` CI event, and auto-merge enabled with `GITHUB_TOKEN` may not trigger the push CI workflow on `main`. Unresolved review threads are enforced in real time by the repository ruleset (`required_review_thread_resolution`), so resolving the final thread merges immediately without re-running CI or waiting for the 30-minute fallback sweep. PRs changing `.github/workflows/ci.yml` are not automatically promoted and require manual promotion.
 
 Manually converting a Copilot PR back to draft permanently opts it out of autopilot promotion, while a `github-actions` rollback after a transient auto-merge setup failure can still be retried.
 
@@ -35,7 +35,7 @@ npm ci --prefix tui --ignore-scripts --omit=optional --no-fund
 
 # Syntax checks & unit tests
 for f in tui/*.js; do node --check "$f"; done
-bash -n rootfs/usr/local/bin/agentos build/build.sh build/pack-tui.sh tests/wsl.sh
+for s in rootfs/usr/local/bin/agentos build/build.sh build/pack-tui.sh tests/wsl.sh; do bash -n "$s"; done
 node --test tests/*.test.js
 
 # With agent-browser and Chrome installed locally:
