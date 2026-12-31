@@ -320,6 +320,7 @@ test("release tag resolver increments preview tags, enforces ancestry and single
   assert.match(releaseWorkflow, /--latest/);
   assert.match(maintWorkflow, /contents: read/);
   assert.match(maintWorkflow, /issues: write/);
+  assert.match(maintWorkflow, /ref: \$\{\{ inputs\.dry_run && github\.ref \|\| github\.event\.repository\.default_branch \}\}/);
 });
 
 test("scripts/pr.sh is executable, passes bash -n, validates origin remote, and enforces gh-as auto-merge", () => {
