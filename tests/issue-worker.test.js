@@ -1,0 +1,28 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+const issueWorkerMd = readFileSync(new URL("../.github/workflows/issue-worker.md", import.meta.url), "utf8");
+const issueWorkerLock = readFileSync(new URL("../.github/workflows/issue-worker.lock.yml", import.meta.url), "utf8");
+
+test("gh-aw issue-worker workflow is PAT-free, offline during agent execution, and scopes comments and concurrency per issue", () => {
+  assert.match(issueWorkerMd, /copilot-requests: write/);
+  assert.match(issueWorkerMd, /network: \{\}/);
+  assert.match(issueWorkerMd, /ref: main/);
+  assert.match(issueWorkerMd, /labels: \[agent-pr\]/);
+  assert.match(issueWorkerMd, /reviewers: \[copilot\]/);
+  assert.match(issueWorkerMd, /draft: false/);
+  assert.match(issueWorkerMd, /protected-files: request-review/);
+  assert.doesNotMatch(issueWorkerMd, /target: "\*"/);
+  assert.doesNotMatch(issueWorkerMd, /COPILOT_ASSIGN_TOKEN|COPILOT_GITHUB_TOKEN/);
+
+  assert.match(issueWorkerLock, /^name: "Issue Worker"$/m);
+  assert.match(issueWorkerLock, /gh-aw-issue-worker-\$\{\{/);
+  assert.match(issueWorkerLock, /copilot-requests: write/);
+  assert.match(issueWorkerLock, /COPILOT_GITHUB_TOKEN: \$\{\{ github\.token \}\}/);
+  assert.match(issueWorkerLock, /\\"base_branch\\":\\"main\\"/);
+  assert.match(issueWorkerLock, /\\"draft\\":false/);
+  assert.match(issueWorkerLock, /\\"labels\\":\[\\"agent-pr\\"\]/);
+  assert.match(issueWorkerLock, /\\"reviewers\\":\[\\"copilot\\"\]/);
+  assert.match(issueWorkerLock, /\\"report-as-issue\\":\\"false\\"/);
+});
