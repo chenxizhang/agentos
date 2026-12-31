@@ -5,7 +5,7 @@ on:
     workflows: ["CI"]
     types: [completed]
   repository_dispatch:
-    types: [copilot-review-gate]
+    types: [copilot-review-gate, agent-pr-ci]
   schedule:
     - cron: "*/30 * * * *"
 
@@ -28,7 +28,7 @@ jobs:
       contents: write
       pull-requests: write
     concurrency:
-      group: autopilot-${{ github.event.workflow_run.head_sha || 'sweep' }}
+      group: autopilot-${{ (github.event_name == 'workflow_run' && github.event.workflow_run.head_sha) || (github.event_name == 'repository_dispatch' && github.event.action == 'agent-pr-ci' && github.event.client_payload.head_sha) || 'sweep' }}
       cancel-in-progress: false
     outputs:
       heads: ${{ steps.promote.outputs.heads }}
@@ -37,7 +37,8 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OWNER: ${{ github.repository_owner }}
       REPO: ${{ github.event.repository.name }}
-      TARGET_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
+      TARGET_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || (github.event_name == 'repository_dispatch' && github.event.action == 'agent-pr-ci' && github.event.client_payload.head_sha) || '' }}
+      TARGETED_DISPATCH: ${{ github.event_name == 'repository_dispatch' && github.event.action == 'agent-pr-ci' && '1' || '' }}
     steps:
       - id: promote
         name: Promote completed Copilot drafts and discover active PR heads
@@ -48,6 +49,7 @@ jobs:
           const owner = process.env.OWNER;
           const repo = process.env.REPO;
           const targetSha = (process.env.TARGET_SHA || "").trim() || null;
+          const targetedDispatch = process.env.TARGETED_DISPATCH === "1";
           const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
           const graphqlUrl = process.env.GITHUB_GRAPHQL_URL || "https://api.github.com/graphql";
           const repoFullName = `${owner}/${repo}`.toLowerCase();
@@ -375,6 +377,9 @@ jobs:
           }
 
           async function main() {
+            if (targetedDispatch && !/^[0-9a-f]{40}$/i.test(targetSha || "")) {
+              throw new Error("Invalid agent PR head SHA");
+            }
             const pulls = await paginate(`/repos/${owner}/${repo}/pulls?state=open`);
             const deadline = Date.now() + 10 * 60 * 1000;
             const requestedAfterMap = {};
@@ -457,7 +462,7 @@ jobs:
       OWNER: ${{ github.repository_owner }}
       REPO: ${{ github.event.repository.name }}
       TARGET_SHA: ${{ matrix.head_sha }}
-      POLL_PENDING: ${{ github.event_name == 'workflow_run' && '1' || '' }}
+      POLL_PENDING: ${{ (github.event_name == 'workflow_run' || (github.event_name == 'repository_dispatch' && github.event.action == 'agent-pr-ci')) && '1' || '' }}
       REQUESTED_AFTER_MAP: ${{ needs.autopilot.outputs.requested_after_map || '{}' }}
     steps:
       - name: Reconcile Copilot review gate
