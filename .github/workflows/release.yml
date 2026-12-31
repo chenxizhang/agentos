@@ -7,22 +7,30 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.0-preview.11)'
-        required: true
+        description: 'Release tag (existing explicit tag must point to the selected dispatch ref SHA; e.g. v1.0.0-preview.15) or "auto" to increment latest preview tag'
+        required: false
+        default: 'auto'
         type: string
       title:
-        description: 'Release title (optional, defaults to AgentOS <tag>)'
+        description: 'Release title (optional, defaults to AgentOS Preview <N> or AgentOS <tag>)'
         required: false
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -30,26 +38,150 @@ jobs:
           cache: npm
           cache-dependency-path: tui/package-lock.json
 
+      - id: resolve
+        name: Resolve release tag and title
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TITLE: ${{ inputs.title }}
+          RELEASE_TARGET: ${{ github.sha }}
+        run: |
+          node - <<'RESOLVE_EOF'
+          const crypto = require("node:crypto");
+          const fs = require("node:fs");
+          const { execFileSync, spawnSync } = require("node:child_process");
+
+          function resolveReleaseMetadata({ eventName, refName, inputTag, inputTitle, listTags, isAncestor, commitsSince }) {
+            let tag = eventName === "push" ? refName : (inputTag || "auto").trim();
+            if (eventName !== "push" && (!tag || tag === "auto")) {
+              const tags = listTags();
+              const latest = tags.find((t) => /^v\d+\.\d+\.\d+-preview\.\d+$/.test(t));
+              if (!latest) {
+                throw new Error("No existing vX.Y.Z-preview.N tag found; provide an explicit tag.");
+              }
+              if (!isAncestor(latest)) {
+                throw new Error(`Latest preview tag ${latest} is not an ancestor of HEAD; provide an explicit tag or merge main first.`);
+              }
+              const ahead = commitsSince(latest);
+              if (!(ahead > 0)) {
+                throw new Error(`No new commits since ${latest}; pass an explicit tag to republish.`);
+              }
+              const match = latest.match(/^(v\d+\.\d+\.\d+-preview\.)(\d+)$/);
+              tag = `${match[1]}${Number(match[2]) + 1}`;
+              if (tags.includes(tag)) {
+                throw new Error(`Computed auto tag ${tag} already exists.`);
+              }
+            }
+
+            if (/[\r\n]/.test(tag)) {
+              throw new Error("Release tag must be a single line.");
+            }
+            const version = tag.replace(/^v/, "");
+            if (!tag.startsWith("v") || !/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.test(version)) {
+              throw new Error(`Unsupported release tag format: ${tag}`);
+            }
+
+            let title = (inputTitle || "").trim();
+            if (/[\r\n]/.test(title)) {
+              throw new Error("Release title must be a single line.");
+            }
+            if (!title) {
+              const previewMatch = tag.match(/^v\d+\.\d+\.\d+-preview\.(\d+)$/);
+              title = previewMatch ? `AgentOS Preview ${previewMatch[1]}` : `AgentOS ${tag}`;
+            }
+            return { tag, version, title };
+          }
+
+          function writeOutput(filePath, entries) {
+            const delim = `EOF_${crypto.randomBytes(12).toString("hex")}`;
+            const lines = Object.entries(entries).map(([k, v]) => `${k}<<${delim}\n${v}\n${delim}\n`);
+            fs.appendFileSync(filePath, lines.join(""));
+          }
+
+          function inspectRemoteTag(tag, targetSha, eventName) {
+            const result = spawnSync(
+              "git",
+              ["ls-remote", "--exit-code", "--tags", "origin", `refs/tags/${tag}`, `refs/tags/${tag}^{}`],
+              { encoding: "utf8" },
+            );
+            if (result.status === 2) {
+              if (eventName === "push") {
+                throw new Error(`Remote tag ${tag} is missing for the tag-push event.`);
+              }
+              return { exists: false, buildSha: targetSha };
+            }
+            if (result.status !== 0) {
+              throw new Error(`Unable to verify remote tag ${tag} (git ls-remote exited ${result.status ?? "unknown"}).`);
+            }
+            let tagObject = "";
+            let tagCommit = "";
+            for (const line of (result.stdout || "").split("\n")) {
+              const match = line.match(/^([0-9a-f]+)\s+(.+)$/);
+              if (!match) continue;
+              if (match[2] === `refs/tags/${tag}^{}`) tagCommit = match[1];
+              if (match[2] === `refs/tags/${tag}`) tagObject = match[1];
+            }
+            const resolved = tagCommit || tagObject;
+            if (!resolved) throw new Error(`Unable to determine remote commit for existing tag ${tag}.`);
+            if (resolved !== targetSha) {
+              throw new Error(`Existing remote tag ${tag} resolves to ${resolved}, not ${targetSha}.`);
+            }
+            return { exists: true, buildSha: resolved };
+          }
+
+          function main() {
+            const meta = resolveReleaseMetadata({
+              eventName: process.env.EVENT_NAME || "",
+              refName: process.env.REF_NAME || "",
+              inputTag: process.env.INPUT_TAG || "",
+              inputTitle: process.env.INPUT_TITLE || "",
+              listTags: () =>
+                execFileSync("git", ["tag", "-l", "v*-preview.*", "--sort=-v:refname"], { encoding: "utf8" })
+                  .split("\n").map((s) => s.trim()).filter(Boolean),
+              isAncestor: (latestTag) => {
+                try {
+                  execFileSync("git", ["merge-base", "--is-ancestor", latestTag, "HEAD"], { stdio: "ignore" });
+                  return true;
+                } catch {
+                  return false;
+                }
+              },
+              commitsSince: (latestTag) =>
+                Number(execFileSync("git", ["rev-list", `${latestTag}..HEAD`, "--count"], { encoding: "utf8" }).trim()),
+            });
+            console.log(`Resolved release: tag=${meta.tag}, version=${meta.version}, title=${meta.title}`);
+            if (process.env.GITHUB_OUTPUT) {
+              const remote = inspectRemoteTag(
+                meta.tag,
+                process.env.RELEASE_TARGET || "",
+                process.env.EVENT_NAME || "",
+              );
+              writeOutput(process.env.GITHUB_OUTPUT, {
+                ...meta,
+                tag_was_existing: remote.exists ? "true" : "false",
+                tag_build_sha: remote.buildSha,
+              });
+            }
+          }
+
+          main();
+          RESOLVE_EOF
+
       - name: Sync TUI version with release tag
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_VERSION: ${{ steps.resolve.outputs.version }}
         run: |
-          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          VERSION="${TAG#v}"
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Unsupported release tag format: $TAG" >&2
-            exit 1
-          fi
           node -e '
             const fs = require("fs");
-            const ver = process.argv[1];
+            const ver = process.env.RELEASE_VERSION;
             for (const file of ["tui/package.json", "tui/package-lock.json"]) {
               const data = JSON.parse(fs.readFileSync(file, "utf8"));
               data.version = ver;
               if (data.packages && data.packages[""]) data.packages[""].version = ver;
               fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n");
             }
-          ' "$VERSION"
+          '
 
       - name: Install TUI dependencies and run unit tests
         run: |
@@ -83,11 +215,75 @@ jobs:
       - name: Publish GitHub Release as Latest
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_TAG: ${{ inputs.tag }}
-          INPUT_TITLE: ${{ inputs.title }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          RELEASE_TITLE: ${{ steps.resolve.outputs.title }}
+          RELEASE_TARGET: ${{ github.sha }}
+          TAG_WAS_EXISTING: ${{ steps.resolve.outputs.tag_was_existing }}
+          TAG_BUILD_SHA: ${{ steps.resolve.outputs.tag_build_sha }}
         run: |
-          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          TITLE="${INPUT_TITLE:-AgentOS ${TAG}}"
+          TAG="${RELEASE_TAG}"
+          TITLE="${RELEASE_TITLE}"
+          if [[ ! "${TAG#v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid resolved tag: $TAG" >&2
+            exit 1
+          fi
+          # BEGIN REMOTE TAG VERIFICATION
+          lookup_remote_tag() {
+            local remote_status=0
+            local remote_output
+            remote_output="$(git ls-remote --exit-code --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}" 2>/dev/null)" || remote_status=$?
+            if [[ "$remote_status" -eq 2 ]]; then
+              return 2
+            fi
+            if [[ "$remote_status" -ne 0 ]]; then
+              echo "Unable to verify remote tag $TAG (git ls-remote exited $remote_status)." >&2
+              return "$remote_status"
+            fi
+
+            local remote_tag_object=""
+            local remote_tag_commit=""
+            local remote_hash
+            local remote_ref
+            while read -r remote_hash remote_ref; do
+              if [[ "$remote_ref" == "refs/tags/${TAG}^{}" ]]; then
+                remote_tag_commit="$remote_hash"
+              elif [[ "$remote_ref" == "refs/tags/${TAG}" ]]; then
+                remote_tag_object="$remote_hash"
+              fi
+            done <<< "$remote_output"
+            remote_tag_commit="${remote_tag_commit:-$remote_tag_object}"
+            if [[ -z "$remote_tag_commit" ]]; then
+              echo "Unable to determine remote commit for existing tag $TAG." >&2
+              return 1
+            fi
+            printf '%s\n' "$remote_tag_commit"
+          }
+
+          REMOTE_LOOKUP_STATUS=0
+          REMOTE_TAG_COMMIT="$(lookup_remote_tag)" || REMOTE_LOOKUP_STATUS=$?
+          if [[ "$REMOTE_LOOKUP_STATUS" -eq 0 ]]; then
+            if [[ "$TAG_WAS_EXISTING" == "true" && "$REMOTE_TAG_COMMIT" != "$TAG_BUILD_SHA" ]]; then
+              echo "Refusing to publish $TAG: remote tag changed during the build from $TAG_BUILD_SHA to $REMOTE_TAG_COMMIT." >&2
+              exit 1
+            fi
+            if [[ "$REMOTE_TAG_COMMIT" != "$RELEASE_TARGET" ]]; then
+              echo "Refusing to publish $TAG: existing remote tag resolves to $REMOTE_TAG_COMMIT, not $RELEASE_TARGET." >&2
+              exit 1
+            fi
+            git fetch --quiet --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+            TAG_COMMIT="$(git rev-parse "${TAG}^{commit}")"
+            if [[ "$TAG_COMMIT" != "$RELEASE_TARGET" ]]; then
+              echo "Refusing to publish $TAG: existing tag points to $TAG_COMMIT, not $RELEASE_TARGET." >&2
+              exit 1
+            fi
+          elif [[ "$REMOTE_LOOKUP_STATUS" -eq 2 ]]; then
+            if [[ "$TAG_WAS_EXISTING" == "true" ]]; then
+              echo "Refusing to publish $TAG: the existing remote tag disappeared before release publication." >&2
+              exit 1
+            fi
+          else
+            exit 1
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" --clobber \
               dist/release/agentos-amd64.wsl \
@@ -99,6 +295,7 @@ jobs:
             gh release edit "$TAG" --latest --prerelease=false --title "$TITLE"
           else
             gh release create "$TAG" \
+              --target "$RELEASE_TARGET" \
               --latest \
               --title "$TITLE" \
               --generate-notes \
@@ -109,3 +306,4 @@ jobs:
               dist/release/packages-core.tsv \
               dist/release/checksums.txt
           fi
+          # END REMOTE TAG VERIFICATION
