@@ -37,12 +37,12 @@ function makeAgentPr(overrides = {}) {
   };
 }
 
-function runDiscover({ pulls = [makeAgentPr()], existingChecks = [], ciChanged = false } = {}) {
+function runDiscover({ pulls = [makeAgentPr()], existingChecks = [], ciChanged = false, runAttempt = "1" } = {}) {
   const context = vm.createContext({
     Date, URL,
     require() { return { appendFileSync() {} }; },
     console: { log() {}, error() {} },
-    process: { env: { GH_TOKEN: "ghs", OWNER: "chenxizhang", REPO: "agentos", RUN_ID: runId, RUN_CREATED_AT: runCreatedAt } },
+    process: { env: { GH_TOKEN: "ghs", OWNER: "chenxizhang", REPO: "agentos", RUN_ID: runId, RUN_CREATED_AT: runCreatedAt, RUN_ATTEMPT: runAttempt } },
     async fetch(url) {
       const p = new URL(url);
       if (p.pathname.endsWith("/pulls")) return { ok: true, status: 200, async json() { return pulls; } };
@@ -61,7 +61,7 @@ function runDiscover({ pulls = [makeAgentPr()], existingChecks = [], ciChanged =
   return vm.runInContext("discover()", context);
 }
 
-function runPublish({ pull = makeAgentPr(), testResult = "success", ciChanged = false, reviewerChecks = [], untrustedReviewer = false } = {}) {
+function runPublish({ pull = makeAgentPr(), testResult = "success", ciChanged = false, reviewerChecks = [], untrustedReviewer = false, reviewFailures = [] } = {}) {
   const checkRuns = [];
   const reviewRequests = [];
   const autoMergeCalls = [];
@@ -123,6 +123,12 @@ function runPublish({ pull = makeAgentPr(), testResult = "success", ciChanged = 
       }
       if (p.pathname.endsWith("/requested_reviewers") && opts.method === "POST") {
         reviewRequests.push(JSON.parse(opts.body));
+        if (reviewFailures.includes("requested_reviewers")) return { ok: false, status: 422, async text() { return "failed"; } };
+        return { ok: true, status: 201, async json() { return {}; } };
+      }
+      if (p.pathname.endsWith("/copilot-code-review") && opts.method === "POST") {
+        reviewRequests.push(JSON.parse(opts.body));
+        if (reviewFailures.includes("copilot-code-review")) return { ok: false, status: 422, async text() { return "failed"; } };
         return { ok: true, status: 201, async json() { return {}; } };
       }
       throw new Error(`Unexpected request: ${url}`);
@@ -148,6 +154,11 @@ test("agent-pr-discover binds strictly to the triggering Issue Worker run and ig
     { existingChecks: [{ name: "test", app: { id: 15368 } }] },
     { ciChanged: true },
     { pulls: [makeAgentPr({ body: "Unrelated PR without run URL" })] },
+    { pulls: [makeAgentPr({ body: `https://github.com/chenxizhang/agentos/actions/runs/${runId}0` })] },
+    { pulls: [makeAgentPr({ body: `https://github.com/chenxizhang/agentos/actions/runs/${runId}/extra` })] },
+    { pulls: [makeAgentPr({ body: `https://github.com/chenxizhang/agentos/actions/runs/${runId}.` })] },
+    { pulls: [makeAgentPr({ body: `evilhttps://github.com/chenxizhang/agentos/actions/runs/${runId}` })] },
+    { pulls: [makeAgentPr({ body: `https://example.com/https://github.com/chenxizhang/agentos/actions/runs/${runId}` })] },
     { pulls: [makeAgentPr({ created_at: "2026-12-31T07:00:00Z" })] },
     { pulls: [makeAgentPr({ draft: true })] },
     { pulls: [makeAgentPr({ user: { login: "someone-else" } })] },
@@ -157,6 +168,11 @@ test("agent-pr-discover binds strictly to the triggering Issue Worker run and ig
     const res = await runDiscover(cfg);
     assert.equal(res.head_sha, "");
   }
+
+  const rerun = await runDiscover({ runAttempt: "2", existingChecks: [{ name: "test", app: { id: 15368 } }] });
+  assert.equal(rerun.head_sha, headSha);
+  const markdown = await runDiscover({ pulls: [makeAgentPr({ body: `[run](https://github.com/chenxizhang/agentos/actions/runs/${runId})` })] });
+  assert.equal(markdown.head_sha, headSha);
 });
 
 test("agent-pr-publish verifies provenance and base SHA, ignores spoofed reviewer checks, and fails closed on failure", async () => {
@@ -166,6 +182,25 @@ test("agent-pr-publish verifies provenance and base SHA, ignores spoofed reviewe
   assert.equal(pass.checkRuns[0].conclusion, "success");
   assert.equal(pass.reviewRequests.length, 1);
   assert.equal(pass.autoMergeCalls.length, 1);
+
+  for (const body of [
+    `https://github.com/chenxizhang/agentos/actions/runs/${runId}0`,
+    `https://github.com/chenxizhang/agentos/actions/runs/${runId}/extra`,
+    `https://github.com/chenxizhang/agentos/actions/runs/${runId}?other=1`,
+  ]) {
+    const invalidRun = runPublish({ pull: makeAgentPr({ body }) });
+    await invalidRun.run();
+    assert.equal(invalidRun.checkRuns.length, 0);
+  }
+
+  const fallback = runPublish({ reviewFailures: ["requested_reviewers"] });
+  await fallback.run();
+  assert.equal(fallback.reviewRequests.length, 2);
+  assert.equal(fallback.autoMergeCalls.length, 1);
+
+  const noReview = runPublish({ reviewFailures: ["requested_reviewers", "copilot-code-review"] });
+  await assert.rejects(noReview.run(), /unable to request Copilot review/);
+  assert.equal(noReview.autoMergeCalls.length, 0);
 
   // Untrusted reviewer check must NOT suppress requesting genuine Copilot review
   const spoofedRev = runPublish({
@@ -188,9 +223,9 @@ test("agent-pr-publish verifies provenance and base SHA, ignores spoofed reviewe
   await genuineRev.run();
   assert.equal(genuineRev.reviewRequests.length, 0);
 
-  // Base moved before publish -> skip cleanly
+  // Base moved before publish -> fail rather than report a successful handoff
   const movedBase = runPublish({ pull: makeAgentPr({ base: { ref: "main", sha: "c".repeat(40), repo: { full_name: "chenxizhang/agentos", default_branch: "main" } } }) });
-  await movedBase.run();
+  await assert.rejects(movedBase.run(), /base changed before publish/);
   assert.equal(movedBase.checkRuns.length, 0);
 
   const fail = runPublish({ testResult: "failure" });

@@ -66,6 +66,7 @@ jobs:
       REPO: ${{ github.event.repository.name }}
       RUN_ID: ${{ github.event.workflow_run.id }}
       RUN_CREATED_AT: ${{ github.event.workflow_run.created_at }}
+      RUN_ATTEMPT: ${{ github.run_attempt }}
     steps:
       - id: discover
         name: Discover untested PR created by this Issue Worker run
@@ -82,6 +83,11 @@ jobs:
           const expectedRunUrl = `https://github.com/${owner}/${repo}/actions/runs/${runId}`;
           const CI_WORKFLOW_PATH = ".github/workflows/ci.yml";
           const GITHUB_ACTIONS_APP_ID = 15368;
+
+          function hasRunUrl(body) {
+            return (body || "").match(/(?<![^\s(\[<{"'])https:\/\/github\.com\/[^\s<>"'()[\]{}]+/g)
+              ?.some((url) => url === expectedRunUrl) || false;
+          }
 
           const headers = {
             Authorization: `Bearer ${token}`,
@@ -115,7 +121,7 @@ jobs:
               pull.head?.repo?.full_name?.toLowerCase() === repoFullName &&
               pull.user?.login === "github-actions[bot]" &&
               (pull.labels || []).some((l) => l.name === "agent-pr") &&
-              (pull.body || "").includes(expectedRunUrl) &&
+              hasRunUrl(pull.body) &&
               /^[0-9a-f]{40}$/i.test(pull.head?.sha || "") &&
               /^[0-9a-f]{40}$/i.test(pull.base?.sha || "")
             );
@@ -148,7 +154,7 @@ jobs:
               if (!isEligibleAgentPr(summary)) continue;
               const pull = await apiGet(`/repos/${owner}/${repo}/pulls/${summary.number}`);
               if (!isEligibleAgentPr(pull) || !(pull.changed_files > 0)) continue;
-              if (await hasTrustedTestCheck(pull.head.sha)) continue;
+              if (Number(process.env.RUN_ATTEMPT || "1") <= 1 && await hasTrustedTestCheck(pull.head.sha)) continue;
               if (!(await hasUnchangedCi(pull))) {
                 console.log(`PR #${pull.number}: modifies ${CI_WORKFLOW_PATH}; skipping automated agent-pr CI.`);
                 continue;
@@ -275,6 +281,11 @@ jobs:
           const COPILOT_REVIEWER_ACTOR_ID = 175728472;
           const COPILOT_REVIEWER_WORKFLOW_PATH = "dynamic/agents/copilot-pull-request-reviewer";
 
+          function hasRunUrl(body) {
+            return (body || "").match(/(?<![^\s(\[<{"'])https:\/\/github\.com\/[^\s<>"'()[\]{}]+/g)
+              ?.some((url) => url === expectedRunUrl) || false;
+          }
+
           const headers = {
             Authorization: `Bearer ${token}`,
             Accept: "application/vnd.github+json",
@@ -361,12 +372,14 @@ jobs:
               pull.head?.repo?.full_name?.toLowerCase() === repoFullName &&
               pull.user?.login === "github-actions[bot]" &&
               (pull.labels || []).some((l) => l.name === "agent-pr") &&
-              (pull.body || "").includes(expectedRunUrl) &&
-              pull.head?.sha === headSha &&
-              pull.base?.sha === baseSha;
+              hasRunUrl(pull.body) &&
+              pull.head?.sha === headSha;
             if (!valid) {
-              console.log(`PR #${prNumber}: provenance or base/head changed before publish; skipping.`);
+              console.log(`PR #${prNumber}: provenance or head changed before publish; skipping.`);
               return;
+            }
+            if (pull.base?.sha !== baseSha) {
+              throw new Error(`PR #${prNumber}: base changed before publish; validation must be rerun.`);
             }
 
             const [baseCi, headCi] = await Promise.all([
@@ -402,16 +415,25 @@ jobs:
             }
 
             if (!(await hasTrustedReviewerCheck(headSha))) {
-              try {
-                await apiRequest(`/repos/${owner}/${repo}/pulls/${prNumber}/requested_reviewers`, {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ reviewers: ["copilot-pull-request-reviewer[bot]"] }),
-                });
-                console.log(`PR #${prNumber}: requested Copilot code review on ${headSha}.`);
-              } catch (err) {
-                console.log(`PR #${prNumber}: review request skipped (${err.status || err.message}).`);
+              let requested = false;
+              for (const attempt of [
+                { path: "requested_reviewers", body: { reviewers: ["copilot-pull-request-reviewer[bot]"] }, headers: {} },
+                { path: "copilot-code-review", body: {}, headers: { "X-GitHub-Api-Version": "2026-03-10" } },
+              ]) {
+                try {
+                  await apiRequest(`/repos/${owner}/${repo}/pulls/${prNumber}/${attempt.path}`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", ...attempt.headers },
+                    body: JSON.stringify(attempt.body),
+                  });
+                  requested = true;
+                  console.log(`PR #${prNumber}: requested Copilot code review on ${headSha}.`);
+                  break;
+                } catch (err) {
+                  console.log(`PR #${prNumber}: review request failed (${err.status || err.message}).`);
+                }
               }
+              if (!requested) throw new Error(`PR #${prNumber}: unable to request Copilot review.`);
             }
 
             if (!pull.auto_merge) {
