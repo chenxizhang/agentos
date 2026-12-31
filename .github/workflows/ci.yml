@@ -453,6 +453,12 @@ jobs:
                 if (!/already enabled/i.test(err.message || "")) throw err;
               }
             }
+
+            await apiRequest(`/repos/${owner}/${repo}/dispatches`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ event_type: "agent-pr-ci", client_payload: { head_sha: headSha } }),
+            });
           }
 
           main().catch((err) => {

@@ -61,10 +61,11 @@ function runDiscover({ pulls = [makeAgentPr()], existingChecks = [], ciChanged =
   return vm.runInContext("discover()", context);
 }
 
-function runPublish({ pull = makeAgentPr(), testResult = "success", ciChanged = false, reviewerChecks = [], untrustedReviewer = false, reviewFailures = [] } = {}) {
+function runPublish({ pull = makeAgentPr(), testResult = "success", ciChanged = false, reviewerChecks = [], untrustedReviewer = false, reviewFailures = [], dispatchFails = false } = {}) {
   const checkRuns = [];
   const reviewRequests = [];
   const autoMergeCalls = [];
+  const dispatches = [];
   const context = vm.createContext({
     Date, URL,
     console: { log() {}, error() {} },
@@ -78,6 +79,11 @@ function runPublish({ pull = makeAgentPr(), testResult = "success", ciChanged = 
     },
     async fetch(url, opts = {}) {
       const p = new URL(url);
+      if (p.pathname.endsWith("/dispatches") && opts.method === "POST") {
+        dispatches.push(JSON.parse(opts.body));
+        if (dispatchFails) return { ok: false, status: 500, async text() { return "failed"; } };
+        return { ok: true, status: 204 };
+      }
       if (p.pathname.endsWith("/graphql")) {
         autoMergeCalls.push(JSON.parse(opts.body).variables);
         return { ok: true, status: 200, async json() { return { data: { enablePullRequestAutoMerge: { pullRequest: { id: pull.node_id } } } }; } };
@@ -137,7 +143,7 @@ function runPublish({ pull = makeAgentPr(), testResult = "success", ciChanged = 
   vm.runInContext(publishDefs, context);
   return {
     run: () => vm.runInContext("main()", context),
-    checkRuns, reviewRequests, autoMergeCalls,
+    checkRuns, reviewRequests, autoMergeCalls, dispatches,
   };
 }
 
@@ -182,6 +188,7 @@ test("agent-pr-publish verifies provenance and base SHA, ignores spoofed reviewe
   assert.equal(pass.checkRuns[0].conclusion, "success");
   assert.equal(pass.reviewRequests.length, 1);
   assert.equal(pass.autoMergeCalls.length, 1);
+  assert.deepEqual(pass.dispatches, [{ event_type: "agent-pr-ci", client_payload: { head_sha: headSha } }]);
 
   for (const body of [
     `https://github.com/chenxizhang/agentos/actions/runs/${runId}0`,
@@ -191,6 +198,7 @@ test("agent-pr-publish verifies provenance and base SHA, ignores spoofed reviewe
     const invalidRun = runPublish({ pull: makeAgentPr({ body }) });
     await invalidRun.run();
     assert.equal(invalidRun.checkRuns.length, 0);
+    assert.equal(invalidRun.dispatches.length, 0);
   }
 
   const fallback = runPublish({ reviewFailures: ["requested_reviewers"] });
@@ -201,6 +209,10 @@ test("agent-pr-publish verifies provenance and base SHA, ignores spoofed reviewe
   const noReview = runPublish({ reviewFailures: ["requested_reviewers", "copilot-code-review"] });
   await assert.rejects(noReview.run(), /unable to request Copilot review/);
   assert.equal(noReview.autoMergeCalls.length, 0);
+  assert.equal(noReview.dispatches.length, 0);
+
+  const noDispatch = runPublish({ dispatchFails: true });
+  await assert.rejects(noDispatch.run(), /dispatches failed: 500/);
 
   // Untrusted reviewer check must NOT suppress requesting genuine Copilot review
   const spoofedRev = runPublish({
@@ -227,16 +239,19 @@ test("agent-pr-publish verifies provenance and base SHA, ignores spoofed reviewe
   const movedBase = runPublish({ pull: makeAgentPr({ base: { ref: "main", sha: "c".repeat(40), repo: { full_name: "chenxizhang/agentos", default_branch: "main" } } }) });
   await assert.rejects(movedBase.run(), /base changed before publish/);
   assert.equal(movedBase.checkRuns.length, 0);
+  assert.equal(movedBase.dispatches.length, 0);
 
   const fail = runPublish({ testResult: "failure" });
   await assert.rejects(fail.run(), /exit 1/);
   assert.equal(fail.checkRuns[0].conclusion, "failure");
   assert.equal(fail.autoMergeCalls.length, 0);
+  assert.equal(fail.dispatches.length, 0);
 });
 
-test("ci.yml tests synthetic merge with read-only permissions and copilot-review-gate handles workflow_run CI completions", () => {
+test("ci.yml tests synthetic merge with read-only permissions and targets the review gate", () => {
   assert.match(ciWorkflow, /workflows: \["Issue Worker"\]/);
   assert.match(ciWorkflow, /merge --no-commit --no-ff "\$HEAD_SHA"/);
   assert.match(ciWorkflow, /persist-credentials: false/);
-  assert.match(gateWorkflow, /github\.event\.workflow_run\.event == 'workflow_run'/);
+  assert.match(gateWorkflow, /github\.event\.action == 'agent-pr-ci'/);
+  assert.doesNotMatch(gateWorkflow, /github\.event\.workflow_run\.event == 'workflow_run'/);
 });
