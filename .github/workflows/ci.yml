@@ -5,12 +5,16 @@ on:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: ["Issue Worker"]
+    types: [completed]
 
 permissions:
   contents: read
 
 jobs:
   test:
+    if: ${{ github.event_name != 'workflow_run' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,3 +41,400 @@ jobs:
           bash build/pack-tui.sh dist/agentos-tui.tar.gz
           tar -tzf dist/agentos-tui.tar.gz | grep -qx './main.js'
           tar -tzf dist/agentos-tui.tar.gz | grep -qx './package.json'
+
+  agent-pr-discover:
+    if: >-
+      ${{
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.path == '.github/workflows/issue-worker.lock.yml' &&
+        github.event.workflow_run.conclusion == 'success'
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      pr_number: ${{ steps.discover.outputs.pr_number }}
+      node_id: ${{ steps.discover.outputs.node_id }}
+      head_sha: ${{ steps.discover.outputs.head_sha }}
+      base_sha: ${{ steps.discover.outputs.base_sha }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OWNER: ${{ github.repository_owner }}
+      REPO: ${{ github.event.repository.name }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_CREATED_AT: ${{ github.event.workflow_run.created_at }}
+    steps:
+      - id: discover
+        name: Discover untested PR created by this Issue Worker run
+        run: |
+          node - <<'DISCOVER_EOF'
+          const fs = require("node:fs");
+          const token = process.env.GH_TOKEN;
+          const owner = process.env.OWNER;
+          const repo = process.env.REPO;
+          const runId = (process.env.RUN_ID || "").trim();
+          const runCreatedMs = Date.parse(process.env.RUN_CREATED_AT || "");
+          const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
+          const repoFullName = `${owner}/${repo}`.toLowerCase();
+          const expectedRunUrl = `https://github.com/${owner}/${repo}/actions/runs/${runId}`;
+          const CI_WORKFLOW_PATH = ".github/workflows/ci.yml";
+          const GITHUB_ACTIONS_APP_ID = 15368;
+
+          const headers = {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "agentos-agent-pr-ci",
+          };
+
+          async function apiGet(path) {
+            const res = await fetch(`${apiBase}${path}`, { headers });
+            if (!res.ok) {
+              const err = new Error(`GET ${path} failed: ${res.status} ${await res.text()}`);
+              err.status = res.status;
+              throw err;
+            }
+            return res.json();
+          }
+
+          function isEligibleAgentPr(pull) {
+            const defaultBranch = pull.base?.repo?.default_branch || "main";
+            const createdMs = Date.parse(pull.created_at || "");
+            return (
+              /^\d+$/.test(runId) &&
+              Number.isFinite(runCreatedMs) &&
+              Number.isFinite(createdMs) &&
+              createdMs >= runCreatedMs - 5_000 &&
+              pull.state === "open" &&
+              pull.draft === false &&
+              pull.base?.ref === defaultBranch &&
+              pull.base?.repo?.full_name?.toLowerCase() === repoFullName &&
+              pull.head?.repo?.full_name?.toLowerCase() === repoFullName &&
+              pull.user?.login === "github-actions[bot]" &&
+              (pull.labels || []).some((l) => l.name === "agent-pr") &&
+              (pull.body || "").includes(expectedRunUrl) &&
+              /^[0-9a-f]{40}$/i.test(pull.head?.sha || "") &&
+              /^[0-9a-f]{40}$/i.test(pull.base?.sha || "")
+            );
+          }
+
+          async function hasUnchangedCi(pull) {
+            const path = `/repos/${owner}/${repo}/contents/${CI_WORKFLOW_PATH}`;
+            try {
+              const [base, head] = await Promise.all([
+                apiGet(`${path}?ref=${encodeURIComponent(pull.base.sha)}`),
+                apiGet(`${path}?ref=${encodeURIComponent(pull.head.sha)}`),
+              ]);
+              return base.type === "file" && head.type === "file" && Boolean(base.sha) && base.sha === head.sha;
+            } catch (err) {
+              if (err.status === 404) return false;
+              throw err;
+            }
+          }
+
+          async function hasTrustedTestCheck(headSha) {
+            const checks = await apiGet(`/repos/${owner}/${repo}/commits/${headSha}/check-runs?check_name=test&per_page=100`);
+            return (checks.check_runs || []).some(
+              (c) => c.name === "test" && c.app?.id === GITHUB_ACTIONS_APP_ID
+            );
+          }
+
+          async function discover() {
+            const pulls = await apiGet(`/repos/${owner}/${repo}/pulls?state=open&sort=created&direction=desc&per_page=30`);
+            for (const summary of pulls) {
+              if (!isEligibleAgentPr(summary)) continue;
+              const pull = await apiGet(`/repos/${owner}/${repo}/pulls/${summary.number}`);
+              if (!isEligibleAgentPr(pull) || !(pull.changed_files > 0)) continue;
+              if (await hasTrustedTestCheck(pull.head.sha)) continue;
+              if (!(await hasUnchangedCi(pull))) {
+                console.log(`PR #${pull.number}: modifies ${CI_WORKFLOW_PATH}; skipping automated agent-pr CI.`);
+                continue;
+              }
+              return {
+                pr_number: String(pull.number),
+                node_id: String(pull.node_id || ""),
+                head_sha: pull.head.sha,
+                base_sha: pull.base.sha,
+              };
+            }
+            return { pr_number: "", node_id: "", head_sha: "", base_sha: "" };
+          }
+
+          discover().then((out) => {
+            if (process.env.GITHUB_OUTPUT) {
+              fs.appendFileSync(
+                process.env.GITHUB_OUTPUT,
+                Object.entries(out).map(([k, v]) => `${k}=${v}\n`).join("")
+              );
+            }
+          }).catch((err) => {
+            console.error(err.stack || err.message);
+            process.exit(1);
+          });
+          DISCOVER_EOF
+
+  agent-pr-test:
+    needs: agent-pr-discover
+    if: ${{ needs.agent-pr-discover.outputs.head_sha != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.agent-pr-discover.outputs.base_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify base SHA and prepare synthetic merge tree with PR head
+        env:
+          BASE_SHA: ${{ needs.agent-pr-discover.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.agent-pr-discover.outputs.head_sha }}
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$BASE_SHA" ]]; then
+            echo "Base checkout mismatch: expected $BASE_SHA" >&2
+            exit 1
+          fi
+          git fetch --no-tags origin "$HEAD_SHA"
+          if [[ "$(git rev-parse FETCH_HEAD)" != "$HEAD_SHA" ]]; then
+            echo "Head fetch mismatch: expected $HEAD_SHA" >&2
+            exit 1
+          fi
+          git -c user.name="CI" -c user.email="ci@local" merge --no-commit --no-ff "$HEAD_SHA"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tui/package-lock.json
+
+      - name: Install TUI dependencies
+        run: npm ci --prefix tui --ignore-scripts --omit=optional --no-fund
+
+      - name: Syntax check scripts and TUI
+        run: |
+          for f in tui/*.js; do node --check "$f"; done
+          for s in rootfs/usr/local/bin/agentos build/build.sh build/pack-tui.sh tests/wsl.sh; do bash -n "$s"; done
+
+      - name: Run unit tests
+        run: node --test tests/*.test.js
+
+      - name: Verify lightweight TUI tarball
+        run: |
+          bash build/pack-tui.sh dist/agentos-tui.tar.gz
+          tar -tzf dist/agentos-tui.tar.gz | grep -qx './main.js'
+          tar -tzf dist/agentos-tui.tar.gz | grep -qx './package.json'
+
+  agent-pr-publish:
+    needs: [agent-pr-discover, agent-pr-test]
+    if: >-
+      ${{
+        always() &&
+        needs.agent-pr-discover.outputs.head_sha != '' &&
+        needs.agent-pr-test.result != 'cancelled'
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: write
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OWNER: ${{ github.repository_owner }}
+      REPO: ${{ github.event.repository.name }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_CREATED_AT: ${{ github.event.workflow_run.created_at }}
+      PR_NUMBER: ${{ needs.agent-pr-discover.outputs.pr_number }}
+      HEAD_SHA: ${{ needs.agent-pr-discover.outputs.head_sha }}
+      BASE_SHA: ${{ needs.agent-pr-discover.outputs.base_sha }}
+      TEST_RESULT: ${{ needs.agent-pr-test.result }}
+    steps:
+      - name: Publish test check, request Copilot review, and enable squash auto-merge
+        run: |
+          node - <<'PUBLISH_EOF'
+          const token = process.env.GH_TOKEN;
+          const owner = process.env.OWNER;
+          const repo = process.env.REPO;
+          const runId = (process.env.RUN_ID || "").trim();
+          const runCreatedMs = Date.parse(process.env.RUN_CREATED_AT || "");
+          const prNumber = Number(process.env.PR_NUMBER);
+          const headSha = (process.env.HEAD_SHA || "").trim();
+          const baseSha = (process.env.BASE_SHA || "").trim();
+          const testPassed = process.env.TEST_RESULT === "success";
+          const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
+          const graphqlUrl = process.env.GITHUB_GRAPHQL_URL || "https://api.github.com/graphql";
+          const repoFullName = `${owner}/${repo}`.toLowerCase();
+          const expectedRunUrl = `https://github.com/${owner}/${repo}/actions/runs/${runId}`;
+          const CI_WORKFLOW_PATH = ".github/workflows/ci.yml";
+          const COPILOT_REVIEWER_ACTOR_ID = 175728472;
+          const COPILOT_REVIEWER_WORKFLOW_PATH = "dynamic/agents/copilot-pull-request-reviewer";
+
+          const headers = {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "agentos-agent-pr-ci",
+          };
+
+          async function apiRequest(path, options = {}) {
+            const res = await fetch(`${apiBase}${path}`, {
+              ...options,
+              headers: { ...headers, ...(options.headers || {}) },
+            });
+            if (!res.ok) {
+              const err = new Error(`${options.method || "GET"} ${path} failed: ${res.status} ${await res.text()}`);
+              err.status = res.status;
+              throw err;
+            }
+            return res.status === 204 ? null : res.json();
+          }
+
+          async function graphqlRequest(query, variables) {
+            const res = await fetch(graphqlUrl, {
+              method: "POST",
+              headers: { ...headers, "Content-Type": "application/json" },
+              body: JSON.stringify({ query, variables }),
+            });
+            if (!res.ok) throw new Error(`GraphQL failed: ${res.status} ${await res.text()}`);
+            const payload = await res.json();
+            if (payload.errors?.length) throw new Error(`GraphQL errors: ${JSON.stringify(payload.errors)}`);
+            return payload.data;
+          }
+
+          async function hasTrustedReviewerCheck(sha) {
+            const checks = await apiRequest(
+              `/repos/${owner}/${repo}/commits/${sha}/check-runs?check_name=copilot-pull-request-reviewer&filter=all&per_page=100`
+            );
+            for (const check of checks.check_runs || []) {
+              if (check.name !== "copilot-pull-request-reviewer") continue;
+              let details;
+              try { details = new URL(check.details_url); } catch { continue; }
+              const match = details.pathname.match(/^\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)\/job\/(\d+)$/);
+              if (details.origin !== "https://github.com" || !match || match[1] !== owner || match[2] !== repo) continue;
+              let workflow;
+              let job;
+              try {
+                [workflow, job] = await Promise.all([
+                  apiRequest(`/repos/${owner}/${repo}/actions/runs/${match[3]}`),
+                  apiRequest(`/repos/${owner}/${repo}/actions/jobs/${match[4]}`),
+                ]);
+              } catch (err) {
+                if (err.status === 404) continue;
+                throw err;
+              }
+              if (
+                String(job.run_id) === match[3] &&
+                job.head_sha === sha &&
+                job.check_run_url === `${apiBase}/repos/${owner}/${repo}/check-runs/${check.id}` &&
+                workflow.event === "dynamic" &&
+                workflow.path === COPILOT_REVIEWER_WORKFLOW_PATH &&
+                workflow.actor?.id === COPILOT_REVIEWER_ACTOR_ID &&
+                workflow.actor?.login === "Copilot" &&
+                workflow.head_sha === sha &&
+                workflow.check_suite_id === check.check_suite?.id
+              ) {
+                return true;
+              }
+            }
+            return false;
+          }
+
+          async function main() {
+            const pull = await apiRequest(`/repos/${owner}/${repo}/pulls/${prNumber}`);
+            const defaultBranch = pull.base?.repo?.default_branch || "main";
+            const createdMs = Date.parse(pull.created_at || "");
+            const valid =
+              /^\d+$/.test(runId) &&
+              Number.isFinite(runCreatedMs) &&
+              Number.isFinite(createdMs) &&
+              createdMs >= runCreatedMs - 5_000 &&
+              pull.state === "open" &&
+              pull.draft === false &&
+              pull.base?.ref === defaultBranch &&
+              pull.base?.repo?.full_name?.toLowerCase() === repoFullName &&
+              pull.head?.repo?.full_name?.toLowerCase() === repoFullName &&
+              pull.user?.login === "github-actions[bot]" &&
+              (pull.labels || []).some((l) => l.name === "agent-pr") &&
+              (pull.body || "").includes(expectedRunUrl) &&
+              pull.head?.sha === headSha &&
+              pull.base?.sha === baseSha;
+            if (!valid) {
+              console.log(`PR #${prNumber}: provenance or base/head changed before publish; skipping.`);
+              return;
+            }
+
+            const [baseCi, headCi] = await Promise.all([
+              apiRequest(`/repos/${owner}/${repo}/contents/${CI_WORKFLOW_PATH}?ref=${encodeURIComponent(baseSha)}`),
+              apiRequest(`/repos/${owner}/${repo}/contents/${CI_WORKFLOW_PATH}?ref=${encodeURIComponent(headSha)}`),
+            ]);
+            if (baseCi.type !== "file" || headCi.type !== "file" || !baseCi.sha || baseCi.sha !== headCi.sha) {
+              console.log(`PR #${prNumber}: ${CI_WORKFLOW_PATH} differs from base; skipping publish.`);
+              return;
+            }
+
+            const nowIso = new Date().toISOString();
+            await apiRequest(`/repos/${owner}/${repo}/check-runs`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                name: "test",
+                head_sha: headSha,
+                status: "completed",
+                conclusion: testPassed ? "success" : "failure",
+                completed_at: nowIso,
+                output: {
+                  title: testPassed ? "Agent PR tests passed" : "Agent PR tests failed",
+                  summary: testPassed
+                    ? `Verified unit tests, syntax checks, and lightweight TUI overlay on synthetic merge (${baseSha.slice(0, 7)} + ${headSha.slice(0, 7)}) for PR #${prNumber}.`
+                    : `CI test job failed for PR #${prNumber} (${headSha.slice(0, 7)}).`,
+                },
+              }),
+            });
+
+            if (!testPassed) {
+              process.exit(1);
+            }
+
+            if (!(await hasTrustedReviewerCheck(headSha))) {
+              try {
+                await apiRequest(`/repos/${owner}/${repo}/pulls/${prNumber}/requested_reviewers`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ reviewers: ["copilot-pull-request-reviewer[bot]"] }),
+                });
+                console.log(`PR #${prNumber}: requested Copilot code review on ${headSha}.`);
+              } catch (err) {
+                console.log(`PR #${prNumber}: review request skipped (${err.status || err.message}).`);
+              }
+            }
+
+            if (!pull.auto_merge) {
+              try {
+                await graphqlRequest(
+                  `mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) {
+                    enablePullRequestAutoMerge(input: {
+                      pullRequestId: $pullRequestId,
+                      mergeMethod: SQUASH,
+                      expectedHeadOid: $expectedHeadOid
+                    }) { pullRequest { id } }
+                  }`,
+                  { pullRequestId: pull.node_id, expectedHeadOid: headSha }
+                );
+                console.log(`PR #${prNumber}: enabled squash auto-merge on ${headSha}.`);
+              } catch (err) {
+                if (!/already enabled/i.test(err.message || "")) throw err;
+              }
+            }
+          }
+
+          main().catch((err) => {
+            console.error(err.stack || err.message);
+            process.exit(1);
+          });
+          PUBLISH_EOF

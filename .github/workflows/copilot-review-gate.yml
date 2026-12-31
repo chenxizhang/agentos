@@ -18,7 +18,7 @@ jobs:
       ${{
         github.event_name != 'workflow_run' ||
         (github.event.workflow_run.path == '.github/workflows/ci.yml' &&
-         github.event.workflow_run.event == 'pull_request' &&
+         (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'workflow_run') &&
          github.event.workflow_run.conclusion == 'success')
       }}
     runs-on: ubuntu-latest
@@ -28,7 +28,7 @@ jobs:
       contents: write
       pull-requests: write
     concurrency:
-      group: autopilot-${{ github.event.workflow_run.head_sha || 'sweep' }}
+      group: autopilot-${{ github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_sha || 'sweep' }}
       cancel-in-progress: false
     outputs:
       heads: ${{ steps.promote.outputs.heads }}
@@ -37,7 +37,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OWNER: ${{ github.repository_owner }}
       REPO: ${{ github.event.repository.name }}
-      TARGET_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
+      TARGET_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_sha || '' }}
     steps:
       - id: promote
         name: Promote completed Copilot drafts and discover active PR heads
