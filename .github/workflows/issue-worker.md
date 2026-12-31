@@ -62,6 +62,7 @@ safe-outputs:
   create-pull-request:
     base-branch: main
     draft: false
+    auto-merge: squash
     labels: [agent-pr]
     reviewers: [copilot]
     auto-close-issue: true

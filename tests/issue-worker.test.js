@@ -12,6 +12,7 @@ test("gh-aw issue-worker workflow is PAT-free, offline during agent execution, a
   assert.match(issueWorkerMd, /labels: \[agent-pr\]/);
   assert.match(issueWorkerMd, /reviewers: \[copilot\]/);
   assert.match(issueWorkerMd, /draft: false/);
+  assert.match(issueWorkerMd, /auto-merge: squash/);
   assert.match(issueWorkerMd, /protected-files: fallback-to-issue/);
   assert.match(issueWorkerMd, /bash build\/pack-tui\.sh dist\/agentos-tui\.tar\.gz/);
   assert.doesNotMatch(issueWorkerMd, /target: "\*"/);
@@ -23,6 +24,7 @@ test("gh-aw issue-worker workflow is PAT-free, offline during agent execution, a
   assert.match(issueWorkerLock, /COPILOT_GITHUB_TOKEN: \$\{\{ github\.token \}\}/);
   assert.match(issueWorkerLock, /\\"base_branch\\":\\"main\\"/);
   assert.match(issueWorkerLock, /\\"draft\\":false/);
+  assert.match(issueWorkerLock, /\\"auto_merge\\":\\"squash\\"/);
   assert.match(issueWorkerLock, /\\"labels\\":\[\\"agent-pr\\"\]/);
   assert.match(issueWorkerLock, /\\"reviewers\\":\[\\"copilot\\"\]/);
   assert.match(issueWorkerLock, /\\"report-as-issue\\":\\"false\\"/);
