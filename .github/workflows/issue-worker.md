@@ -47,14 +47,9 @@ network: {}
 
 tools:
   edit:
+  bash: true
   github:
     toolsets: [issues, pull_requests]
-  bash:
-    - "git status:*"
-    - "git diff:*"
-    - "git log:*"
-    - "bash scripts/validate.sh"
-    - "bash build/pack-tui.sh dist/agentos-tui.tar.gz"
 
 safe-outputs:
   create-pull-request:

@@ -15,7 +15,7 @@ test("gh-aw issue-worker workflow is PAT-free, offline during agent execution, a
   assert.match(issueWorkerMd, /draft: false/);
   assert.match(issueWorkerMd, /auto-merge: squash/);
   assert.match(issueWorkerMd, /protected-files: fallback-to-issue/);
-  assert.match(issueWorkerMd, /bash build\/pack-tui\.sh dist\/agentos-tui\.tar\.gz/);
+  assert.match(issueWorkerMd, /bash: true/);
   assert.doesNotMatch(issueWorkerMd, /target: "\*"/);
   assert.doesNotMatch(issueWorkerMd, /COPILOT_ASSIGN_TOKEN|COPILOT_GITHUB_TOKEN/);
 
@@ -29,9 +29,7 @@ test("gh-aw issue-worker workflow is PAT-free, offline during agent execution, a
   assert.match(issueWorkerLock, /\\"labels\\":\[\\"agent-pr\\"\]/);
   assert.match(issueWorkerLock, /\\"reviewers\\":\[\\"copilot\\"\]/);
   assert.match(issueWorkerLock, /\\"report-as-issue\\":\\"false\\"/);
-  assert.match(issueWorkerLock, /shell\(bash scripts\/validate\.sh\)/);
-  assert.match(issueWorkerLock, /shell\(bash build\/pack-tui\.sh dist\/agentos-tui\.tar\.gz\)/);
-  assert.doesNotMatch(issueWorkerLock, /shell\(node --test:\*\)|shell\(node --check:\*\)|shell\(bash -n:\*\)/);
+  assert.match(issueWorkerLock, /--allow-tool shell\b/);
 
   const validatePath = new URL("../scripts/validate.sh", import.meta.url);
   execFileSync("bash", ["-n", validatePath.pathname]);
