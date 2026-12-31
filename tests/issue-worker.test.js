@@ -28,6 +28,9 @@ test("gh-aw issue-worker workflow is PAT-free, offline during agent execution, a
   assert.match(issueWorkerLock, /\\"labels\\":\[\\"agent-pr\\"\]/);
   assert.match(issueWorkerLock, /\\"reviewers\\":\[\\"copilot\\"\]/);
   assert.match(issueWorkerLock, /\\"report-as-issue\\":\\"false\\"/);
+  assert.match(issueWorkerLock, /shell\(node --check:\*\)/);
+  assert.match(issueWorkerLock, /shell\(node --test:\*\)/);
+  assert.match(issueWorkerLock, /shell\(bash -n:\*\)/);
 });
 
 test("offline issue worker defers build and rootfs issues that require image and WSL validation", () => {

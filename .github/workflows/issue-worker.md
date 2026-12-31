@@ -50,12 +50,12 @@ tools:
   github:
     toolsets: [issues, pull_requests]
   bash:
-    - "git status*"
-    - "git diff*"
-    - "git log*"
-    - "node --check *"
-    - "node --test *"
-    - "bash -n *"
+    - "git status:*"
+    - "git diff:*"
+    - "git log:*"
+    - "node --check:*"
+    - "node --test:*"
+    - "bash -n:*"
     - "bash build/pack-tui.sh dist/agentos-tui.tar.gz"
 
 safe-outputs:
