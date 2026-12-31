@@ -90,7 +90,7 @@ export function buildReleaseReport({ dryRun = false, planOpts, validationOpts } 
   });
 
   if (!plan.ready) {
-    return { ...plan, testsPassed: true, failedStep: null, dryRun: Boolean(dryRun) };
+    return { ...plan, testsPassed: null, failedStep: null, dryRun: Boolean(dryRun) };
   }
 
   const validation = runMainValidation(validationOpts);

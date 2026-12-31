@@ -104,6 +104,8 @@ test("buildReleaseReport runs main validation only when commits are ahead and fa
   });
   assert.equal(validated, false);
   assert.equal(skipReport.ready, false);
+  assert.equal(skipReport.testsPassed, null);
+  assert.equal(skipReport.failedStep, null);
 
   const failReport = buildReleaseReport({
     dryRun: false,
