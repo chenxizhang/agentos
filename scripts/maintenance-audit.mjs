@@ -158,10 +158,132 @@ export async function runAudit({
   };
 }
 
+const ISSUE_MARKER = "<!-- agentos-weekly-maintenance -->";
+const ISSUE_LABEL = "agent-ready";
+const ISSUE_TITLE = "[maintenance] Update dependencies and pinned artifacts";
+
+export function buildMaintenanceIssueBody(report) {
+  const rows = report.findings.map((f) => `| ${f.area} | \`${f.item}\` | \`${f.current}\` | \`${f.latest}\` |`);
+  const criteria = report.findings.map((f) => `- [ ] Update \`${f.item}\` from \`${f.current}\` to \`${f.latest}\``);
+  const validation = [
+    "- [ ] `bash scripts/validate.sh`",
+    "- [ ] `bash build/pack-tui.sh dist/agentos-tui.tar.gz`",
+  ];
+  if (report.hasArtifactUpdates) {
+    validation.push(
+      "- [ ] Maintainer: before merge, run `bash build/build.sh core && bash tests/wsl.sh core --browser` and record the result on the PR",
+      "- [ ] Maintainer: before merge, run `bash build/build.sh full && bash tests/wsl.sh --browser` and record the result on the PR"
+    );
+  }
+  return [
+    ISSUE_MARKER,
+    "## Goal",
+    "",
+    "Keep AgentOS runtime dependencies, security posture, and SHA-256 pinned artifacts up to date.",
+    "",
+    "## Detected updates",
+    "",
+    "| Area | Package / Artifact | Current | Target |",
+    "| --- | --- | --- | --- |",
+    ...rows,
+    "",
+    "## Scope and non-goals",
+    "",
+    "- Keep each PR small and focused (target <= 300 lines); split TUI dependency updates from `build/artifacts` updates.",
+    "- Audit npm candidate versions and install with `npm install --prefix tui --ignore-scripts --omit=optional`.",
+    "- Recompute SHA-256 digests when updating URLs in `build/artifacts`.",
+    "",
+    "## Acceptance criteria",
+    "",
+    ...criteria,
+    "",
+    "## Validation",
+    "",
+    ...validation,
+    "",
+    "_Managed by `.github/workflows/weekly-maintenance.yml` (deterministic, zero-AIC, PAT-free). Assign this issue to Copilot to start an autonomous PR._",
+  ].join("\n");
+}
+
+export async function syncMaintenanceIssue(report, {
+  owner = process.env.OWNER || "",
+  repo = process.env.REPO || "",
+  ghToken = process.env.GH_TOKEN || "",
+  apiBase = process.env.GITHUB_API_URL || "https://api.github.com",
+  dryRun = process.env.DRY_RUN === "true",
+  fetchImpl = fetch,
+} = {}) {
+  if (report.errors.length > 0) {
+    throw new Error(`Maintenance audit failed: ${report.errors.join("; ")}`);
+  }
+  if (dryRun) {
+    return { action: "dry-run", findings: report.findings.length };
+  }
+  if (!owner || !repo || !ghToken) {
+    throw new Error("OWNER, REPO, and GH_TOKEN are required when syncing issues");
+  }
+
+  const headers = {
+    Authorization: `Bearer ${ghToken}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "agentos-weekly-maintenance",
+    "Content-Type": "application/json",
+  };
+
+  async function api(path, options = {}) {
+    const res = await fetchImpl(`${apiBase}${path}`, {
+      ...options,
+      headers: { ...headers, ...(options.headers || {}) },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) throw new Error(`${options.method || "GET"} ${path} failed: HTTP ${res.status}`);
+    return res.status === 204 ? null : res.json();
+  }
+
+  let existing = null;
+  for (let page = 1; ; page++) {
+    const batch = await api(`/repos/${owner}/${repo}/issues?state=open&labels=${encodeURIComponent(ISSUE_LABEL)}&per_page=100&page=${page}`);
+    existing = batch.find((i) => !i.pull_request && (i.body || "").includes(ISSUE_MARKER)) || null;
+    if (existing || batch.length < 100) break;
+  }
+
+  if (report.findings.length === 0) {
+    if (existing) {
+      await api(`/repos/${owner}/${repo}/issues/${existing.number}`, {
+        method: "PATCH",
+        body: JSON.stringify({ state: "closed" }),
+      });
+      return { action: "closed", number: existing.number };
+    }
+    return { action: "noop", number: null };
+  }
+
+  const body = buildMaintenanceIssueBody(report);
+  if (existing) {
+    await api(`/repos/${owner}/${repo}/issues/${existing.number}`, {
+      method: "PATCH",
+      body: JSON.stringify({ body }),
+    });
+    return { action: "updated", number: existing.number };
+  }
+  const created = await api(`/repos/${owner}/${repo}/issues`, {
+    method: "POST",
+    body: JSON.stringify({ title: ISSUE_TITLE, body, labels: [ISSUE_LABEL] }),
+  });
+  return { action: "created", number: created.number };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const outPath = process.argv[2] || "/tmp/gh-aw/agent/audit-report.json";
+  const syncMode = process.argv.includes("--sync-issue");
   const report = await runAudit();
-  mkdirSync(dirname(outPath), { recursive: true });
-  writeFileSync(outPath, JSON.stringify(report, null, 2) + "\n", "utf8");
-  console.log(`Audit complete: ${report.findings.length} finding(s), ${report.errors.length} error(s) -> ${outPath}`);
+  if (syncMode) {
+    const result = await syncMaintenanceIssue(report);
+    console.log(`Weekly maintenance complete: action=${result.action}${result.number ? ` issue=#${result.number}` : ""} findings=${report.findings.length}`);
+  } else {
+    const outPath = process.argv[2] || "/tmp/audit-report.json";
+    mkdirSync(dirname(outPath), { recursive: true });
+    writeFileSync(outPath, JSON.stringify(report, null, 2) + "\n", "utf8");
+    console.log(`Audit complete: ${report.findings.length} finding(s), ${report.errors.length} error(s) -> ${outPath}`);
+  }
 }

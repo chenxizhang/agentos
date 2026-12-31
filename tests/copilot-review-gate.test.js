@@ -789,26 +789,9 @@ test("reconcile honors per-SHA requested_after_map, caches trusted provenance, s
   assert.match(timeoutMissing.updates.at(-1).output.summary, /Timed out waiting for Copilot review/);
 });
 
-test("targeted bridge dispatch emits only its active head and rejects invalid input", async () => {
-  const pulls = [
-    makeDraftPull({ draft: false, user: { login: "github-actions[bot]" } }),
-    makeDraftPull({ number: 17, draft: false, head: { ref: "other", sha: secondHeadSha }, user: { login: "someone-else" } }),
-  ];
-  const targeted = autopilotHarness({ pulls, targetSha: headSha, targetedDispatch: "1" });
-  await targeted.run();
-  assert.deepEqual(JSON.parse(targeted.outputMap.heads), [headSha]);
-
-  const empty = autopilotHarness({ pulls: [], targetSha: headSha, targetedDispatch: "1" });
-  await empty.run();
-  assert.deepEqual(JSON.parse(empty.outputMap.heads), []);
-
-  const invalid = autopilotHarness({ pulls, targetSha: "", targetedDispatch: "1" });
-  await assert.rejects(invalid.run(), /Invalid agent PR head SHA/);
-});
-
 test("workflow structure enforces single trigger, unified per-SHA concurrency, zero checkout, and CI ready_for_review", () => {
   assert.match(workflow, /workflows: \["CI"\]/);
-  assert.match(workflow, /repository_dispatch:\n\s+types: \[copilot-review-gate, agent-pr-ci\]/);
+  assert.match(workflow, /repository_dispatch:\n\s+types: \[copilot-review-gate\]/);
   assert.doesNotMatch(workflow, /workflow_dispatch:/);
   assert.match(workflow, /cron: "\*\/30 \* \* \* \*"/);
   assert.match(workflow, /head_sha: \$\{\{ fromJson\(needs\.autopilot\.outputs\.heads\) \}\}/);
