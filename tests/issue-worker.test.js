@@ -12,7 +12,8 @@ test("gh-aw issue-worker workflow is PAT-free, offline during agent execution, a
   assert.match(issueWorkerMd, /labels: \[agent-pr\]/);
   assert.match(issueWorkerMd, /reviewers: \[copilot\]/);
   assert.match(issueWorkerMd, /draft: false/);
-  assert.match(issueWorkerMd, /protected-files: request-review/);
+  assert.match(issueWorkerMd, /protected-files: fallback-to-issue/);
+  assert.match(issueWorkerMd, /bash build\/pack-tui\.sh dist\/agentos-tui\.tar\.gz/);
   assert.doesNotMatch(issueWorkerMd, /target: "\*"/);
   assert.doesNotMatch(issueWorkerMd, /COPILOT_ASSIGN_TOKEN|COPILOT_GITHUB_TOKEN/);
 
