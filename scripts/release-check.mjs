@@ -63,7 +63,7 @@ export function runMainValidation({ spawnImpl = spawnSync, listTuiFiles = () => 
   ];
 
   for (const step of steps) {
-    const res = spawnImpl(step.cmd, step.args, { encoding: "utf8", timeout: 180_000 });
+    const res = spawnImpl(step.cmd, step.args, { stdio: "inherit", timeout: 180_000 });
     if (res.error || res.status !== 0) {
       return { passed: false, failedStep: step.name };
     }

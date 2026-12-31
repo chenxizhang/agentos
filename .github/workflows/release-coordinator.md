@@ -37,6 +37,7 @@ steps:
 network: {}
 
 tools:
+  github: false
   bash:
     - "cat /tmp/gh-aw/agent/release-readiness.json"
 
@@ -58,4 +59,4 @@ Decide whether to dispatch `.github/workflows/release.yml` for `chenxizhang/agen
 2. Apply the exact decision table:
    - **If `testsPassed` is `false`:** call `report_incomplete` stating `failedStep` and `reason`. Do **not** dispatch `release`.
    - **If `ready` is `false` or `dryRun` is `true`:** call `noop` with a brief summary including `latestTag`, `nextTag`, `commitsAhead`, `dryRun`, and `reason`. Do **not** dispatch `release`.
-   - **If `ready` is `true`, `testsPassed` is `true`, `hasImageChanges` is `false`, and `dryRun` is `false`:** call `dispatch_workflow` for workflow `release` with explicit `inputs: { "tag": "<nextTag>" }` from the report (omitting `title` so `release.yml` formats `AgentOS Preview <N>` automatically).
+   - **If `ready` is `true`, `testsPassed` is `true`, `hasImageChanges` is `false`, and `dryRun` is `false`:** call the `release` safe-output tool with flat arguments `{ "ref": "refs/heads/main", "tag": "<nextTag>" }` from the report (omitting `title` so `release.yml` formats `AgentOS Preview <N>` automatically).
