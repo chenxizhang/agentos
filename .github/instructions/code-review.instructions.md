@@ -19,4 +19,4 @@ This is a single-maintainer personal repository (`chenxizhang/agentos`) with typ
 - **Sandbox integrity:** `bubblewrap` (`--sandbox`) is mandatory, global `--yolo` is never passed in `tui/agent.js`, and `requestSandboxBypass` is rejected in all permission modes.
 - **Default permission mode:** Fresh installations default to `yolo` (`safe` fallback on corrupted `prefs.json`).
 - **TUI overlay transport:** Runtime overlays package lockfile-pinned dependencies with `--omit=optional` for the spawned-stdio Copilot SDK transport and intentionally omit optional native `koffi` binaries.
-- **Workflow credentials:** PR automation uses `GITHUB_TOKEN` by default unless a workflow explicitly checks for an optional secret with graceful fallback.
+- **Workflow credentials:** PR and maintenance automation uses PAT-free authentication (`GITHUB_TOKEN` and `copilot-requests: write`). Generated `gh-aw` `.github/workflows/*.lock.yml` files are compiler outputs; focus reviews on the authored `.github/workflows/*.md` source.

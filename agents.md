@@ -10,7 +10,7 @@ AgentOS (`chenxizhang/agentos`) is an agent-first Ubuntu 26.04.1 LTS WSL workspa
 - `rootfs/` — Files installed into the WSL image (`/usr/local/bin/agentos`, `/etc/skel/.copilot/settings.json`, skills, OOBE scripts).
 - `build/` — `dockerfile`, `build.sh`, `pack-tui.sh`, SHA-256 pinned `artifacts` and `core-artifacts`, and `core-browser`.
 - `tests/` — `*.test.js` (Node built-in test runner), `launcher.sh` (container check), `wsl.sh` (real WSL verification).
-- `.github/workflows/` — `ci.yml`, `copilot-review-gate.yml` (unified Copilot draft promotion + review gate), `release.yml`, `copilot-setup-steps.yml`.
+- `.github/workflows/` — `ci.yml`, `copilot-review-gate.yml` (unified Copilot draft promotion + review gate), `weekly-maintenance.md` / `weekly-maintenance.lock.yml` (`gh-aw` PAT-free weekly audit), `release.yml`, `copilot-setup-steps.yml`.
 - `.github/instructions/` — Scoped Copilot review, TUI security, and workflow instructions (`code-review`, `tui-security`, `workflows`).
 - `.github/issue_template.md` — Structured issue template for agent-ready tasks.
 - `docs/` — Developer documentation (`docs/development.md`).
