@@ -5,6 +5,11 @@ import { pathToFileURL } from "node:url";
 
 const PREVIEW_TAG_RE = /^(v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-preview\.)(0|[1-9][0-9]*)$/;
 
+export function changedFilesSince(tag, cwd = process.cwd()) {
+  return execFileSync("git", ["diff", "--no-renames", "--name-only", "-z", `${tag}..HEAD`], { cwd, encoding: "utf8" })
+    .split("\0").filter(Boolean);
+}
+
 export function computeReleasePlan({ listTags, isAncestor, commitsSince, changedFilesSince }) {
   const tags = listTags();
   const latestTag = tags.find((t) => PREVIEW_TAG_RE.test(t));
@@ -81,9 +86,7 @@ export function buildReleaseReport({ dryRun = false, planOpts, validationOpts } 
     },
     commitsSince: (tag) =>
       Number(execFileSync("git", ["rev-list", `${tag}..HEAD`, "--count"], { encoding: "utf8" }).trim()),
-    changedFilesSince: (tag) =>
-      execFileSync("git", ["diff", "--name-only", `${tag}..HEAD`], { encoding: "utf8" })
-        .split("\n").map((s) => s.trim()).filter(Boolean),
+    changedFilesSince,
   });
 
   if (!plan.ready) {

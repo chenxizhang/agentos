@@ -1,10 +1,50 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { buildReleaseReport, computeReleasePlan, runMainValidation } from "../scripts/release-check.mjs";
+import { buildReleaseReport, changedFilesSince, computeReleasePlan, runMainValidation } from "../scripts/release-check.mjs";
 
 const rcMd = readFileSync(new URL("../.github/workflows/release-coordinator.md", import.meta.url), "utf8");
 const rcLock = readFileSync(new URL("../.github/workflows/release-coordinator.lock.yml", import.meta.url), "utf8");
+
+test("image change detection includes moved-out paths and preserves unusual filenames", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "agentos-release-"));
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  try {
+    git("init", "--quiet");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.invalid");
+    git("config", "diff.renames", "true");
+    for (const directory of ["build", "rootfs", "docs"]) mkdirSync(join(cwd, directory));
+    writeFileSync(join(cwd, "build", "moved"), "image input\n");
+    writeFileSync(join(cwd, "rootfs", "moved"), "rootfs input\n");
+    git("add", ".");
+    git("commit", "--quiet", "-m", "Initial image inputs");
+    git("tag", "v1.0.0-preview.14");
+    renameSync(join(cwd, "build", "moved"), join(cwd, "docs", "build-moved"));
+    renameSync(join(cwd, "rootfs", "moved"), join(cwd, "docs", "rootfs-moved"));
+    const unusual = ["build/tab\tname", "rootfs/new\nline", 'build/"quoted"', "rootfs/é ", "docs/trailing "];
+    for (const file of unusual) writeFileSync(join(cwd, file), "new input\n");
+    git("add", ".");
+    git("commit", "--quiet", "-m", "Move and add inputs");
+    const changed = changedFilesSince("v1.0.0-preview.14", cwd);
+    for (const file of ["build/moved", "rootfs/moved", ...unusual]) {
+      assert.ok(changed.includes(file), `Missing unchanged path spelling: ${JSON.stringify(file)}`);
+    }
+    const plan = computeReleasePlan({
+      listTags: () => ["v1.0.0-preview.14"],
+      isAncestor: () => true,
+      commitsSince: () => 1,
+      changedFilesSince: () => changed,
+    });
+    assert.equal(plan.hasImageChanges, true);
+    assert.equal(plan.ready, false);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
 
 test("computeReleasePlan computes next preview tag, verifies ancestry, and rejects empty or colliding releases", () => {
   const ready = computeReleasePlan({
