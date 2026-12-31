@@ -215,8 +215,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: tui/package-lock.json
 
       - name: Install TUI dependencies
         run: npm ci --prefix tui --ignore-scripts --omit=optional --no-fund
@@ -430,6 +428,11 @@ jobs:
                   console.log(`PR #${prNumber}: requested Copilot code review on ${headSha}.`);
                   break;
                 } catch (err) {
+                  if (attempt.path === "copilot-code-review" && err.status === 409) {
+                    requested = true;
+                    console.log(`PR #${prNumber}: Copilot code review already pending on ${headSha}.`);
+                    break;
+                  }
                   console.log(`PR #${prNumber}: review request failed (${err.status || err.message}).`);
                 }
               }

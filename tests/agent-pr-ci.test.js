@@ -241,6 +241,21 @@ test("agent-pr-publish verifies provenance and base SHA, ignores spoofed reviewe
   assert.equal(movedBase.checkRuns.length, 0);
   assert.equal(movedBase.dispatches.length, 0);
 
+  // Changed ci.yml or moved head -> skip without publishing or dispatching
+  const changedCi = runPublish({ ciChanged: true });
+  await changedCi.run();
+  assert.equal(changedCi.checkRuns.length, 0);
+  assert.equal(changedCi.reviewRequests.length, 0);
+  assert.equal(changedCi.autoMergeCalls.length, 0);
+  assert.equal(changedCi.dispatches.length, 0);
+
+  const movedHead = runPublish({ pull: makeAgentPr({ head: { ref: "agent/fix-issue-27", sha: "d".repeat(40), repo: { full_name: "chenxizhang/agentos" } } }) });
+  await movedHead.run();
+  assert.equal(movedHead.checkRuns.length, 0);
+  assert.equal(movedHead.reviewRequests.length, 0);
+  assert.equal(movedHead.autoMergeCalls.length, 0);
+  assert.equal(movedHead.dispatches.length, 0);
+
   const fail = runPublish({ testResult: "failure" });
   await assert.rejects(fail.run(), /exit 1/);
   assert.equal(fail.checkRuns[0].conclusion, "failure");
@@ -248,10 +263,12 @@ test("agent-pr-publish verifies provenance and base SHA, ignores spoofed reviewe
   assert.equal(fail.dispatches.length, 0);
 });
 
-test("ci.yml tests synthetic merge with read-only permissions and targets the review gate", () => {
+test("ci.yml tests synthetic merge with read-only permissions, avoids PR cache writes, and targets the review gate", () => {
   assert.match(ciWorkflow, /workflows: \["Issue Worker"\]/);
   assert.match(ciWorkflow, /merge --no-commit --no-ff "\$HEAD_SHA"/);
   assert.match(ciWorkflow, /persist-credentials: false/);
+  const agentTestSection = ciWorkflow.split("  agent-pr-test:\n")[1].split("  agent-pr-publish:\n")[0];
+  assert.doesNotMatch(agentTestSection, /cache:\s*npm/);
   assert.match(gateWorkflow, /github\.event\.action == 'agent-pr-ci'/);
   assert.doesNotMatch(gateWorkflow, /github\.event\.workflow_run\.event == 'workflow_run'/);
 });
