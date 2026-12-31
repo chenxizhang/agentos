@@ -5,11 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import vm from "node:vm";
-import { parseNpmAuditResult, parsePinnedArtifacts, runAudit } from "../scripts/maintenance-audit.mjs";
+import { buildMaintenanceIssueBody, parseNpmAuditResult, parsePinnedArtifacts, runAudit, syncMaintenanceIssue } from "../scripts/maintenance-audit.mjs";
 
-const weeklyMd = readFileSync(new URL("../.github/workflows/weekly-maintenance.md", import.meta.url), "utf8");
-const weeklyLock = readFileSync(new URL("../.github/workflows/weekly-maintenance.lock.yml", import.meta.url), "utf8");
-const gitattributes = readFileSync(new URL("../.gitattributes", import.meta.url), "utf8");
+const weeklyYml = readFileSync(new URL("../.github/workflows/weekly-maintenance.yml", import.meta.url), "utf8");
 
 const releaseWorkflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
 const resolveScript = releaseWorkflow.split("node - <<'RESOLVE_EOF'\n")[1].split("\n          RESOLVE_EOF")[0]
@@ -140,33 +138,48 @@ test("maintenance-audit validates semver, npm audit counts, and pinned artifacts
   }
 });
 
-test("gh-aw weekly-maintenance workflow is PAT-free, isolates network/tools, and manages the full issue lifecycle", () => {
-  assert.equal(existsSync(new URL("../.github/workflows/scheduled-maintenance.yml", import.meta.url)), false);
+test("syncMaintenanceIssue manages the rolling agent-ready issue deterministically without AI or PATs", async () => {
+  const sampleReport = {
+    hasArtifactUpdates: true,
+    findings: [{ area: "Pinned artifact (`build/artifacts`)", item: "copilot-cli", current: "v1.0.129", latest: "v1.0.130" }],
+    errors: [],
+  };
+  const body = buildMaintenanceIssueBody(sampleReport);
+  assert.match(body, /## Acceptance criteria/);
+  assert.match(body, /bash build\/build\.sh core && bash tests\/wsl\.sh core --browser/);
+  assert.match(body, /bash build\/build\.sh full && bash tests\/wsl\.sh --browser/);
 
-  assert.match(weeklyMd, /copilot-requests: write/);
-  assert.match(weeklyMd, /schedule: weekly on monday/);
-  assert.match(weeklyMd, /ref: main/);
-  assert.match(weeklyMd, /network: \{\}/);
-  assert.match(weeklyMd, /create-issue:/);
-  assert.match(weeklyMd, /update-issue:/);
-  assert.match(weeklyMd, /close-issue:/);
-  assert.match(weeklyMd, /report-as-issue: false/);
-  assert.match(weeklyMd, /## Acceptance criteria/);
-  assert.match(weeklyMd, /state: "OPEN"/);
-  assert.match(weeklyMd, /fields: \["number", "title"\]/);
-  assert.match(weeklyMd, /Do not read issue bodies/);
-  assert.match(weeklyMd, /existing `issue_number`, `operation: "replace"`, and the full new `body`/);
-  assert.doesNotMatch(weeklyMd, /COPILOT_ASSIGN_TOKEN|COPILOT_GITHUB_TOKEN/);
+  await assert.rejects(syncMaintenanceIssue({ findings: [], errors: ["npm audit check failed"] }), /Maintenance audit failed/);
+  assert.deepEqual(await syncMaintenanceIssue(sampleReport, { dryRun: true }), { action: "dry-run", findings: 1 });
 
-  assert.match(weeklyLock, /copilot-requests: write/);
-  assert.match(weeklyLock, /COPILOT_GITHUB_TOKEN: \$\{\{ github\.token \}\}/);
-  assert.match(weeklyLock, /ref: "main"/);
-  assert.match(weeklyLock, /node scripts\/maintenance-audit\.mjs \/tmp\/gh-aw\/agent\/audit-report\.json/);
-  assert.match(weeklyLock, /\\"update_issue\\":/);
-  assert.match(weeklyLock, /\\"close_issue\\":/);
-  assert.match(weeklyLock, /\\"report-as-issue\\":\\"false\\"/);
-  assert.doesNotMatch(weeklyLock, /COPILOT_ASSIGN_TOKEN/);
-  assert.match(gitattributes, /\.github\/workflows\/\*\.lock\.yml linguist-generated=true/);
+  const calls = [];
+  const makeFetch = (openIssues) => async (url, opts = {}) => {
+    const u = new URL(url);
+    calls.push({ method: opts.method || "GET", path: u.pathname, body: opts.body ? JSON.parse(opts.body) : null });
+    if ((opts.method || "GET") === "GET") return { ok: true, status: 200, async json() { return openIssues; } };
+    return { ok: true, status: 200, async json() { return { number: 77 }; } };
+  };
+
+  const created = await syncMaintenanceIssue(sampleReport, { owner: "chenxizhang", repo: "agentos", ghToken: "ghs", fetchImpl: makeFetch([]) });
+  assert.deepEqual(created, { action: "created", number: 77 });
+
+  const existing = [{ number: 42, body: "<!-- agentos-weekly-maintenance -->\nold" }];
+  const updated = await syncMaintenanceIssue(sampleReport, { owner: "chenxizhang", repo: "agentos", ghToken: "ghs", fetchImpl: makeFetch(existing) });
+  assert.deepEqual(updated, { action: "updated", number: 42 });
+
+  const closed = await syncMaintenanceIssue({ findings: [], errors: [], hasArtifactUpdates: false }, { owner: "chenxizhang", repo: "agentos", ghToken: "ghs", fetchImpl: makeFetch(existing) });
+  assert.deepEqual(closed, { action: "closed", number: 42 });
+
+  const noop = await syncMaintenanceIssue({ findings: [], errors: [], hasArtifactUpdates: false }, { owner: "chenxizhang", repo: "agentos", ghToken: "ghs", fetchImpl: makeFetch([]) });
+  assert.deepEqual(noop, { action: "noop", number: null });
+
+  assert.equal(existsSync(new URL("../.github/workflows/issue-worker.lock.yml", import.meta.url)), false);
+  assert.equal(existsSync(new URL("../.github/workflows/release-coordinator.lock.yml", import.meta.url)), false);
+  assert.equal(existsSync(new URL("../.github/workflows/weekly-maintenance.lock.yml", import.meta.url)), false);
+  assert.match(weeklyYml, /contents: read/);
+  assert.match(weeklyYml, /issues: write/);
+  assert.match(weeklyYml, /node scripts\/maintenance-audit\.mjs --sync-issue/);
+  assert.doesNotMatch(weeklyYml, /COPILOT_ASSIGN_TOKEN|COPILOT_GITHUB_TOKEN|copilot-requests/);
 });
 
 test("release tag resolver increments preview tags, enforces ancestry and single-line titles, and blocks empty releases", () => {
