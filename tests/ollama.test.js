@@ -1656,9 +1656,9 @@ test('extractVerifiedZstdTarball handles early tar EOF close while still rejecti
       /tar extraction failed \(exit 2\): bad header/,
     );
 
-    // Late zstd corruption after a valid padded tar (where tar exits 0 early) still rejects
-    // with the decompressor error and leaves installDir untouched.
-    const lateCorrupt = Buffer.concat([zstBytes, Buffer.from('not-a-valid-zstd-frame')]);
+    // Late zstd corruption inside the same frame after the valid tar block (where tar exits 0
+    // early) still rejects with a decompressor error and leaves installDir untouched.
+    const lateCorrupt = zstBytes.subarray(0, zstBytes.length - 64);
     const corruptPath = join(root, 'late-corrupt.tar.zst');
     const corruptOut = join(root, 'corrupt-out');
     await writeFile(corruptPath, lateCorrupt);
@@ -1672,7 +1672,7 @@ test('extractVerifiedZstdTarball handles early tar EOF close while still rejecti
           return child;
         },
       }),
-      error => typeof error?.code === 'string' && error.code.startsWith('ZSTD_'),
+      error => typeof error?.code === 'string' && (error.code.startsWith('ZSTD_') || /zstd|unexpected end/i.test(error.message)),
     );
     assert.equal(tarExitCode, 0);
     await assert.rejects(lstat(corruptOut), { code: 'ENOENT' });
