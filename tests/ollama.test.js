@@ -1656,14 +1656,26 @@ test('extractVerifiedZstdTarball handles early tar EOF close while still rejecti
       /tar extraction failed \(exit 2\): bad header/,
     );
 
-    // Corrupt zstd frame still rejects even when its SHA-256 matches the expected digest.
-    const corrupt = Buffer.from('not-a-valid-zstd-frame');
-    const corruptPath = join(root, 'corrupt.tar.zst');
-    await writeFile(corruptPath, corrupt);
-    const corruptSha = createHash('sha256').update(corrupt).digest('hex');
+    // Late zstd corruption after a valid padded tar (where tar exits 0 early) still rejects
+    // with the decompressor error and leaves installDir untouched.
+    const lateCorrupt = Buffer.concat([zstBytes, Buffer.from('not-a-valid-zstd-frame')]);
+    const corruptPath = join(root, 'late-corrupt.tar.zst');
+    const corruptOut = join(root, 'corrupt-out');
+    await writeFile(corruptPath, lateCorrupt);
+    const corruptSha = createHash('sha256').update(lateCorrupt).digest('hex');
+    let tarExitCode = null;
     await assert.rejects(
-      extractVerifiedZstdTarball(corruptPath, corruptSha, join(root, 'corrupt-out'), null),
+      extractVerifiedZstdTarball(corruptPath, corruptSha, corruptOut, null, {
+        tarSpawnFn: (cmd, args, opts) => {
+          const child = spawn(cmd, args, opts);
+          child.once('close', code => { tarExitCode = code; });
+          return child;
+        },
+      }),
+      error => typeof error?.code === 'string' && error.code.startsWith('ZSTD_'),
     );
+    assert.equal(tarExitCode, 0);
+    await assert.rejects(lstat(corruptOut), { code: 'ENOENT' });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
