@@ -4,7 +4,7 @@ import { constants, createWriteStream } from 'node:fs';
 import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -721,17 +721,100 @@ export async function extractVerifiedZstdTarball(archivePath, expectedSha, insta
       let stderr = '';
       tar.stderr.setEncoding('utf8');
       tar.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-2048); });
+      const pipeAbort = new AbortController();
+      const onCallerAbort = () => pipeAbort.abort(signal.reason);
+      if (signal) {
+        if (signal.aborted) onCallerAbort();
+        else signal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+      let tarStdinClosed = false;
+      let tarStdinError = null;
+      let tarError = null;
+      tar.stdin.on('close', () => { tarStdinClosed = true; });
+      tar.stdin.on('error', err => {
+        tarStdinClosed = true;
+        if (err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') {
+          tarStdinError = err;
+          pipeAbort.abort(err);
+        }
+      });
       const tarExit = new Promise((resolveExit, rejectExit) => {
-        tar.on('error', rejectExit);
-        tar.on('close', code => {
+        tar.on('error', err => {
+          tarError = err;
+          pipeAbort.abort(err);
+          rejectExit(err);
+        });
+        tar.on('close', (code, termSignal) => {
           if (code === 0) resolveExit();
-          else rejectExit(new Error(`tar extraction failed (exit ${code}): ${clean(stderr).trim()}`));
+          else {
+            const detail = code === null ? `signal ${termSignal}` : `exit ${code}`;
+            tarError = new Error(`tar extraction failed (${detail}): ${clean(stderr).trim()}`);
+            pipeAbort.abort(tarError);
+            rejectExit(tarError);
+          }
         });
       });
-      await Promise.all([
-        pipeline(archiveHandle.createReadStream({ start: 0, autoClose: false }), createZstdDecompress(), tar.stdin),
-        tarExit,
-      ]);
+      // GNU tar exits 0 right after the end-of-archive zero blocks without reading
+      // trailing padding; drain remaining zstd bytes cleanly instead of failing
+      // with ERR_STREAM_PREMATURE_CLOSE on tar.stdin.
+      const tarSink = new Writable({
+        write(chunk, encoding, cb) {
+          if (tarStdinError) { cb(tarStdinError); return; }
+          if (tarStdinClosed || tar.stdin.destroyed || tar.stdin.writableEnded) { cb(); return; }
+          const ok = tar.stdin.write(chunk, encoding);
+          if (ok || tarStdinClosed || tar.stdin.destroyed) { cb(tarStdinError || undefined); return; }
+          const done = () => {
+            tar.stdin.off('drain', done);
+            tar.stdin.off('close', done);
+            tar.stdin.off('error', done);
+            cb(tarStdinError || undefined);
+          };
+          tar.stdin.once('drain', done);
+          tar.stdin.once('close', done);
+          tar.stdin.once('error', done);
+        },
+        final(cb) {
+          if (tarStdinError) { cb(tarStdinError); return; }
+          if (tarStdinClosed || tar.stdin.destroyed || tar.stdin.writableEnded) { cb(); return; }
+          const done = () => {
+            tar.stdin.off('finish', done);
+            tar.stdin.off('close', done);
+            tar.stdin.off('error', done);
+            cb(tarStdinError || undefined);
+          };
+          tar.stdin.once('finish', done);
+          tar.stdin.once('close', done);
+          tar.stdin.once('error', done);
+          tar.stdin.end();
+        },
+        destroy(err, cb) {
+          if (!tar.stdin.destroyed) tar.stdin.destroy();
+          cb(err);
+        },
+      });
+      try {
+        const pipePromise = pipeline(
+          archiveHandle.createReadStream({ start: 0, autoClose: false }),
+          createZstdDecompress(),
+          tarSink,
+          { signal: pipeAbort.signal },
+        );
+        const [tarRes, pipeRes] = await Promise.allSettled([tarExit, pipePromise]);
+        if (signal?.aborted) {
+          if (tarRes.status === 'rejected') throw tarRes.reason;
+          if (pipeRes.status === 'rejected') throw pipeRes.reason;
+          signal.throwIfAborted();
+        }
+        if (pipeRes.status === 'rejected' && !(pipeAbort.signal.aborted && pipeAbort.signal.reason === tarError)) {
+          throw pipeRes.reason;
+        }
+        if (tarRes.status === 'rejected') throw tarRes.reason;
+        if (pipeRes.status === 'rejected') throw pipeRes.reason;
+      } finally {
+        signal?.removeEventListener('abort', onCallerAbort);
+        if (!tar.stdin.destroyed) tar.stdin.destroy();
+        await tarExit.catch(() => {});
+      }
 
       const stagedBin = join(stageDir, 'bin', 'ollama');
       const info = await lstat(stagedBin);
