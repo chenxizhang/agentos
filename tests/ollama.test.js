@@ -439,22 +439,33 @@ test('cross-process starts preserve live PID ownership and swaps exclude all run
 
       const slowScript = join(root, 'slow-server.mjs');
       const slowPidFile = join(root, 'slow.pid');
+      const slowPidTmp = `${slowPidFile}.tmp`;
       await writeFile(slowScript, `
-        import { writeFileSync } from 'node:fs';
-        writeFileSync(${JSON.stringify(slowPidFile)}, String(process.pid));
+        import { renameSync, writeFileSync } from 'node:fs';
+        writeFileSync(${JSON.stringify(slowPidTmp)}, String(process.pid));
+        renameSync(${JSON.stringify(slowPidTmp)}, ${JSON.stringify(slowPidFile)});
         setInterval(() => {}, 1000);
       `);
       const controller = new AbortController();
-      const abortTimer = setTimeout(() => controller.abort(new Error('abort fresh startup')), 150);
-      try {
-        await assert.rejects(startOllama(endpoints[0], {
-          paths, binOverride: process.execPath, serveArgs: [slowScript], matchArgv: slowScript,
-          signal: controller.signal,
-        }), error => error === controller.signal.reason || error.cause === controller.signal.reason);
-      } finally {
-        clearTimeout(abortTimer);
+      let startupSettled = false;
+      const startup = startOllama(endpoints[0], {
+        paths, binOverride: process.execPath, serveArgs: [slowScript], matchArgv: slowScript,
+        signal: controller.signal,
+      }).finally(() => { startupSettled = true; });
+      const pidDeadline = Date.now() + 5000;
+      let slowPid = NaN;
+      while (!startupSettled && Date.now() < pidDeadline) {
+        try {
+          slowPid = Number(await readFile(slowPidFile, 'utf8'));
+          if (Number.isInteger(slowPid) && slowPid > 0) break;
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+        }
+        await delay(20);
       }
-      const slowPid = Number(await readFile(slowPidFile, 'utf8'));
+      controller.abort(new Error('abort fresh startup'));
+      await assert.rejects(startup, error => error === controller.signal.reason || error.cause === controller.signal.reason);
+      assert.ok(Number.isInteger(slowPid) && slowPid > 0, 'slow startup server did not write its PID before abort');
       const reapDeadline = Date.now() + 2000;
       while (await readProcIdentity(slowPid) && Date.now() < reapDeadline) await delay(20);
       assert.equal(await readProcIdentity(slowPid), null);
@@ -840,7 +851,10 @@ test('installOllama verifies SHA-256, decompresses native zstd tarballs, and rej
               const children = (await readFile('/proc/' + process.pid + '/task/' + process.pid + '/children', 'utf8')).trim().split(/\\s+/).map(Number);
               if (children.length !== 1) throw new Error('Unexpected lock-holder count');
               process.kill(children[0], 'SIGKILL');
-              await new Promise(resolve => setTimeout(resolve, 30));
+              const deadline = Date.now() + 2000;
+              while ((await readFile('/proc/' + process.pid + '/task/' + process.pid + '/children', 'utf8')).trim() && Date.now() < deadline) {
+                await new Promise(resolve => setTimeout(resolve, 10));
+              }
             }
           },
         });
@@ -883,7 +897,10 @@ test('installOllama verifies SHA-256, decompresses native zstd tarballs, and rej
             const children = (await readFile('/proc/' + process.pid + '/task/' + process.pid + '/children', 'utf8')).trim().split(/\\s+/).map(Number);
             if (children.length !== 1) throw new Error('Unexpected lock-holder count');
             process.kill(children[0], 'SIGKILL');
-            await new Promise(resolve => setTimeout(resolve, 30));
+            const deadline = Date.now() + 2000;
+            while ((await readFile('/proc/' + process.pid + '/task/' + process.pid + '/children', 'utf8')).trim() && Date.now() < deadline) {
+              await new Promise(resolve => setTimeout(resolve, 10));
+            }
           },
         });
       `);
@@ -1605,4 +1622,49 @@ test('pull auto-starts a stopped server and preserves CLI output, exit and cance
   }), error => error.name === 'AbortError' && error.cause === abortReason);
   assert.equal(await cancelledChildClosed, 'SIGTERM');
   assert.equal(calls.at(-1)[2], controller.signal);
+});
+
+test('extractVerifiedZstdTarball handles early tar EOF close while still rejecting tar and zstd errors', async () => {
+  if (typeof (await import('node:zlib')).createZstdDecompress !== 'function') return;
+  const root = await mkdtemp(join(tmpdir(), 'agentos-ollama-eof-'));
+  try {
+    const src = join(root, 'pkg');
+    await mkdir(join(src, 'bin'), { recursive: true });
+    await writeFile(join(src, 'bin', 'ollama'), '#!/bin/sh\necho ok\n', { mode: 0o755 });
+    const tarPath = join(root, 'pkg.tar');
+    await exec('/usr/bin/tar', ['-cf', tarPath, '-C', src, 'bin']);
+    // Pad past the kernel pipe buffer so GNU tar exits 0 on EOF markers before zstd finishes writing.
+    const paddedTar = Buffer.concat([await readFile(tarPath), Buffer.alloc(256 * 1024)]);
+    const zstBytes = makeRawZstdFrame(paddedTar);
+    const archive = join(root, 'padded.tar.zst');
+    await writeFile(archive, zstBytes);
+    const sha = createHash('sha256').update(zstBytes).digest('hex');
+
+    await Promise.all(Array.from({ length: 10 }, (_, i) =>
+      extractVerifiedZstdTarball(archive, sha, join(root, `out-${i}`), null)));
+    assert.equal(await readFile(join(root, 'out-0', 'bin', 'ollama'), 'utf8'), '#!/bin/sh\necho ok\n');
+
+    // Non-zero tar exit still surfaces the tar error rather than an AbortError.
+    await assert.rejects(
+      extractVerifiedZstdTarball(archive, sha, join(root, 'tar-fail'), null, {
+        tarSpawnFn: (_cmd, _args, opts) => spawn(
+          process.execPath,
+          ['-e', 'process.stderr.write("bad header\\n"); process.exit(2);'],
+          opts,
+        ),
+      }),
+      /tar extraction failed \(exit 2\): bad header/,
+    );
+
+    // Corrupt zstd frame still rejects even when its SHA-256 matches the expected digest.
+    const corrupt = Buffer.from('not-a-valid-zstd-frame');
+    const corruptPath = join(root, 'corrupt.tar.zst');
+    await writeFile(corruptPath, corrupt);
+    const corruptSha = createHash('sha256').update(corrupt).digest('hex');
+    await assert.rejects(
+      extractVerifiedZstdTarball(corruptPath, corruptSha, join(root, 'corrupt-out'), null),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
